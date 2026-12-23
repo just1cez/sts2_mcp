@@ -1,0 +1,949 @@
+# STS2 MCP Bridge HTTP Protocol Specification
+
+- **Protocol Version:** `1.1` (backward-compatible superset of `1.0`)
+- **Target Game:** Slay the Spire 2 (`v0.111.1`, Godot 4.5.1 Mono / .NET 9)
+- **Transport:** HTTP/1.1 JSON over localhost loopback (`127.0.0.1`)
+- **Default Base URL:** `http://127.0.0.1:15526`
+
+This document is the canonical contract between:
+- **In-Game C# Bridge Mod** (`bridge/`, HTTP server hosted inside `SlayTheSpire2.exe`)
+- **Python MCP Server** (`server/`, HTTP client exposing cohesive MCP tools, resources, and prompts to AI clients)
+- **Automation & Regression Scripts** (`scripts/`)
+
+---
+
+## 1. Configuration & Transport Rules
+
+### Environment Variables
+| Variable | Side | Default | Purpose |
+| --- | --- | --- | --- |
+| `STS2_MCP_PORT` | Bridge & Server | `15526` | TCP port on `127.0.0.1` |
+| `STS2_MCP_HOST` | Bridge | `127.0.0.1` | Bind host (loopback only for security) |
+| `STS2_MCP_BRIDGE_URL` | Server | `http://127.0.0.1:<STS2_MCP_PORT>` | Full bridge base URL (takes precedence over `STS2_MCP_PORT`) |
+| `STS2_MCP_SCREENSHOT_DIR` | Bridge & Server | `<temp>/sts2_mcp_screenshots` | Default output directory when `/screenshot` omits `path` |
+| `STS2_MCP_SNAPSHOT_DIR` | Bridge | `<temp>/sts2_mcp_snapshots` | Isolated directory for run checkpoints (never touches STS2 save files) |
+| `STS2_STEAM_APP_ID` | Server | `2868840` | Steam App ID injected into `SteamAppId`/`SteamGameId` on direct launch |
+
+### Conventions
+- All request and response bodies use `Content-Type: application/json; charset=utf-8`.
+- All JSON keys and query parameter names use `snake_case`.
+- Clients MUST ignore unknown extra fields for forward compatibility; servers MAY omit optional fields or set them to `null`.
+- All Godot `SceneTree`, `Viewport`, `NGame`, `ModelDb`, `RunManager`, `CombatManager`, and `DevConsole` accesses MUST be marshalled onto the Godot main thread inside the bridge.
+- `GET /health` and `GET /logs` MUST remain responsive (lock-based / short timeout) even if the main thread is busy loading or mid-animation.
+
+---
+
+## 2. Standard Response Envelope
+
+Every endpoint returns the same JSON envelope:
+
+### Success (`ok: true`)
+```json
+{
+  "ok": true,
+  "data": { "...": "..." },
+  "state_version": 42,
+  "error": null
+}
+```
+
+### Error (`ok: false`)
+```json
+{
+  "ok": false,
+  "data": null,
+  "state_version": 42,
+  "error": {
+    "code": "STATE_VERSION_MISMATCH",
+    "message": "Expected state_version 41, current is 42.",
+    "details": {
+      "expected": 41,
+      "actual": 42
+    }
+  }
+}
+```
+
+### Fields
+| Field | Type | Description |
+| --- | --- | --- |
+| `ok` | `bool` | `true` on success, `false` on error |
+| `data` | `object \| null` | Endpoint payload on success; `null` or partial diagnostic data (e.g., partial batch results) on error |
+| `state_version` | `int` | Monotonic non-negative counter (`>= 0`) incremented on meaningful game state changes and after action execution |
+| `error` | `object \| null` | `{ "code": string, "message": string, "details": object \| null }` when `ok == false`, else `null` |
+
+### HTTP Status Codes & Error Codes
+| HTTP Status | `error.code` | Meaning |
+| --- | --- | --- |
+| `200` | — | Success (`ok: true`) |
+| `400` | `INVALID_ARGUMENT` | Missing/malformed JSON, unknown query parameter, invalid snapshot name, unknown action/helper/kind |
+| `404` | `NOT_FOUND` | Unknown HTTP route, missing scene node, missing snapshot, or entity ID not found |
+| `409` | `STATE_VERSION_MISMATCH` | `expected_state_version` did not match current `state_version` |
+| `409` | `ILLEGAL_ACTION` | Action is not valid in the current screen/combat state |
+| `409` | `NOT_IDLE` | Action rejected because game is busy animating/processing |
+| `409` | `ALREADY_EXISTS` | Snapshot already exists when `overwrite: false` |
+| `422` | `VALIDATION_ERROR` | Well-formed request with semantically invalid arguments (e.g., out-of-range index) |
+| `500` | `ACTION_FAILED` | Action was attempted in-game but failed during execution |
+| `500` | `CONSOLE_ERROR` | DevConsole invocation threw or could not be executed |
+| `500` | `INTERNAL_ERROR` | Unhandled exception inside bridge handler |
+| `503` | `NOT_READY` | Game engine / `NGame` has not finished initializing yet |
+| `504` | `TIMEOUT` | Main-thread dispatch or `wait_for_idle` exceeded `timeout_ms` |
+
+---
+
+## 3. Canonical Enumerations
+
+### `screen` values
+Canonical values returned by `/health`, `/state`, and `/screenshot`:
+- `"booting"` — Engine starting / `NGame` not ready
+- `"main_menu"` — Title / main menu screen
+- `"character_select"` — Character & run setup screen
+- `"map"` — Act map screen
+- `"combat"` — Active combat encounter
+- `"rewards"` — Post-combat / room rewards list
+- `"card_reward"` — Choosing a card reward
+- `"shop"` — Merchant room / shop inventory
+- `"rest_site"` — Campfire / rest site
+- `"event"` — Narrative event / Neow room
+- `"treasure"` — Treasure chest room
+- `"overlay"` — Modal / card selection / deck view / pause overlay
+- `"game_over"` — Defeat summary screen
+- `"victory"` — Victory / credits summary screen
+- `"unknown"` — Unrecognized scene (inspect `scene_path` via `/scene`)
+
+### `overlay.type` values
+`"none"`, `"event"`, `"dialogue"`, `"rewards"`, `"card_reward"`, `"hand_select"`, `"card_select"`, `"shop"`, `"rest_site"`, `"treasure"`, `"modal"`, `"game_over"`, `"victory"`
+
+### `level` values (logs)
+`"debug"`, `"info"`, `"warn"`, `"error"`, `"exception"`
+
+---
+
+## 4. Endpoints
+
+### 4.1 `GET /health`
+Fast liveness & readiness check.
+
+**Response `data`:**
+```json
+{
+  "bridge_version": "0.2.0",
+  "protocol_version": "1.1",
+  "game_version": "v0.111.1",
+  "pid": 12345,
+  "uptime_ms": 18432,
+  "screen": "main_menu",
+  "ready": true,
+  "is_idle": true,
+  "in_run": false,
+  "in_combat": false,
+  "loaded_mods": ["Sts2McpBridge", "BaseLib", "SampleMod"],
+  "state_version": 3
+}
+```
+
+---
+
+### 4.2 `GET /logs`
+Reads the bridge's in-memory thread-safe ring buffer of STS2 logs and unhandled exceptions.
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `since_seq` | `int` | `0` | Return entries with `seq > since_seq` |
+| `limit` | `int` | `200` | Max entries to return (`1..2000`) |
+| `level` | `string` | `""` | Optional comma-separated levels (e.g. `warn,error,exception`) |
+| `contains` | `string` | `""` | Optional case-insensitive substring match against `message` or `stack_trace` |
+| `category` | `string` | `""` | Optional case-insensitive substring match against `category` |
+
+**Response `data`:**
+```json
+{
+  "entries": [
+    {
+      "seq": 101,
+      "timestamp_utc": "2026-12-22T23:40:01.123Z",
+      "level": "error",
+      "category": "ModManager",
+      "message": "NullReferenceException in SampleMod.Cards.IceBolt",
+      "exception_type": "System.NullReferenceException",
+      "stack_trace": "   at SampleMod.Cards.IceBolt.OnPlay(...)"
+    }
+  ],
+  "latest_seq": 150,
+  "oldest_seq": 1,
+  "dropped_count": 0,
+  "total_buffered": 150,
+  "has_more": false
+}
+```
+- `exception_type` and `stack_trace` are `null` for non-exception log entries.
+- Clients should store `latest_seq` and pass it as `since_seq` on subsequent polls.
+
+---
+
+### 4.3 `GET /state`
+Returns a structured snapshot of the current game screen, run, combat, map, active overlay/choices, and `legal_actions`.
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `detail` | `string` | `"standard"` | `"summary"`, `"standard"`, or `"full"` |
+
+**Detail Levels:**
+- `summary`: top-level screen/idle flags, compact `run` (no deck/relic descriptions), compact `combat` (round, energy, HP/block, incoming_damage, orbs summary, allies summary, enemy HP/intent summary, hand count), active `overlay` summary, and `legal_actions`.
+- `standard`: full combat state (hand cards with dynamic cost/star_cost/keywords/enchantment/affliction/playability/target_type/description, pile counts, player & enemy powers, orbs, allies/pets, incoming_damage, intents, relics, potions), map `available_nodes`, full `overlay` (`options`, `alternatives`, `selected_indices`), and `legal_actions`.
+- `full`: everything in `standard` plus full `run.deck`, `combat.piles.draw`, `combat.piles.discard`, `combat.piles.exhaust`, full `map.nodes` graph, and debug metadata.
+
+**Response `data`:**
+```json
+{
+  "screen": "combat",
+  "scene_path": "/root/NGame/CurrentRun/CombatRoom",
+  "is_idle": true,
+  "in_run": true,
+  "in_combat": true,
+  "timescale": 1.0,
+  "run": {
+    "character_id": "CHARACTER.SAMPLEMOD-SAMPLE_HERO",
+    "character_name": "Sample Hero",
+    "seed": "TESTSEED123",
+    "ascension": 0,
+    "act_index": 0,
+    "act_name": "Overgrowth",
+    "floor": 1,
+    "hp": 72,
+    "max_hp": 72,
+    "gold": 99,
+    "room_type": "monster",
+    "deck_count": 10,
+    "max_potion_slots": 3,
+    "relics": [
+      {
+        "id": "RELIC.FROZEN_PENDANT",
+        "name": "Frozen Pendant",
+        "description": "At the start of combat, gain 1 Frost.",
+        "counter": null,
+        "status": "normal",
+        "is_used_up": false
+      }
+    ],
+    "potions": [
+      {
+        "slot": 0,
+        "id": "POTION.FIRE_POTION",
+        "name": "Fire Potion",
+        "description": "Deal 20 damage.",
+        "can_use": true,
+        "target_type": "any_enemy"
+      }
+    ],
+    "deck": null
+  },
+  "combat": {
+    "round": 1,
+    "side": "player",
+    "is_play_phase": true,
+    "incoming_damage": 11,
+    "player": {
+      "hp": 72,
+      "max_hp": 72,
+      "block": 0,
+      "energy": 3,
+      "max_energy": 3,
+      "stars": 0,
+      "orbs": {
+        "capacity": 3,
+        "items": [
+          {
+            "index": 0,
+            "id": "ORB.LIGHTNING",
+            "name": "Lightning",
+            "passive_value": 3,
+            "evoke_value": 8,
+            "description": "Passive: Deal 3 damage. Evoke: Deal 8 damage."
+          }
+        ]
+      },
+      "powers": [
+        {
+          "id": "POWER.STRENGTH",
+          "name": "Strength",
+          "amount": 2,
+          "description": "Increases attack damage by 2."
+        }
+      ]
+    },
+    "allies": [
+      {
+        "index": 0,
+        "id": "MONSTER.OSTY",
+        "name": "Osty",
+        "hp": 10,
+        "max_hp": 10,
+        "block": 0,
+        "is_alive": true,
+        "is_pet": true,
+        "pet_owner": "CHARACTER.NECROBINDER",
+        "powers": []
+      }
+    ],
+    "hand": [
+      {
+        "index": 0,
+        "instance_id": "card_0",
+        "id": "CARD.STRIKE_IRONCLAD",
+        "name": "Strike",
+        "type": "attack",
+        "rarity": "basic",
+        "cost": 1,
+        "cost_x": false,
+        "star_cost": 0,
+        "upgraded": false,
+        "upgrade_level": 0,
+        "target_type": "any_enemy",
+        "playable": true,
+        "unplayable_reason": null,
+        "unplayable_preventer": null,
+        "keywords": ["exhaust"],
+        "enchantment": null,
+        "affliction": null,
+        "description": "Deal 6 damage."
+      }
+    ],
+    "piles": {
+      "draw_count": 5,
+      "discard_count": 0,
+      "exhaust_count": 0,
+      "draw": null,
+      "discard": null,
+      "exhaust": null
+    },
+    "enemies": [
+      {
+        "index": 0,
+        "id": "MONSTER.JAW_WORM",
+        "name": "Jaw Worm",
+        "hp": 42,
+        "max_hp": 42,
+        "block": 0,
+        "is_alive": true,
+        "is_targetable": true,
+        "intent": {
+          "type": "attack",
+          "label": "Attack 11",
+          "damage": 11,
+          "hits": 1
+        },
+        "powers": []
+      }
+    ]
+  },
+  "map": null,
+  "overlay": null,
+  "legal_actions": [
+    {
+      "action": "play_card",
+      "label": "Play Strike -> Jaw Worm",
+      "params": { "card_index": 0, "target_index": 0 }
+    },
+    {
+      "action": "end_turn",
+      "label": "End Turn",
+      "params": {}
+    }
+  ]
+}
+```
+
+**Notes on v1.1 combat fields:**
+- `combat.player.orbs`: populated as `{ "capacity": int, "items": [...] }` whenever `PlayerCombatState.OrbQueue` exists (even if `items` is empty when `capacity > 0`, e.g. Defect), or `null` when the character has no orb queue (`capacity == 0` and `items` empty).
+- `combat.allies`: list of non-player allied creatures/pets (e.g. Necrobinder's Osty pet). Empty `[]` when no allies are present.
+- `combat.incoming_damage`: integer sum of `damage * hits` across all living enemies with attack intents this turn (`0` if none).
+- `enchantment`: `null` or `{ "id": string, "name": string, "amount": int | null, "description": string | null }`.
+- `affliction`: `null` or `{ "id": string, "name": string, "description": string | null }`.
+
+**`map` shape (when on map screen or `detail=full` during a run):**
+```json
+{
+  "current_coord": { "col": 2, "row": 0 },
+  "is_open": true,
+  "available_nodes": [
+    { "index": 0, "col": 2, "row": 1, "type": "monster", "label": "Monster (2, 1)" }
+  ],
+  "nodes": null
+}
+```
+
+**`overlay` shape (when a choice screen, event, dialogue, rewards, shop, rest site, treasure, or card/hand selection is active):**
+```json
+{
+  "type": "card_reward",
+  "title": "Choose a Card",
+  "prompt": "Select 1 card",
+  "min_select": 1,
+  "max_select": 1,
+  "selected_indices": [],
+  "require_confirmation": false,
+  "can_cancel": false,
+  "can_skip": true,
+  "can_proceed": false,
+  "options": [
+    {
+      "index": 0,
+      "id": "CARD.SAMPLE_ICE_BOLT",
+      "label": "Ice Bolt",
+      "description": "Deal 8 damage. Apply 2 Frost.",
+      "kind": "card_reward",
+      "cost": null,
+      "enabled": true,
+      "metadata": { "rarity": "common", "cost": 1 }
+    },
+    {
+      "index": 3,
+      "id": "ALT_SKIP",
+      "label": "Skip",
+      "description": "Skip card reward",
+      "kind": "card_reward_alternative",
+      "cost": null,
+      "enabled": true,
+      "metadata": { "alt_index": 0 }
+    }
+  ],
+  "alternatives": [
+    {
+      "index": 0,
+      "option_index": 3,
+      "id": "ALT_SKIP",
+      "label": "Skip",
+      "description": "Skip card reward",
+      "enabled": true
+    }
+  ]
+}
+```
+- For `hand_select` and all 5 card-select screens (`NSimpleCardSelectScreen`, `NDeckCardSelectScreen`, `NDeckUpgradeSelectScreen`, `NDeckTransformSelectScreen`, `NDeckEnchantSelectScreen`), `min_select`, `max_select`, `prompt`, `selected_indices`, `require_confirmation`, and `can_cancel` MUST reflect the real `CardSelectorPrefs` and active selection state.
+- For `card_reward`, alternative buttons (e.g. Skip, Singing Bowl, Reroll) are listed in `overlay.alternatives` AND included in `overlay.options` with `kind: "card_reward_alternative"` so callers can invoke them via `choose_option` (or `skip` for skipping).
+
+---
+
+### 4.4 `POST /act`
+Executes a single action or a sequential batch of actions on the main thread.
+
+**Request Body (single action):**
+```json
+{
+  "action": "play_card",
+  "params": {
+    "card_index": 0,
+    "target_index": 0
+  },
+  "expected_state_version": 42,
+  "wait_for_idle": true,
+  "timeout_ms": 10000,
+  "return_state": "standard"
+}
+```
+
+**Request Body (batch):**
+```json
+{
+  "actions": [
+    { "action": "play_card", "params": { "card_index": 0, "target_index": 0 } },
+    { "action": "end_turn", "params": {} }
+  ],
+  "expected_state_version": 42,
+  "wait_for_idle": true,
+  "timeout_ms": 15000,
+  "return_state": "standard",
+  "stop_on_error": true
+}
+```
+
+**Request Fields:**
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `action` | `string` | — | Single action name (mutually exclusive with `actions`) |
+| `params` | `object` | `{}` | Parameters for `action` |
+| `actions` | `array` | — | List of `{ "action": string, "params"?: object }` executed sequentially |
+| `expected_state_version` | `int \| null` | `null` | Optimistic concurrency guard; fails with `409 STATE_VERSION_MISMATCH` if stale |
+| `wait_for_idle` | `bool` | `true` | Wait for action queue and animations to settle after each action |
+| `timeout_ms` | `int` | `10000` | Max wait duration in milliseconds (`100..60000`) |
+| `return_state` | `string` | `"standard"` | `"none"`, `"summary"`, `"standard"`, or `"full"` |
+| `stop_on_error` | `bool` | `true` | For batches, abort remaining actions on first failure |
+
+**Supported Actions (15):**
+| Action | `params` Schema | Behavior |
+| --- | --- | --- |
+| `start_run` | `{ "character_id": string, "seed"?: string, "ascension"?: int, "should_save"?: bool, "force"?: bool }` | Start a new run with chosen character (accepts full `ModelId` or case-insensitive entry/name like `"SampleHero"` or `"IRONCLAD"`). Defaults `should_save: false` for safe save-slot isolation. If `force: true`, abandons/cleans up an active run first. |
+| `abandon_run` | `{}` | Abandon active run and return to main menu. |
+| `continue_run` | `{}` | Continue saved run from main menu. |
+| `play_card` | `{ "card_index"?: int, "instance_id"?: string, "card_id"?: string, "target_index"?: int }` | Play a card from hand. `target_index` indexes `combat.enemies` (auto-selected if omitted and exactly 1 targetable enemy exists). |
+| `use_potion` | `{ "slot": int, "target_index"?: int }` | Use potion in 0-based `slot`. |
+| `discard_potion` | `{ "slot": int }` | Discard potion in 0-based `slot`. |
+| `end_turn` | `{}` | End player combat turn. |
+| `choose_option` | `{ "index"?: int, "id"?: string, "label"?: string }` | Choose an option from the active screen/overlay (event, dialogue, rest site, reward, card reward alternative, shop item/removal, treasure chest/relic, modal). |
+| `choose_cards` | `{ "indices": int[], "confirm"?: bool, "cancel"?: bool }` | Select card(s) in `hand_select`, `card_reward`, or any of the 5 deck/simple card-select overlays (default `confirm: true`, `cancel: false`). |
+| `proceed` | `{}` | Trigger proceed / continue / leave / confirm / dialogue-advance / game-over return-to-main-menu button on current screen. |
+| `skip` | `{}` | Skip an optional prompt or reward (e.g., card reward skip button). |
+| `map_move` | `{ "col"?: int, "row"?: int, "index"?: int }` | Move to a reachable map node by `(col, row)` or 0-based `index` into `map.available_nodes`. |
+| `open_map` | `{}` | Open the Act map overlay during a run. |
+| `close_map` | `{}` | Close the Act map overlay during a run. |
+| `wait_idle` | `{ "timeout_ms"?: int }` | No-op action that waits until `is_idle == true`. |
+
+**Response `data`:**
+```json
+{
+  "results": [
+    {
+      "index": 0,
+      "action": "play_card",
+      "ok": true,
+      "message": "Played Strike targeting Jaw Worm",
+      "elapsed_ms": 215,
+      "error": null
+    }
+  ],
+  "settled": true,
+  "is_idle": true,
+  "state": { "...": "GET /state payload according to return_state, or null if none" }
+}
+```
+
+---
+
+### 4.5 `POST /debug/console`
+Executes a raw STS2 `DevConsole` command on the main thread and returns captured output.
+
+**Request Body:**
+```json
+{
+  "command": "card STRIKE_IRONCLAD",
+  "wait_for_idle": true,
+  "timeout_ms": 5000
+}
+```
+
+**Response `data`:**
+```json
+{
+  "command": "card STRIKE_IRONCLAD",
+  "success": true,
+  "output": "Added Strike to hand.",
+  "log_lines": ["Added Strike to hand."],
+  "elapsed_ms": 14
+}
+```
+- When `DevConsole` runs the command and returns a `CmdResult`, HTTP status is `200` with `ok: true` and `data.success` reflecting command success/failure.
+- When `DevConsole` is unavailable or throws an unexpected exception, returns HTTP `503`/`500` with `ok: false` and `error.code: "NOT_READY"` or `"CONSOLE_ERROR"`.
+
+---
+
+### 4.6 `POST /debug/helper`
+High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
+
+**Request Body:**
+```json
+{
+  "helper": "spawn_card",
+  "params": {
+    "card_id": "CARD.SAMPLE_ICE_BOLT",
+    "pile": "hand",
+    "count": 1,
+    "upgraded": false
+  },
+  "wait_for_idle": true,
+  "timeout_ms": 5000
+}
+```
+
+**Supported Helpers:**
+| `helper` | `params` Schema | Behavior |
+| --- | --- | --- |
+| `set_timescale` | `{ "scale": float }` | Sets `Engine.TimeScale` (clamped `0.1..10.0`). |
+| `spawn_card` | `{ "card_id": string, "pile"?: "hand"\|"draw"\|"discard"\|"deck", "count"?: int, "upgraded"?: bool }` | Adds card(s) to target pile (default `pile: "hand"`, `count: 1`). |
+| `spawn_relic` | `{ "relic_id": string }` | Grants a relic to the current player. |
+| `spawn_potion` | `{ "potion_id": string, "slot"?: int }` | Grants a potion to the current player. |
+| `set_hp` | `{ "hp": int, "max_hp"?: int, "target"?: "player"\|"enemy", "enemy_index"?: int }` | Sets HP (and optionally max HP) on player or target enemy. |
+| `set_gold` | `{ "gold"?: int, "delta"?: int }` | Sets absolute gold or adjusts by `delta`. |
+| `set_energy` | `{ "energy": int }` | Sets current combat energy. |
+| `set_block` | `{ "block": int, "target"?: "player"\|"enemy", "enemy_index"?: int }` | Sets/grants block in combat. |
+| `apply_power` | `{ "power_id": string, "amount": int, "target"?: "player"\|"enemy", "enemy_index"?: int }` | Applies a power/buff/debuff in combat. |
+| `kill_all_enemies` | `{}` | Kills all living enemies in current combat. |
+| `win_combat` | `{}` | Immediately wins the current combat. |
+| `start_encounter` | `{ "encounter_id": string }` | Starts/jumps to a specific combat encounter. |
+| `open_room` | `{ "room_type": string, "event_id"?: string }` | Enters a room type (`"shop"`, `"rest"`, `"treasure"`, `"event"`, `"boss"`, etc.). |
+| `draw_cards` | `{ "count": int }` | Draws `count` cards in combat. |
+| `heal_full` | `{}` | Restores player to full HP. |
+| `list_helpers` | `{}` | Returns the list of helpers implemented by the running bridge. |
+
+**Response `data`:**
+```json
+{
+  "helper": "spawn_card",
+  "message": "Spawned 1x CARD.SAMPLE_ICE_BOLT into hand.",
+  "console_command": "card SAMPLE_ICE_BOLT",
+  "console_output": "Added Ice Bolt to hand.",
+  "details": {
+    "card_id": "CARD.SAMPLE_ICE_BOLT",
+    "pile": "hand",
+    "count": 1
+  }
+}
+```
+
+---
+
+### 4.7 `GET /catalog`
+Dynamically queries runtime-registered entities from `ModelDb` (and loaded mods). MUST include modded entities registered at runtime (e.g., custom character mods via BaseLib).
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `kind` | `string` | *(required)* | `characters`, `cards`, `relics`, `potions`, `powers`, `encounters`, `events`, `monsters`, `acts`, or `mods` |
+| `query` | `string` | `""` | Case-insensitive substring match against `id`, `entry`, `name`, `description`, `mod_id`, or `type_name` |
+| `mod_only` | `bool` | `false` | Return only non-vanilla / modded entities |
+| `character_id` | `string` | `""` | Optional filter by character/pool ID |
+| `limit` | `int` | `100` | Max items (`1..1000`) |
+| `offset` | `int` | `0` | Pagination offset |
+
+**Response `data`:**
+```json
+{
+  "kind": "cards",
+  "total": 482,
+  "filtered": 18,
+  "offset": 0,
+  "limit": 100,
+  "items": [
+    {
+      "id": "CARD.SAMPLEMOD-ICE_SHARD",
+      "entry": "SAMPLEMOD-ICE_SHARD",
+      "category": "CARD",
+      "name": "Ice Shard",
+      "description": "Deal 8 damage. Apply 2 Frost.",
+      "is_modded": true,
+      "mod_id": "SampleMod",
+      "type_name": "SampleMod.Cards.IceShard",
+      "metadata": {
+        "card_type": "attack",
+        "rarity": "basic",
+        "cost": 1,
+        "target_type": "any_enemy",
+        "pool": "SampleMod"
+      }
+    }
+  ]
+}
+```
+
+---
+
+### 4.8 `GET /scene`
+Inspects the live Godot `SceneTree` starting at `path`.
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | `string` | `"/root"` | Starting Godot `NodePath` |
+| `max_depth` | `int` | `3` | Traversal depth (`0..12`) |
+| `filter` | `string` | `""` | Case-insensitive substring filter on node `name`, `godot_class`, or `csharp_type` (retains ancestor chain to matching nodes) |
+| `visible_only` | `bool` | `false` | Skip invisible `CanvasItem`/`Window` subtrees |
+| `include_props` | `bool` | `true` | Include transform/control/text/global_rect/animation properties |
+| `max_nodes` | `int` | `300` | Safety cap on total serialized nodes (`1..2000`) |
+
+**Response `data`:**
+```json
+{
+  "root_path": "/root",
+  "node_count": 42,
+  "truncated": false,
+  "tree": {
+    "name": "root",
+    "path": "/root",
+    "godot_class": "Window",
+    "csharp_type": "Godot.Window",
+    "visible": true,
+    "child_count": 3,
+    "props": {
+      "position": { "x": 0.0, "y": 0.0 },
+      "global_position": { "x": 0.0, "y": 0.0 },
+      "size": { "x": 1920.0, "y": 1080.0 },
+      "global_rect": { "x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0 },
+      "scale": { "x": 1.0, "y": 1.0 },
+      "rotation_degrees": 0.0,
+      "z_index": 0,
+      "modulate": "#ffffffff",
+      "text": null
+    },
+    "animation": {
+      "kind": "SpineSprite",
+      "current_animation": "idle_loop",
+      "queued_animations": [],
+      "is_playing": true,
+      "speed_scale": 1.0,
+      "skin": "default",
+      "animations": ["idle_loop", "attack", "hit", "defend"]
+    },
+    "children": []
+  }
+}
+```
+- `props.global_rect` is populated on `Control` nodes (`GetGlobalRect()`); `null` on non-Control nodes.
+- `animation` is `null` for nodes that are not `AnimationPlayer`, `AnimatedSprite2D`, or Spine visual nodes.
+- `animation.animations` lists ALL available animation names (via GC-safe `MegaSprite` / `MegaSkeletonDataResource` for Spine, `GetAnimationList()` for `AnimationPlayer`, `SpriteFrames.GetAnimationNames()` for `AnimatedSprite2D`).
+
+---
+
+### 4.9 `POST /scene/set`
+Safely updates a node property on the Godot main thread (for UI/layout/animation debugging).
+
+**Request Body:**
+```json
+{
+  "path": "/root/NGame/SomePanel",
+  "property": "visible",
+  "value": false
+}
+```
+
+**Supported Value Types:**
+- Primitives: `bool`, `int`, `float`, `string`
+- `Vector2`: `{ "x": 100.0, "y": 200.0 }` or `[100.0, 200.0]`
+- `Color`: `"#rrggbbaa"` / `"#rrggbb"` or `{ "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }`
+- Animation helper: setting `"current_animation"` on an `AnimationPlayer`, `AnimatedSprite2D`, or `SpineSprite` plays that animation cleanly on the main thread.
+
+**Response `data`:**
+```json
+{
+  "path": "/root/NGame/SomePanel",
+  "property": "visible",
+  "old_value": true,
+  "new_value": false
+}
+```
+
+---
+
+### 4.10 `POST /screenshot`
+Captures the game's Godot `Viewport` directly to a PNG file on the main thread (completely **focusless** — does not require foreground focus or OS screen capture).
+
+**Request Body:**
+```json
+{
+  "path": "C:\\path\\to\\sts2_mcp\\screenshots\\combat_01.png",
+  "viewport_path": null,
+  "max_width": null,
+  "crop_node_path": null,
+  "crop_rect": null,
+  "include_base64": false
+}
+```
+
+**Request Fields:**
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | `string \| null` | `null` | Output PNG path; auto-generated inside `STS2_MCP_SCREENSHOT_DIR` if omitted |
+| `viewport_path` | `string \| null` | `null` | Optional `SubViewport` node path; uses primary root `Viewport` if omitted |
+| `max_width` | `int \| null` | `null` | Optional proportional downscale width (applied after cropping) before saving/encoding |
+| `crop_node_path` | `string \| null` | `null` | Optional Godot `NodePath` to a `Control` node (or `Node2D` with bounds); crops screenshot to its viewport-clamped `global_rect` |
+| `crop_rect` | `object \| null` | `null` | Optional explicit `{ "x": int, "y": int, "width": int, "height": int }` pixel crop rect (mutually exclusive with `crop_node_path`) |
+| `include_base64` | `bool` | `false` | Include base64-encoded PNG data in `data.png_base64` |
+
+**Response `data`:**
+```json
+{
+  "path": "C:\\path\\to\\sts2_mcp\\screenshots\\combat_01.png",
+  "width": 640,
+  "height": 480,
+  "full_width": 1920,
+  "full_height": 1080,
+  "cropped": true,
+  "crop_rect": { "x": 120, "y": 240, "width": 640, "height": 480 },
+  "bytes": 142890,
+  "timestamp_utc": "2026-12-22T23:41:12.450Z",
+  "screen": "combat",
+  "png_base64": null
+}
+```
+
+---
+
+### 4.11 Isolated Run Snapshots (v1.1)
+
+Checkpointing endpoints serialize and reload the live `RunState` to an **isolated snapshot directory** (`STS2_MCP_SNAPSHOT_DIR`, default `<temp>/sts2_mcp_snapshots`) so test checkpoints NEVER touch or overwrite the player's real `current_run.save`.
+
+Snapshot `name` MUST match `^[A-Za-z0-9_-]{1,64}$` (otherwise `400 INVALID_ARGUMENT`).
+
+#### `POST /snapshot/save`
+Saves the active run state to `<snapshot_dir>/<name>.json`.
+
+**Request Body:**
+```json
+{
+  "name": "before_boss_01",
+  "overwrite": true
+}
+```
+
+**Response `data`:**
+```json
+{
+  "name": "before_boss_01",
+  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+  "bytes": 18420,
+  "created_utc": "2026-12-23T00:20:01.123Z",
+  "character_id": "CHARACTER.IRONCLAD",
+  "act_index": 0,
+  "floor": 3,
+  "hp": 68,
+  "max_hp": 72,
+  "gold": 145,
+  "seed": "MCPSMOKE01",
+  "in_combat": false
+}
+```
+- Returns `409 ILLEGAL_ACTION` if no run is currently in progress.
+- Returns `409 ALREADY_EXISTS` if `<name>.json` exists and `overwrite` is `false`.
+
+#### `POST /snapshot/load`
+Reloads a previously saved snapshot cleanly in memory (with `shouldSave: false` / isolated from `SaveManager`'s real save slot).
+
+**Request Body:**
+```json
+{
+  "name": "before_boss_01",
+  "wait_for_idle": true,
+  "timeout_ms": 15000,
+  "return_state": "standard"
+}
+```
+
+**Response `data`:**
+```json
+{
+  "name": "before_boss_01",
+  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+  "loaded": true,
+  "settled": true,
+  "is_idle": true,
+  "state": { "...": "GET /state payload according to return_state, or null if none" }
+}
+```
+- Returns `404 NOT_FOUND` if the named snapshot does not exist.
+- Caveat: like STS2's own save format (`RunManager.ToSave`), saving mid-combat captures run/room state at room/encounter entry; reloading restores exact run HP, max HP, gold, deck, relics, potions, floor, seed, and re-enters the room cleanly.
+
+#### `GET /snapshot/list`
+Lists all saved snapshots in `STS2_MCP_SNAPSHOT_DIR`.
+
+**Response `data`:**
+```json
+{
+  "directory": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots",
+  "count": 1,
+  "snapshots": [
+    {
+      "name": "before_boss_01",
+      "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+      "bytes": 18420,
+      "modified_utc": "2026-12-23T00:20:01.123Z",
+      "character_id": "CHARACTER.IRONCLAD",
+      "act_index": 0,
+      "floor": 3,
+      "hp": 68,
+      "max_hp": 72,
+      "gold": 145,
+      "seed": "MCPSMOKE01"
+    }
+  ]
+}
+```
+
+#### `DELETE /snapshot`
+Deletes a saved snapshot by name.
+
+**Query Parameters:**
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | yes | Snapshot name (`^[A-Za-z0-9_-]{1,64}$`) |
+
+**Response `data`:**
+```json
+{
+  "name": "before_boss_01",
+  "deleted": true,
+  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json"
+}
+```
+
+---
+
+### 4.12 `GET /mod/diagnose` (v1.1)
+Audits mod load status, reported mod errors, registered entity counts, and localization / SmartFormat integrity across all entities owned by the target mod (or all loaded mods).
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mod_id` | `string` | `""` | Optional specific mod ID (case-insensitive); if omitted, audits all loaded mods |
+| `include_vanilla` | `bool` | `false` | If `true` and `mod_id` is empty, also audits vanilla base-game entities |
+
+**Response `data`:**
+```json
+{
+  "mod_id": "SampleMod",
+  "healthy": true,
+  "mods": [
+    {
+      "id": "SampleMod",
+      "name": "Sample Character Mod",
+      "version": "v0.0.0",
+      "loaded": true,
+      "assembly_loaded": true,
+      "has_dll": true,
+      "has_pck": true,
+      "load_errors": [],
+      "entity_counts": {
+        "characters": 1,
+        "cards": 40,
+        "relics": 5,
+        "potions": 2,
+        "powers": 8,
+        "encounters": 0,
+        "events": 0,
+        "monsters": 0
+      }
+    }
+  ],
+  "localization_issues": [
+    {
+      "kind": "cards",
+      "id": "CARD.SAMPLEMOD-EXAMPLE",
+      "mod_id": "SampleMod",
+      "field": "description",
+      "issue_type": "missing_key",
+      "value": "CARD.SAMPLEMOD-EXAMPLE.description",
+      "message": "Localization key not found in LocManager."
+    }
+  ],
+  "issue_count": 0,
+  "summary": {
+    "total_mods_checked": 1,
+    "total_entities_checked": 56,
+    "load_error_count": 0,
+    "localization_issue_count": 0
+  }
+}
+```
+- Canonical `issue_type` values: `"missing_key"`, `"format_error"`, `"empty_text"`, `"unresolved_placeholder"`, `"exception"`.
+- `healthy` is `true` when `load_error_count == 0 && localization_issue_count == 0` and (when `mod_id` is specified) the requested mod was found and loaded.
+
+---
+
+## 5. Notes on `state_version` and Settlement
+
+1. `state_version` starts at `0` on bridge boot and increments (`Interlocked.Increment`) whenever:
+   - A `POST /act` action mutates game state or finishes settling.
+   - A `POST /debug/console`, `POST /debug/helper`, or `POST /snapshot/load` command mutates game state.
+   - A screen transition or combat turn/round/hand/HP/overlay digest changes when observed on `GET /state`.
+2. `is_idle` is `true` when the game is not running blocking combat actions (`ActionQueue`), scene transitions, or blocking modal transitions. Note: when a card/potion opens a choice overlay (`hand_select`, `card_select`, modal), `ActionQueueSet.IsEmpty` stays `false` (`GatheringPlayerChoice`) while `ActionExecutor.IsRunning` is `false` — this state IS treated as `is_idle: true` so the client can supply the required choice!
+3. On `POST /act` or `POST /snapshot/load` with `wait_for_idle: true`, the bridge waits (polling on main thread / engine frame ticks) until `is_idle` becomes `true` for a brief stability window or until `timeout_ms` expires. If `timeout_ms` expires after the action was already dispatched, `data.settled` is `false` (or `504 TIMEOUT` if the action dispatch itself timed out).
