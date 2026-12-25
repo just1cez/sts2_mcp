@@ -1,15 +1,16 @@
-r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.3.0 + C# Bridge (Protocol v1.2).
+r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.4.0 + C# Bridge (Protocol v1.3).
 
 Connects to the REAL `sts2-mcp.exe` server over MCP stdio (`mcp.client.stdio`) and
-exercises EVERY v0.3.0 MCP tool (13 tools + ToolAnnotations + structuredContent),
-all 8 resources, all 4 prompts, CLI `doctor --json` & `init-config`, offline
-`sts2_assets` (PCK queries) & `sts2_inspect_code` (`find`/`members`/`decompile`/
-`callgraph`/`api_check`), compact+diff state, `sts2_events`, `sts2_scene`
-(`clickable_only` + `ref` + `click` + `perf` + Spine animation switch), full +
-node-cropped + clickable-annotated focusless screenshots, `wait_for`, `pause_tree` +
-`step_frames`, `/mod/diagnose` Harmony patches, co-op `run.players[]`, Defect orbs,
-Necrobinder Osty, isolated snapshots, and `game_over` recovery against live Slay the
-Spire 2 without touching real saves (`should_save: false`).
+exercises EVERY v0.4.0 MCP tool (13 tools + ToolAnnotations + structuredContent),
+all 8 resources, all 4 prompts, CLI `doctor --json` / `init-config` / `setup --dry-run`,
+offline `sts2_assets` (`list`/`localization`/`read_text`/`audit`) & `sts2_inspect_code`
+(`find`/`members`/`decompile`/`callgraph`/`api_check`/`diff`), compact+diff state,
+`sts2_events`, `sts2_scene` (`clickable_only` + `ref` + `click` + `perf` + Spine animation
+switch), full + node-cropped + clickable-annotated focusless screenshots, `wait_for`,
+`pause_tree` + `step_frames`, `coop_status`, `sts2_test_flow(flow="run_scenarios")`,
+`/mod/diagnose` Harmony patches, co-op `run.players[]`, Defect orbs, Necrobinder Osty,
+isolated snapshots, and `game_over` recovery against live Slay the Spire 2 without touching
+real saves (`should_save: false`).
 
 Usage (PowerShell, from repository root):
     .\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py
@@ -413,8 +414,8 @@ async def run_full_suite(args: argparse.Namespace) -> int:
 
                 # Verify offline doc resources & all 4 prompts
                 proto_text = read_resource_text(await session.read_resource("sts2://docs/protocol"), "sts2://docs/protocol")
-                if "1.2" not in proto_text or "Protocol Version" not in proto_text:
-                    raise SuiteFailure("sts2://docs/protocol did not contain v1.2 Protocol Version header!")
+                if "1.3" not in proto_text or "Protocol Version" not in proto_text:
+                    raise SuiteFailure("sts2://docs/protocol did not contain v1.3 Protocol Version header!")
                 api_notes_text = read_resource_text(await session.read_resource("sts2://docs/api-notes"), "sts2://docs/api-notes")
                 if "ModelDb" not in api_notes_text or "RunManager" not in api_notes_text:
                     raise SuiteFailure("sts2://docs/api-notes did not contain expected STS2 API notes!")
@@ -453,9 +454,18 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 )
                 if ic_http_rc != 0 or not isinstance(json.loads(ic_http_out), dict):
                     raise SuiteFailure("sts2-mcp init-config (streamable-http) failed!")
+
+                setup_rc, setup_out, setup_err = await run_cli_subcommand(
+                    mcp_exe, ["setup", "--dry-run", "--json"]
+                )
+                if setup_rc != 0:
+                    raise SuiteFailure(f"sts2-mcp setup --dry-run --json exited {setup_rc}: stdout={setup_out[:300]} stderr={setup_err[:300]}")
+                setup_json = json.loads(setup_out)
+                if not setup_json.get("ok") or not setup_json.get("dry_run"):
+                    raise SuiteFailure(f"sts2-mcp setup --dry-run --json returned unexpected payload: {setup_json}")
                 log_step(
                     "CLI",
-                    f"Verified `sts2-mcp doctor --json` (ok=True, checks={len(doc_json['checks'])}) & `init-config` (stdio + streamable-http)",
+                    f"Verified `sts2-mcp doctor --json` (ok=True, checks={len(doc_json['checks'])}), `init-config` (stdio + streamable-http), and `setup --dry-run --json`",
                 )
                 summary["sections"]["mcp_surface_and_cli"] = {
                     "tools": len(tool_names),
@@ -519,10 +529,21 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 api_rep = (api_env.get("data") or {}).get("report") or {}
                 if not api_env.get("ok") or api_rep.get("compatible") is not True or int(api_rep.get("checked_refs_count") or 0) <= 0:
                     raise SuiteFailure(f"sts2_inspect_code(api_check on Sts2McpBridge) failed: {api_env}")
+
+                diff_env = await call_json(
+                    session,
+                    "sts2_inspect_code",
+                    {"mode": "diff", "target": "sts2", "compare_to": "sts2", "max_results": 20},
+                    require_structured=True,
+                )
+                diff_rep = (diff_env.get("data") or {}).get("report") or {}
+                diff_sum = diff_rep.get("summary") or {}
+                if not diff_env.get("ok") or int(diff_sum.get("breaking_count", -1)) != 0 or int(diff_sum.get("types_new", 0)) <= 0:
+                    raise SuiteFailure(f"sts2_inspect_code(diff self-check on sts2) failed: {diff_env}")
                 log_step(
                     "INSPECT_CODE",
-                    f"Verified offline sts2_inspect_code (find, members, decompile, callgraph, api_check on Sts2McpBridge: "
-                    f"compatible=True, refs={api_rep.get('checked_refs_count')})",
+                    f"Verified offline sts2_inspect_code (find, members, decompile, callgraph, api_check refs={api_rep.get('checked_refs_count')}, "
+                    f"diff self-check types={diff_sum.get('types_new')}, breaking=0)",
                 )
 
                 # Offline Godot .pck asset & localization inspection via sts2_assets
@@ -561,10 +582,26 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 )
                 if not pck_read_env.get("ok") or "{" not in (pck_read_env["data"].get("output") or ""):
                     raise SuiteFailure(f"sts2_assets(read_text {first_json_path}) failed: {pck_read_env}")
-                log_step("ASSETS_PCK", f"Verified offline sts2_assets (list, localization, read_text={first_json_path}) + structuredContent")
+
+                pck_audit_env = await call_json(
+                    session,
+                    "sts2_assets",
+                    {"mode": "audit", "target": "sts2", "lang": "eng", "max_results": 20},
+                    require_structured=True,
+                )
+                pck_audit_rep = (pck_audit_env.get("data") or {}).get("report") or {}
+                if not pck_audit_env.get("ok") or pck_audit_rep.get("healthy") is not True:
+                    raise SuiteFailure(f"sts2_assets(audit on sts2) failed: {pck_audit_env}")
+                log_step(
+                    "ASSETS_PCK",
+                    f"Verified offline sts2_assets (list, localization, read_text={first_json_path}, "
+                    f"audit healthy=True entries={pck_audit_rep.get('total_entries')}) + structuredContent",
+                )
                 summary["sections"]["offline_inspect_and_assets"] = {
                     "api_check_refs": api_rep.get("checked_refs_count"),
+                    "diff_types_checked": diff_sum.get("types_new"),
                     "pck_read_sample": first_json_path,
+                    "pck_audit_entries": pck_audit_rep.get("total_entries"),
                 }
 
                 # ==========================================================
@@ -1895,6 +1932,54 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     )
                 log_step("12_GAME_OVER", "Verified 'die' -> screen=='game_over' -> proceed -> main_menu!")
                 summary["sections"]["12_game_over"] = "PASS"
+
+                # ==========================================================
+                # 12b. v0.4.0 Co-op Status Helper & Declarative Scenario Flow (`run_scenarios`)
+                # ==========================================================
+                coop_env = await call_json(
+                    session,
+                    "sts2_debug",
+                    {"helper": "coop_status", "params": {}},
+                    require_structured=True,
+                )
+                coop_details = (coop_env.get("data") or {}).get("details") or {}
+                if not coop_env.get("ok") or coop_details.get("active") is not False:
+                    raise SuiteFailure(f"Expected inactive coop_status on main_menu: {coop_env}")
+
+                scenario_fixture = REPO_ROOT / "examples" / "scenarios" / "vanilla_ironclad_basics.json"
+                if scenario_fixture.is_file():
+                    scen_env = await call_json(
+                        session,
+                        "sts2_test_flow",
+                        {
+                            "flow": "run_scenarios",
+                            "scenario_path": str(scenario_fixture),
+                            "timescale": args.timescale,
+                        },
+                        require_structured=True,
+                    )
+                    scen_data = scen_env.get("data") or {}
+                    if not scen_env.get("ok") or not scen_data.get("passed"):
+                        raise SuiteFailure(f"sts2_test_flow(run_scenarios) failed: {scen_env}")
+                    log_step(
+                        "12B_SCENARIOS_COOP",
+                        f"Verified coop_status (active=False) & sts2_test_flow(run_scenarios): "
+                        f"{scen_data.get('passed_cases')}/{scen_data.get('total_cases')} cases PASSED",
+                    )
+                    summary["sections"]["12b_scenarios_and_coop"] = {
+                        "coop_status_ok": True,
+                        "scenario_suite": scen_data.get("suite_name"),
+                        "passed_cases": scen_data.get("passed_cases"),
+                        "total_cases": scen_data.get("total_cases"),
+                    }
+                    # Cleanly return to main_menu after scenario suite
+                    st_after_scen = (await call_json(session, "sts2_state", {"detail": "summary"}))["data"]
+                    if st_after_scen.get("in_run"):
+                        await call_json(
+                            session,
+                            "sts2_act",
+                            {"action": "abandon_run", "wait_for_idle": True, "timeout_ms": 15000, "return_state": "none"},
+                        )
 
                 # ==========================================================
                 # 13. Final Log Audit (0 Sts2McpBridge errors) & Clean Shutdown

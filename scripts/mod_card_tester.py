@@ -1,6 +1,6 @@
-r"""Standalone character/mod card regression harness for Slay the Spire 2 (v0.3.0 / Protocol v1.2).
+r"""Standalone character/mod card regression harness for Slay the Spire 2 (v0.4.0 / Protocol v1.3).
 
-Runs offline `api-check` (via `Sts2Inspector.exe`), launches or reuses a live STS2
+Runs offline `api-check` & `pck-audit` (via `Sts2Inspector.exe`), launches or reuses a live STS2
 instance with `Sts2McpBridge`, runs `/mod/diagnose` (localization + Harmony patch/conflict
 audit), captures a pre-test `/perf` baseline, starts an unsaved combat (`should_save: false`),
 iterates through every custom mod card (or vanilla character card pool when `--mod` is omitted),
@@ -335,6 +335,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     meta = report["meta"]
     diag = report.get("mod_diagnostics") or {}
     api_check = report.get("api_check") or {}
+    pck_audit = report.get("pck_audit") or {}
     perf = report.get("perf_telemetry") or {}
     counts = report["counts"]
     spine = report.get("spine_inspection") or {}
@@ -371,6 +372,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"| Harmony Patches / Multi-Mod Conflicts | {counts['harmony_patches']} / {counts['harmony_conflicts']} |",
         f"| Orphan-Node Delta (`/perf`) | {counts.get('orphan_node_delta', 'N/A')} |",
         f"| Offline `api-check` Compatible | {counts.get('api_check_compatible', 'N/A')} |",
+        f"| Offline `pck-audit` Healthy | {counts.get('pck_audit_healthy', 'N/A')} |",
         "",
         "## Offline API-Drift Check (`Sts2Inspector api-check`)",
         "",
@@ -389,6 +391,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         )
     else:
         lines.append(f"- **Status:** `{api_check.get('message') or api_check.get('error_code') or 'unavailable'}`")
+
+    lines.extend(["", "## Offline PCK Asset Integrity Audit (`Sts2Inspector pck-audit`)", ""])
+    if pck_audit.get("skipped"):
+        lines.append(f"- **Status:** Skipped (`{pck_audit.get('reason')}`)")
+    elif pck_audit.get("report"):
+        pr = pck_audit["report"]
+        lines.append(f"- **Target:** `{pck_audit.get('target')}`")
+        lines.append(
+            f"- **Healthy:** `{pr.get('healthy')}` | **Errors:** `{pr.get('error_count', 0)}` | "
+            f"**Warnings:** `{pr.get('warning_count', 0)}` | **Total Entries:** `{pr.get('total_entries', 0)}`"
+        )
+    else:
+        lines.append(f"- **Status:** `{pck_audit.get('message') or pck_audit.get('error_code') or 'unavailable'}`")
 
     lines.extend(
         [
@@ -587,6 +602,49 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     "message": api_res.get("message") or api_res.get("stderr"),
                 }
                 log_msg("WARN", f"Offline api-check returned error: {api_check_data}")
+
+        # --------------------------------------------------------------
+        # 0b. Offline PCK Asset Integrity Audit (Sts2Inspector pck-audit)
+        # --------------------------------------------------------------
+        pck_audit_data: dict[str, Any] = {"skipped": True, "reason": "no_mod_pck"}
+        if not args.skip_pck_audit and effective_mod_id:
+            inspector = CodeInspector(cfg)
+            mod_pck = inspector.resolve_target_pck(effective_mod_id)
+            if mod_pck is not None and mod_pck.is_file():
+                log_msg("PCK_AUDIT", f"Running offline Sts2Inspector pck-audit on '{effective_mod_id}' ({mod_pck.name})...")
+                pa_res = await inspector.pck_audit(
+                    target=effective_mod_id,
+                    dll_target=effective_mod_id if inspector.resolve_target_dll(effective_mod_id) else None,
+                    as_json=True,
+                )
+                if pa_res.get("ok") and pa_res.get("report"):
+                    pr = pa_res["report"]
+                    pck_audit_data = {
+                        "skipped": False,
+                        "target": effective_mod_id,
+                        "pck_path": pa_res.get("pck_path"),
+                        "healthy": bool(pr.get("healthy")),
+                        "elapsed_ms": pa_res.get("elapsed_ms"),
+                        "report": pr,
+                    }
+                    log_msg(
+                        "PCK_AUDIT",
+                        f"target={effective_mod_id} | healthy={pr.get('healthy')} | "
+                        f"errors={pr.get('error_count', 0)} | warnings={pr.get('warning_count', 0)}",
+                    )
+                else:
+                    pck_audit_data = {
+                        "skipped": False,
+                        "target": effective_mod_id,
+                        "healthy": False,
+                        "error_code": pa_res.get("error_code"),
+                        "message": pa_res.get("message") or pa_res.get("stderr"),
+                    }
+                    log_msg("WARN", f"Offline pck-audit returned error: {pck_audit_data}")
+            else:
+                pck_audit_data = {"skipped": True, "target": effective_mod_id, "reason": "mod_has_no_pck"}
+        elif args.skip_pck_audit:
+            pck_audit_data = {"skipped": True, "reason": "skipped_by_flag"}
 
         # --------------------------------------------------------------
         # 1. Reuse Healthy Bridge or Launch SlayTheSpire2.exe
@@ -1234,12 +1292,15 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
 
         api_compatible = api_check_data.get("compatible") if not api_check_data.get("skipped") else None
         api_ok = (api_compatible is not False) or (not args.strict_api_check)
+        pck_healthy = pck_audit_data.get("healthy") if not pck_audit_data.get("skipped") else None
+        pck_ok = (pck_healthy is not False) or (not args.strict_pck_audit)
 
         overall_passed = (
             error_cnt == 0
             and play_fail_cnt == 0
             and len(bridge_errors) == 0
             and api_ok
+            and pck_ok
             and (not args.strict_localization or len(loc_issues) == 0)
         )
 
@@ -1269,8 +1330,10 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                 "harmony_conflicts": harmony_conflicts,
                 "orphan_node_delta": orphan_delta,
                 "api_check_compatible": api_compatible,
+                "pck_audit_healthy": pck_healthy,
             },
             "api_check": api_check_data,
+            "pck_audit": pck_audit_data,
             "mod_diagnostics": diag_data,
             "perf_telemetry": perf_telemetry,
             "spine_inspection": spine_info,
@@ -1396,6 +1459,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--strict-api-check",
         action="store_true",
         help="Fail with non-zero exit code if offline api-check reports incompatibility.",
+    )
+    parser.add_argument(
+        "--skip-pck-audit",
+        action="store_true",
+        help="Skip offline Sts2Inspector pck-audit preflight for custom mods with a .pck archive.",
+    )
+    parser.add_argument(
+        "--strict-pck-audit",
+        action="store_true",
+        help="Fail with non-zero exit code if offline pck-audit reports errors.",
     )
     parser.add_argument(
         "--strict-localization",
