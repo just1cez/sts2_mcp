@@ -15,8 +15,11 @@ __pycache__/
 dist/
 build/
 
-# Local captures / logs / generated reports
+# Local captures / logs / generated reports / saves / snapshots
 screenshots/
 reports/
+snapshots/
+settings.save*
+*.bak*
 *.log
 *.png

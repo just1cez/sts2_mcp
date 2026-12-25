@@ -1,6 +1,6 @@
 # STS2 MCP Bridge HTTP Protocol Specification
 
-- **Protocol Version:** `1.1` (backward-compatible superset of `1.0`)
+- **Protocol Version:** `1.2` (backward-compatible superset of `1.1`)
 - **Target Game:** Slay the Spire 2 (`v0.111.1`, Godot 4.5.1 Mono / .NET 9)
 - **Transport:** HTTP/1.1 JSON over localhost loopback (`127.0.0.1`)
 - **Default Base URL:** `http://127.0.0.1:15526`
@@ -20,8 +20,10 @@ This document is the canonical contract between:
 | `STS2_MCP_PORT` | Bridge & Server | `15526` | TCP port on `127.0.0.1` |
 | `STS2_MCP_HOST` | Bridge | `127.0.0.1` | Bind host (loopback only for security) |
 | `STS2_MCP_BRIDGE_URL` | Server | `http://127.0.0.1:<STS2_MCP_PORT>` | Full bridge base URL (takes precedence over `STS2_MCP_PORT`) |
-| `STS2_MCP_SCREENSHOT_DIR` | Bridge & Server | `<temp>/sts2_mcp_screenshots` | Default output directory when `/screenshot` omits `path` |
-| `STS2_MCP_SNAPSHOT_DIR` | Bridge | `<temp>/sts2_mcp_snapshots` | Isolated directory for run checkpoints (never touches STS2 save files) |
+| `STS2_MCP_TIMEOUT_MS` | Bridge | `15000` | Main-thread dispatch timeout in milliseconds (clamped `500..120000`) |
+| `STS2_MCP_LOG_CAPACITY` | Bridge | `2000` | In-memory bridge log ring-buffer capacity (clamped `100..50000`) |
+| `STS2_MCP_SCREENSHOT_DIR` | Bridge & Server | Bridge: `<temp>/sts2_mcp_screenshots`; Server: `<PATH_TO_REPO>/screenshots` (fallback `<temp>/sts2_mcp_screenshots`) | Default output directory when `/screenshot` omits `path` |
+| `STS2_MCP_SNAPSHOT_DIR` | Bridge & Server | `<temp>/sts2_mcp_snapshots` | Isolated directory for run checkpoints (never touches STS2 save files) |
 | `STS2_STEAM_APP_ID` | Server | `2868840` | Steam App ID injected into `SteamAppId`/`SteamGameId` on direct launch |
 
 ### Conventions
@@ -77,6 +79,7 @@ Every endpoint returns the same JSON envelope:
 | --- | --- | --- |
 | `200` | — | Success (`ok: true`) |
 | `400` | `INVALID_ARGUMENT` | Missing/malformed JSON, unknown query parameter, invalid snapshot name, unknown action/helper/kind |
+| `403` | `FORBIDDEN` | Action or method invocation denied by safety allowlist/denylist (e.g. `POST /scene/action` `invoke`) |
 | `404` | `NOT_FOUND` | Unknown HTTP route, missing scene node, missing snapshot, or entity ID not found |
 | `409` | `STATE_VERSION_MISMATCH` | `expected_state_version` did not match current `state_version` |
 | `409` | `ILLEGAL_ACTION` | Action is not valid in the current screen/combat state |
@@ -112,7 +115,7 @@ Canonical values returned by `/health`, `/state`, and `/screenshot`:
 - `"unknown"` — Unrecognized scene (inspect `scene_path` via `/scene`)
 
 ### `overlay.type` values
-`"none"`, `"event"`, `"dialogue"`, `"rewards"`, `"card_reward"`, `"hand_select"`, `"card_select"`, `"shop"`, `"rest_site"`, `"treasure"`, `"modal"`, `"game_over"`, `"victory"`
+`"none"`, `"event"`, `"dialogue"`, `"rewards"`, `"card_reward"`, `"hand_select"`, `"card_select"`, `"shop"`, `"rest_site"`, `"treasure"`, `"modal"`, `"capstone"`, `"overlay"`, `"game_over"`, `"victory"`
 
 ### `level` values (logs)
 `"debug"`, `"info"`, `"warn"`, `"error"`, `"exception"`
@@ -127,17 +130,18 @@ Fast liveness & readiness check.
 **Response `data`:**
 ```json
 {
-  "bridge_version": "0.2.0",
-  "protocol_version": "1.1",
+  "bridge_version": "0.3.0",
+  "protocol_version": "1.2",
   "game_version": "v0.111.1",
   "pid": 12345,
   "uptime_ms": 18432,
   "screen": "main_menu",
   "ready": true,
   "is_idle": true,
+  "is_paused": false,
   "in_run": false,
   "in_combat": false,
-  "loaded_mods": ["Sts2McpBridge", "BaseLib", "SampleMod"],
+  "loaded_mods": ["Sts2McpBridge", "SampleLib", "SampleMod"],
   "state_version": 3
 }
 ```
@@ -212,12 +216,29 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
     "act_index": 0,
     "act_name": "Overgrowth",
     "floor": 1,
+    "act_floor": 1,
     "hp": 72,
     "max_hp": 72,
     "gold": 99,
     "room_type": "monster",
     "deck_count": 10,
     "max_potion_slots": 3,
+    "is_multiplayer": false,
+    "local_player_index": 0,
+    "players": [
+      {
+        "index": 0,
+        "character_id": "CHARACTER.SAMPLEMOD-SAMPLE_HERO",
+        "character_name": "Sample Hero",
+        "hp": 72,
+        "max_hp": 72,
+        "block": 0,
+        "gold": 99,
+        "is_local": true,
+        "is_alive": true,
+        "ended_turn": false
+      }
+    ],
     "relics": [
       {
         "id": "RELIC.FROZEN_PENDANT",
@@ -356,7 +377,8 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
 }
 ```
 
-**Notes on v1.1 combat fields:**
+**Notes on v1.1 / v1.2 state fields:**
+- `run.is_multiplayer` (`bool`), `run.local_player_index` (`int`), and `run.players[]` (additive co-op awareness in v1.2): in singleplayer runs `is_multiplayer` is `false` and `players` contains the 1 local player; in co-op runs all players appear with `is_local`, `is_alive`, `hp`/`max_hp`, `block`, `gold`, and `ended_turn`. Existing `run.*` and `combat.player.*` fields always reflect the local player unchanged.
 - `combat.player.orbs`: populated as `{ "capacity": int, "items": [...] }` whenever `PlayerCombatState.OrbQueue` exists (even if `items` is empty when `capacity > 0`, e.g. Defect), or `null` when the character has no orb queue (`capacity == 0` and `items` empty).
 - `combat.allies`: list of non-player allied creatures/pets (e.g. Necrobinder's Osty pet). Empty `[]` when no allies are present.
 - `combat.incoming_damage`: integer sum of `damage * hits` across all living enemies with attack intents this turn (`0` if none).
@@ -472,11 +494,11 @@ Executes a single action or a sequential batch of actions on the main thread.
 | `return_state` | `string` | `"standard"` | `"none"`, `"summary"`, `"standard"`, or `"full"` |
 | `stop_on_error` | `bool` | `true` | For batches, abort remaining actions on first failure |
 
-**Supported Actions (15):**
+**Supported Actions (16):**
 | Action | `params` Schema | Behavior |
 | --- | --- | --- |
 | `start_run` | `{ "character_id": string, "seed"?: string, "ascension"?: int, "should_save"?: bool, "force"?: bool }` | Start a new run with chosen character (accepts full `ModelId` or case-insensitive entry/name like `"SampleHero"` or `"IRONCLAD"`). Defaults `should_save: false` for safe save-slot isolation. If `force: true`, abandons/cleans up an active run first. |
-| `abandon_run` | `{}` | Abandon active run and return to main menu. |
+| `abandon_run` | `{ "delete_save"?: bool }` | Abandon active run and return to main menu. When called from `main_menu` with an existing save slot, requires `delete_save: true` (default `false` avoids accidentally deleting player saves). |
 | `continue_run` | `{}` | Continue saved run from main menu. |
 | `play_card` | `{ "card_index"?: int, "instance_id"?: string, "card_id"?: string, "target_index"?: int }` | Play a card from hand. `target_index` indexes `combat.enemies` (auto-selected if omitted and exactly 1 targetable enemy exists). |
 | `use_potion` | `{ "slot": int, "target_index"?: int }` | Use potion in 0-based `slot`. |
@@ -490,6 +512,7 @@ Executes a single action or a sequential batch of actions on the main thread.
 | `open_map` | `{}` | Open the Act map overlay during a run. |
 | `close_map` | `{}` | Close the Act map overlay during a run. |
 | `wait_idle` | `{ "timeout_ms"?: int }` | No-op action that waits until `is_idle == true`. |
+| `wait_for` | `{ "screen"?: string, "overlay_type"?: string, "in_combat"?: bool, "round_gte"?: int, "state_version_gt"?: int, "is_idle"?: bool, "log_contains"?: string, "event_kind"?: string, "node_path"?: string, "poll_interval_ms"?: int, "timeout_ms"?: int }` | Declarative predicate wait (v1.2). All specified conditions are AND-ed and evaluated every `poll_interval_ms` (default `50`, clamped `20..1000`) until satisfied or `timeout_ms` expires (`504 TIMEOUT` with `error.details.failed_predicates` and `error.details.last_observed`). |
 
 **Response `data`:**
 ```json
@@ -557,11 +580,11 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 }
 ```
 
-**Supported Helpers:**
+**Supported Helpers (18):**
 | `helper` | `params` Schema | Behavior |
 | --- | --- | --- |
 | `set_timescale` | `{ "scale": float }` | Sets `Engine.TimeScale` (clamped `0.1..10.0`). |
-| `spawn_card` | `{ "card_id": string, "pile"?: "hand"\|"draw"\|"discard"\|"deck", "count"?: int, "upgraded"?: bool }` | Adds card(s) to target pile (default `pile: "hand"`, `count: 1`). |
+| `spawn_card` | `{ "card_id": string, "pile"?: "hand"\|"draw"\|"discard"\|"exhaust"\|"deck", "count"?: int, "upgraded"?: bool }` | Adds card(s) to target pile (default `pile: "hand"`, `count: 1`). |
 | `spawn_relic` | `{ "relic_id": string }` | Grants a relic to the current player. |
 | `spawn_potion` | `{ "potion_id": string, "slot"?: int }` | Grants a potion to the current player. |
 | `set_hp` | `{ "hp": int, "max_hp"?: int, "target"?: "player"\|"enemy", "enemy_index"?: int }` | Sets HP (and optionally max HP) on player or target enemy. |
@@ -575,6 +598,8 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 | `open_room` | `{ "room_type": string, "event_id"?: string }` | Enters a room type (`"shop"`, `"rest"`, `"treasure"`, `"event"`, `"boss"`, etc.). |
 | `draw_cards` | `{ "count": int }` | Draws `count` cards in combat. |
 | `heal_full` | `{}` | Restores player to full HP. |
+| `pause_tree` | `{ "paused": bool }` | Sets `SceneTree.Paused` (v1.2). Bridge remains responsive via a `ProcessMode.Always` runtime helper node. |
+| `step_frames` | `{ "frames"?: int }` | Unpauses `SceneTree` for `frames` (`1..120`, default `1`) `ProcessFrame` ticks, then re-pauses (v1.2) for frame-accurate VFX/Spine inspection. |
 | `list_helpers` | `{}` | Returns the list of helpers implemented by the running bridge. |
 
 **Response `data`:**
@@ -595,7 +620,7 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 ---
 
 ### 4.7 `GET /catalog`
-Dynamically queries runtime-registered entities from `ModelDb` (and loaded mods). MUST include modded entities registered at runtime (e.g., custom character mods via BaseLib).
+Dynamically queries runtime-registered entities from `ModelDb` (and loaded mods). MUST include modded entities registered at runtime (e.g., custom character mods via third-party library mods).
 
 **Query Parameters:**
 | Name | Type | Default | Description |
@@ -648,8 +673,10 @@ Inspects the live Godot `SceneTree` starting at `path`.
 | `path` | `string` | `"/root"` | Starting Godot `NodePath` |
 | `max_depth` | `int` | `3` | Traversal depth (`0..12`) |
 | `filter` | `string` | `""` | Case-insensitive substring filter on node `name`, `godot_class`, or `csharp_type` (retains ancestor chain to matching nodes) |
+| `clickable_only` | `bool` | `false` | Filter to interactive UI nodes (`NClickableControl`, `BaseButton`, `NCardHolder`, `LineEdit`, `TextEdit`, `OptionButton`, `Range`) while retaining ancestor chain (v1.2) |
+| `type_filter` | `string` | `""` | Case-insensitive substring filter matching node's Godot class, C# type, or base type hierarchy (v1.2) |
 | `visible_only` | `bool` | `false` | Skip invisible `CanvasItem`/`Window` subtrees |
-| `include_props` | `bool` | `true` | Include transform/control/text/global_rect/animation properties |
+| `include_props` | `bool` | `true` | Include transform/control/text/global_rect/is_clickable/enabled/animation properties |
 | `max_nodes` | `int` | `300` | Safety cap on total serialized nodes (`1..2000`) |
 
 **Response `data`:**
@@ -659,6 +686,7 @@ Inspects the live Godot `SceneTree` starting at `path`.
   "node_count": 42,
   "truncated": false,
   "tree": {
+    "ref": "n0",
     "name": "root",
     "path": "/root",
     "godot_class": "Window",
@@ -674,7 +702,9 @@ Inspects the live Godot `SceneTree` starting at `path`.
       "rotation_degrees": 0.0,
       "z_index": 0,
       "modulate": "#ffffffff",
-      "text": null
+      "text": null,
+      "is_clickable": false,
+      "enabled": true
     },
     "animation": {
       "kind": "SpineSprite",
@@ -689,19 +719,22 @@ Inspects the live Godot `SceneTree` starting at `path`.
   }
 }
 ```
+- `ref` is a short deterministic per-snapshot handle (`"n0"`, `"n1"`, ...) stored in memory until the next `GET /scene` snapshot and accepted by `POST /scene/set`, `POST /scene/action`, and `POST /screenshot` (`highlight_paths`).
 - `props.global_rect` is populated on `Control` nodes (`GetGlobalRect()`); `null` on non-Control nodes.
+- `props.is_clickable` (`bool`) and `props.enabled` (`bool`) report whether a node is an interactive UI control and currently enabled.
 - `animation` is `null` for nodes that are not `AnimationPlayer`, `AnimatedSprite2D`, or Spine visual nodes.
 - `animation.animations` lists ALL available animation names (via GC-safe `MegaSprite` / `MegaSkeletonDataResource` for Spine, `GetAnimationList()` for `AnimationPlayer`, `SpriteFrames.GetAnimationNames()` for `AnimatedSprite2D`).
 
 ---
 
 ### 4.9 `POST /scene/set`
-Safely updates a node property on the Godot main thread (for UI/layout/animation debugging).
+Safely updates a node property on the Godot main thread (for UI/layout/animation debugging). Accepts `path` OR a `ref` from the latest `GET /scene` snapshot.
 
 **Request Body:**
 ```json
 {
   "path": "/root/NGame/SomePanel",
+  "ref": null,
   "property": "visible",
   "value": false
 }
@@ -717,9 +750,48 @@ Safely updates a node property on the Godot main thread (for UI/layout/animation
 ```json
 {
   "path": "/root/NGame/SomePanel",
+  "ref": "n3",
   "property": "visible",
   "old_value": true,
   "new_value": false
+}
+```
+
+---
+
+### 4.9b `POST /scene/action` (v1.2)
+Performs safe interactive UI actions or bounded method calls on a Godot node on the main thread (enabling interaction with custom mod UI controls). Target is specified by `path` OR `ref` from the latest `GET /scene` snapshot.
+
+**Request Body:**
+```json
+{
+  "path": null,
+  "ref": "n4",
+  "action": "click",
+  "text": null,
+  "method": null,
+  "args": []
+}
+```
+
+**Supported Actions:**
+| `action` | Extra Fields | Behavior |
+| --- | --- | --- |
+| `click` | — | Calls `NClickableControl.ForceClick()`, `BaseButton` press signal, or `NCardHolder.Pressed`. |
+| `focus` | — | Calls `Control.GrabFocus()`. |
+| `hover` | — | Triggers hover/mouse-entered behavior on a `Control` / `NClickableControl`. |
+| `set_text` | `text: string` | Sets `LineEdit.Text` or `TextEdit.Text` and emits `text_changed`. |
+| `invoke` | `method: string`, `args?: any[]` | Invokes a safe parameterless or primitive-argument method via C# reflection / `GodotObject.Call`. Dangerous methods (`Free`, `QueueFree`, `Execute`, `ShellOpen`, `Kill`, `Delete`, `System.IO`/`System.Diagnostics.Process` helpers) are rejected with `403 FORBIDDEN`. |
+
+**Response `data`:**
+```json
+{
+  "path": "/root/NGame/ModPanel/ToggleButton",
+  "ref": "n4",
+  "action": "click",
+  "method": null,
+  "result": null,
+  "message": "Clicked ToggleButton via NClickableControl.ForceClick()."
 }
 ```
 
@@ -731,11 +803,13 @@ Captures the game's Godot `Viewport` directly to a PNG file on the main thread (
 **Request Body:**
 ```json
 {
-  "path": "C:\\path\\to\\sts2_mcp\\screenshots\\combat_01.png",
+  "path": "<PATH_TO_REPO>/screenshots/combat_01.png",
   "viewport_path": null,
   "max_width": null,
   "crop_node_path": null,
   "crop_rect": null,
+  "annotate_clickable": false,
+  "highlight_paths": null,
   "include_base64": false
 }
 ```
@@ -745,21 +819,33 @@ Captures the game's Godot `Viewport` directly to a PNG file on the main thread (
 | --- | --- | --- | --- |
 | `path` | `string \| null` | `null` | Output PNG path; auto-generated inside `STS2_MCP_SCREENSHOT_DIR` if omitted |
 | `viewport_path` | `string \| null` | `null` | Optional `SubViewport` node path; uses primary root `Viewport` if omitted |
-| `max_width` | `int \| null` | `null` | Optional proportional downscale width (applied after cropping) before saving/encoding |
+| `max_width` | `int \| null` | `null` | Optional proportional downscale width (applied after cropping/annotation) before saving/encoding |
 | `crop_node_path` | `string \| null` | `null` | Optional Godot `NodePath` to a `Control` node (or `Node2D` with bounds); crops screenshot to its viewport-clamped `global_rect` |
 | `crop_rect` | `object \| null` | `null` | Optional explicit `{ "x": int, "y": int, "width": int, "height": int }` pixel crop rect (mutually exclusive with `crop_node_path`) |
+| `annotate_clickable` | `bool` | `false` | Draws high-contrast 2px bounding-box outlines onto the offscreen image copy around visible clickable UI nodes and returns `annotations[]` (v1.2; never modifies live scene) |
+| `highlight_paths` | `string[] \| null` | `null` | Optional list of Godot `NodePath`s or scene `ref`s (`"n0"`, ...) to outline onto the offscreen image copy and include in `annotations[]` (v1.2) |
 | `include_base64` | `bool` | `false` | Include base64-encoded PNG data in `data.png_base64` |
 
 **Response `data`:**
 ```json
 {
-  "path": "C:\\path\\to\\sts2_mcp\\screenshots\\combat_01.png",
+  "path": "<PATH_TO_REPO>/screenshots/combat_01.png",
   "width": 640,
   "height": 480,
   "full_width": 1920,
   "full_height": 1080,
   "cropped": true,
   "crop_rect": { "x": 120, "y": 240, "width": 640, "height": 480 },
+  "annotations": [
+    {
+      "ref": "n4",
+      "path": "/root/NGame/CurrentRun/CombatUi/EndTurnButton",
+      "name": "EndTurnButton",
+      "godot_class": "NEndTurnButton",
+      "rect": { "x": 1620, "y": 820, "width": 220, "height": 90 },
+      "color": "#ff4444"
+    }
+  ],
   "bytes": 142890,
   "timestamp_utc": "2026-12-22T23:41:12.450Z",
   "screen": "combat",
@@ -790,7 +876,7 @@ Saves the active run state to `<snapshot_dir>/<name>.json`.
 ```json
 {
   "name": "before_boss_01",
-  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+  "path": "<temp>/sts2_mcp_snapshots/before_boss_01.json",
   "bytes": 18420,
   "created_utc": "2026-12-23T00:20:01.123Z",
   "character_id": "CHARACTER.IRONCLAD",
@@ -823,7 +909,7 @@ Reloads a previously saved snapshot cleanly in memory (with `shouldSave: false` 
 ```json
 {
   "name": "before_boss_01",
-  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+  "path": "<temp>/sts2_mcp_snapshots/before_boss_01.json",
   "loaded": true,
   "settled": true,
   "is_idle": true,
@@ -839,12 +925,12 @@ Lists all saved snapshots in `STS2_MCP_SNAPSHOT_DIR`.
 **Response `data`:**
 ```json
 {
-  "directory": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots",
+  "directory": "<temp>/sts2_mcp_snapshots",
   "count": 1,
   "snapshots": [
     {
       "name": "before_boss_01",
-      "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json",
+      "path": "<temp>/sts2_mcp_snapshots/before_boss_01.json",
       "bytes": 18420,
       "modified_utc": "2026-12-23T00:20:01.123Z",
       "character_id": "CHARACTER.IRONCLAD",
@@ -872,14 +958,14 @@ Deletes a saved snapshot by name.
 {
   "name": "before_boss_01",
   "deleted": true,
-  "path": "C:\\Users\\...\\Temp\\sts2_mcp_snapshots\\before_boss_01.json"
+  "path": "<temp>/sts2_mcp_snapshots/before_boss_01.json"
 }
 ```
 
 ---
 
-### 4.12 `GET /mod/diagnose` (v1.1)
-Audits mod load status, reported mod errors, registered entity counts, and localization / SmartFormat integrity across all entities owned by the target mod (or all loaded mods).
+### 4.12 `GET /mod/diagnose` (v1.1 / v1.2 Harmony Audit)
+Audits mod load status, reported mod errors, registered entity counts, localization / SmartFormat integrity, and live Harmony patches / multi-mod conflicts (v1.2).
 
 **Query Parameters:**
 | Name | Type | Default | Description |
@@ -925,17 +1011,127 @@ Audits mod load status, reported mod errors, registered entity counts, and local
       "message": "Localization key not found in LocManager."
     }
   ],
+  "harmony_patches": [
+    {
+      "target_type": "MegaCrit.Sts2.Core.Models.CardModel",
+      "target_method": "CanPlay",
+      "owners": ["com.example.samplemod", "com.example.samplelib"],
+      "prefix_count": 1,
+      "postfix_count": 1,
+      "transpiler_count": 0,
+      "finalizer_count": 0,
+      "has_multi_mod_conflict": true
+    }
+  ],
+  "harmony_conflict_count": 1,
   "issue_count": 0,
   "summary": {
     "total_mods_checked": 1,
     "total_entities_checked": 56,
     "load_error_count": 0,
-    "localization_issue_count": 0
+    "localization_issue_count": 0,
+    "harmony_patch_count": 1,
+    "harmony_conflict_count": 1
   }
 }
 ```
 - Canonical `issue_type` values: `"missing_key"`, `"format_error"`, `"empty_text"`, `"unresolved_placeholder"`, `"exception"`.
-- `healthy` is `true` when `load_error_count == 0 && localization_issue_count == 0` and (when `mod_id` is specified) the requested mod was found and loaded.
+- `healthy` is `true` when `load_error_count == 0 && localization_issue_count == 0` and (when `mod_id` is specified) the requested mod was found and loaded. Multi-mod Harmony overlaps (`harmony_conflict_count`) are surfaced as diagnostic warnings and do not fail `healthy`.
+
+---
+
+### 4.13 `GET /events` (v1.2)
+Reads the bridge's lock-protected structured combat & run event ring buffer (default capacity `2000`, monotonic `seq >= 1`), populated from `CombatManager.Instance.History` (all 17 typed `CombatHistoryEntry` subclasses), `CombatManager` lifecycle events, and screen transitions, plus optional `RunState.MapPointHistory`. Non-blocking on buffered reads.
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `since_seq` | `int` | `0` | Return entries with `seq > since_seq` |
+| `limit` | `int` | `100` | Max entries returned (`1..1000`) |
+| `kind` | `string` | `""` | Optional comma-separated event kinds (e.g. `card_play_started,damage_received,power_received`) |
+| `round` | `int \| null` | `null` | Optional filter to a specific combat round number |
+| `actor` | `string` | `""` | Optional case-insensitive substring match against `actor_id` or `actor_name` |
+| `include_run_history` | `bool` | `false` | If `true`, includes `run_history` (`RunState.MapPointHistory` floor-by-floor progression) |
+
+**Canonical `kind` values:**
+- CombatHistory (17): `"card_play_started"`, `"card_play_finished"`, `"card_drawn"`, `"card_discarded"`, `"card_exhausted"`, `"card_generated"`, `"card_afflicted"`, `"creature_attacked"`, `"damage_received"`, `"block_gained"`, `"energy_spent"`, `"monster_performed_move"`, `"orb_channeled"`, `"potion_used"`, `"power_received"`, `"stars_modified"`, `"summoned"`
+- Lifecycle: `"combat_setup"`, `"combat_started"`, `"turn_started"`, `"turn_ended"`, `"combat_won"`, `"combat_ended"`, `"screen_changed"`
+
+**Response `data`:**
+```json
+{
+  "entries": [
+    {
+      "seq": 12,
+      "timestamp_utc": "2026-12-23T04:30:01.120Z",
+      "combat_id": 1,
+      "round": 1,
+      "side": "player",
+      "kind": "damage_received",
+      "actor_id": "MONSTER.JAW_WORM",
+      "actor_name": "Jaw Worm",
+      "summary": "Jaw Worm took 6 damage (blocked 0)",
+      "details": {
+        "damage": 6,
+        "blocked": 0,
+        "unblocked": 6,
+        "was_killed": false
+      }
+    }
+  ],
+  "latest_seq": 12,
+  "oldest_seq": 1,
+  "dropped_count": 0,
+  "total_buffered": 12,
+  "has_more": false,
+  "run_history": null
+}
+```
+
+---
+
+### 4.14 `GET /perf` (v1.2)
+Returns live Godot 4 `Performance.GetMonitor(...)` metrics, orphan-node counts, and .NET GC/memory telemetry, with optional in-memory baseline reset and delta comparison for leak detection.
+
+**Query Parameters:**
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `reset_baseline` | `bool` | `false` | Save the current reading as the in-memory baseline for future diffs |
+| `diff_baseline` | `bool` | `true` | Include `delta` comparing current metrics against stored baseline (if one exists) |
+
+**Response `data`:**
+```json
+{
+  "timestamp_utc": "2026-12-23T04:31:00.000Z",
+  "fps": 60.0,
+  "process_ms": 2.4,
+  "physics_ms": 0.1,
+  "memory_static_bytes": 184549376,
+  "memory_static_max_bytes": 210000000,
+  "object_count": 14820,
+  "node_count": 1942,
+  "orphan_node_count": 4,
+  "draw_calls": 185,
+  "video_mem_bytes": 312475648,
+  "gc_heap_bytes": 96468992,
+  "gc_gen0": 42,
+  "gc_gen1": 12,
+  "gc_gen2": 3,
+  "working_set_bytes": 845152256,
+  "is_paused": false,
+  "baseline_set": true,
+  "baseline_timestamp_utc": "2026-12-23T04:30:00.000Z",
+  "delta": {
+    "elapsed_ms": 60000,
+    "orphan_node_delta": 0,
+    "node_delta": 12,
+    "object_delta": 45,
+    "memory_static_delta_bytes": 1048576,
+    "gc_heap_delta_bytes": 2097152,
+    "working_set_delta_bytes": 4194304
+  }
+}
+```
 
 ---
 

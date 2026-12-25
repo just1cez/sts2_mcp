@@ -24,7 +24,7 @@
   "name": "STS2 MCP Bridge",
   "author": "sts2_mcp",
   "description": "Local HTTP bridge for MCP automation and mod testing",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "min_game_version": "0.111.1",
   "has_pck": false,
   "has_dll": true,
@@ -66,7 +66,7 @@ public static class ModEntry
 - **Therefore:** Inside `ModEntry.Initialize()`, attach `Log.LogCallback` and start the HTTP listener thread, **but DO NOT** call `ModelDb`, `LocManager`, `NDevConsole.Instance`, or `AssemblyInfo` until `NGame.Instance != null && NGame.Instance.GameStartupComplete.IsCompleted`.
 
 ### `settings.save` & Environment Variables
-Location: `C:\Users\<User>\AppData\Roaming\SlayTheSpire2\steam\<SteamId>\settings.save` (`MegaCrit.Sts2.Core.Saves.SettingsSave`).
+Location: `%APPDATA%\SlayTheSpire2\steam\<SteamId>\settings.save` (`MegaCrit.Sts2.Core.Saves.SettingsSave`).
 - `mod_settings.mods_enabled` (`ModSettings.PlayerAgreedToModLoading`): **MUST be `true`**, otherwise `ModManager.TryLoadMod` skips every mod with `ModLoadState.Disabled`.
 - `mod_settings.mod_list` (`List<SettingsSaveMod>` with `id`, `source` (`"mods_directory"` / `"steam_workshop"`), `is_enabled`):
   - `ModSettings.IsModDisabled(string? id, ModSource source)` checks `ModList.Any(m => m.Id == id && m.Source == source && !m.IsEnabled)`.
@@ -281,8 +281,8 @@ For `/debug/helper` operations where DevConsole only supports additive deltas (e
 
 **Namespaces:** `MegaCrit.Sts2.Core.Models`, `MegaCrit.Sts2.Core.Modding`, `MegaCrit.Sts2.Core.Localization`
 
-### CRITICAL: Enumerating Vanilla + Modded Models (BaseLib / Custom Mods)
-- `ModelDb.AllCharacters` is a hardcoded 5-element vanilla array (`Ironclad, Silent, Regent, Necrobinder, Defect`) unless Harmony-patched by a library mod like BaseLib.
+### CRITICAL: Enumerating Vanilla + Modded Models (Custom / Library Mods)
+- `ModelDb.AllCharacters` is a hardcoded 5-element vanilla array (`Ironclad, Silent, Regent, Necrobinder, Defect`) unless Harmony-patched by a third-party library mod.
 - **ALWAYS enumerate via `ModelDb.All`** (`IEnumerable<AbstractModel>`, backed by `_contentById.Values` populated from `ModelDb.AllAbstractModelSubtypes` = vanilla + `ReflectionHelper.GetSubtypesInMods<AbstractModel>()` + `ModelDb.Inject(Type)`):
 ```csharp
 var characters = ModelDb.All.OfType<CharacterModel>().Where(m => !m.IsMock);
@@ -825,5 +825,85 @@ File.WriteAllText(snapshotPath, json);
 - **3-Layer Localization Diagnostic Check (for `GET /mod/diagnose`):**
   1. **Missing key / fallback check:** `!locString.Exists()` -> `missing_key` error; `locString.Exists() && !LocManager.Instance.GetTable(locString.LocTable).IsLocalKey(locString.LocEntryKey)` -> optional `english_fallback` warning when language != `"eng"`.
   2. **SmartFormat syntax check:** `LocValidator.ValidateFormatString(rawText, out string? syntaxError)` (public static in `MegaCrit.Sts2.Core.Localization`!) -> catches malformed braces/selectors/pluralization syntax!
-  3. **Runtime format check:** Inspect `LocManager.Instance.ValidationErrors`, AND capture `Log.Error` count (or check formatted output from `GetFormattedText()` / `card.GetDescriptionForPile(PileType.None)` / `relic.DynamicDescription.GetFormattedText()` / `power.SmartDescription.GetFormattedText()`) — if `rawText` contains `{` and `GetFormattedText()` either triggered a `"Localization formatting error!"` log or still contains unresolved `{Identifier}` tokens (outside BBCode `[...]`), report `format_error`!
+  3. **Runtime format check:** Inspect `LocManager.Instance.ValidationErrors`, AND capture `Log.Error` count (or check formatted output from `GetFormattedText()` / `card.GetDescriptionForPile(PileType.None)` / `relic.DynamicDescription.GetFormattedText()` / `power.GetDumbHoverTip().Description`) — if `rawText` contains `{` and `GetFormattedText()` either triggered a `"Localization formatting error!"` log or still contains unresolved `{Identifier}` tokens (outside BBCode `[...]`), report `format_error`!
+
+---
+
+## (m) v0.3.0 Bridge APIs: Event History, Co-op State, Godot 4.5.1 Perf & Harmony Introspection
+
+**Namespaces:** `MegaCrit.Sts2.Core.Combat`, `MegaCrit.Sts2.Core.Combat.History`, `MegaCrit.Sts2.Core.Combat.History.Entries`, `MegaCrit.Sts2.Core.Runs`, `MegaCrit.Sts2.Core.Runs.History`, `MegaCrit.Sts2.Core.Context`, `Godot`, `HarmonyLib`
+
+### 1. `CombatManager.Instance.History` (`CombatHistory` & 17 Entry Subclasses)
+- `CombatManager.Instance.History` (`MegaCrit.Sts2.Core.Combat.History.CombatHistory`):
+  - `public event Action Changed`
+  - `public IEnumerable<CombatHistoryEntry> Entries { get; }` (backed by `private readonly List<CombatHistoryEntry> _entries`)
+  - `public IEnumerable<CardPlayStartedEntry> CardPlaysStarted { get; }`
+  - `public IEnumerable<CardPlayFinishedEntry> CardPlaysFinished { get; }`
+  - **CRITICAL TRAP in `CombatHistory.Clear()`:** `Clear()` clears `_entries` AND invokes `Changed?.Invoke()`! Any incremental recorder tracking `_lastRecordedCount` MUST reset `_lastRecordedCount = 0` whenever `count < _lastRecordedCount` so entries in subsequent combats are never skipped!
+- Base class `MegaCrit.Sts2.Core.Combat.History.CombatHistoryEntry` *(note: in `.History`, NOT `.History.Entries`!)*:
+  - Public: `Creature Actor`, `CombatHistory History`, `string HumanReadableString`, `string Description`, `bool HappenedThisTurn(ICombatState state)`, `bool HappenedLastPlayerTurn(Player player)`.
+  - **NOTE:** `RoundNumber` (`int`) and `CurrentSide` (`CombatSide`) are **`private` properties** on `CombatHistoryEntry`! Capture round/side live inside `Changed` from `CombatManager.Instance.DebugOnlyGetState()` (or via `BindingFlags.Instance | BindingFlags.NonPublic`).
+- All **17 concrete subclasses** in `MegaCrit.Sts2.Core.Combat.History.Entries`:
+  1. `BlockGainedEntry`: `int Amount`, `Creature Receiver`, `ValueProp Props`, `CardPlay? CardPlay`
+  2. `CardAfflictedEntry`: `CardModel Card`, `AfflictionModel Affliction`
+  3. `CardDiscardedEntry`: `CardModel Card`
+  4. `CardDrawnEntry`: `CardModel Card`, `bool FromHandDraw`
+  5. `CardExhaustedEntry`: `CardModel Card`
+  6. `CardGeneratedEntry`: `CardModel Card`, `Player? Creator`
+  7. `CardPlayStartedEntry`: `CardPlay CardPlay` (`Card`, `Player`, `Target`, `ResultPile`, `Resources`, `IsAutoPlay`, `PlayIndex`, `PlayCount`)
+  8. `CardPlayFinishedEntry`: `CardPlay CardPlay`, `bool WasEthereal`
+  9. `CreatureAttackedEntry`: `IReadOnlyList<DamageResult> DamageResults` (`DamageResult`: `Receiver`, `Props`, `BlockedDamage`, `UnblockedDamage`, `OverkillDamage`, `TotalDamage`, `WasBlockBroken`, `WasFullyBlocked`, `WasTargetKilled`)
+  10. `DamageReceivedEntry`: `DamageResult Result`, `Creature Receiver`, `Creature? Dealer`, `CardModel? CardSource`
+  11. `EnergySpentEntry`: `int Amount`
+  12. `MonsterPerformedMoveEntry`: `MonsterModel Monster`, `MoveState Move`, `IEnumerable<Creature> Targets`
+  13. `OrbChanneledEntry`: `OrbModel Orb`
+  14. `PotionUsedEntry`: `PotionModel Potion`, `Creature? Target`
+  15. `PowerReceivedEntry`: `PowerModel Power`, `decimal Amount`, `Creature? Applier`
+  16. `StarsModifiedEntry`: `int Amount`
+  17. `SummonedEntry`: `int Amount`
+
+### 2. `CombatManager` Lifecycle Events (Exact Delegate Signatures)
+- `public event Action<CombatState> CombatSetUp`
+- `public event Action<CombatState> CombatBegan`
+- `public event Action<CombatRoom> CombatEnded` *(parameter is `CombatRoom`, NOT `CombatState`!)*
+- `public event Action<CombatRoom> CombatWon` *(parameter is `CombatRoom`, NOT `CombatState`!)*
+- `public event Action<CombatState> CreaturesChanged`
+- `public event Action<CombatState> TurnStarted`
+- `public event Action<CombatState> TurnEnded`
+- `public event Action<Player, bool> PlayerEndedTurn` *(2nd arg = `canBackOut`)*
+- `public event Action<Player> PlayerUnendedTurn`
+- `public event Action<CombatState> AboutToSwitchToEnemyTurn`
+- `public event Action<CombatState> PlayerActionsDisabledChanged`
+- Also `CombatManager.Instance.CurrentCombatId` (`CombatId?`).
+
+### 3. `RunState.MapPointHistory` & Co-op `RunState.Players`
+- `RunState.MapPointHistory`: `IReadOnlyList<IReadOnlyList<MapPointHistoryEntry>>` (outer index = act index, inner index = floor within act).
+- `MapPointHistoryEntry` (`MegaCrit.Sts2.Core.Runs.History`):
+  - `MapPointType MapPointType`, `List<MapPointRoomHistoryEntry> Rooms`, `List<PlayerMapPointHistoryEntry> PlayerStats`, `PlayerMapPointHistoryEntry GetEntry(ulong playerId)`.
+- `MapPointRoomHistoryEntry` (`MegaCrit.Sts2.Core.Runs.History`):
+  - `RoomType RoomType`, `ModelId? ModelId`, `List<ModelId> MonsterIds`, `int TurnsTaken`.
+- `PlayerMapPointHistoryEntry` (`MegaCrit.Sts2.Core.Runs` — *note namespace!*):
+  - `PlayerId`, `GoldGained`, `GoldSpent`, `GoldLost`, `CurrentGold`, `CurrentHp`, `MaxHp`, `DamageTaken`, `HpHealed`, `MaxHpGained`, `MaxHpLost`, `CardsGained`, `CardsRemoved`, `UpgradedCards`, `RestSiteChoices`, `BoughtRelics`, `BoughtPotions`, `BoughtColorless`, `EventChoices`, `CardChoices`, `RelicChoices`, `PotionChoices`, `PotionUsed`, `PotionDiscarded`.
+- Co-op player state (`RunState.Players` — `IReadOnlyList<Player>`):
+  - `bool isMultiplayer = runState.Players.Count > 1;`
+  - `int localPlayerIndex = runState.GetPlayerSlotIndex(LocalContext.GetMe(runState));`
+  - Per `Player p`: `p.NetId`, `p.Character.Id`, `p.Character.Title.GetFormattedText()`, `p.Creature.CurrentHp`, `p.Creature.MaxHp`, `p.Creature.Block`, `p.Creature.IsAlive`, `p.Gold`, `isLocal = LocalContext.IsMe(p)`, and during combat `endedTurn = CombatManager.Instance.IsInProgress && CombatManager.Instance.IsPlayerReadyToEndTurn(p)`.
+
+### 4. Godot 4.5.1 `Performance.Monitor` & `SceneTree` Pause / Frame-Stepping
+- `Godot.Performance.GetMonitor(Performance.Monitor monitor)` -> `double`:
+  - Verified enum members: `TimeFps`, `TimeProcess` *(seconds -> `* 1000.0` for ms)*, `TimePhysicsProcess` *(seconds -> `* 1000.0` for ms)*, `MemoryStatic`, `MemoryStaticMax`, `ObjectCount`, `ObjectResourceCount`, `ObjectNodeCount`, `ObjectOrphanNodeCount`, `RenderTotalObjectsInFrame`, `RenderTotalPrimitivesInFrame`, `RenderTotalDrawCallsInFrame`, `RenderVideoMemUsed`, `RenderTextureMemUsed`, `RenderBufferMemUsed`.
+- Pause / frame-stepping (`Godot.SceneTree` & `Godot.Node`):
+  - `Node.ProcessModeEnum.Always` (`= 3`) — attach a helper `Node` with `ProcessMode = Node.ProcessModeEnum.Always` to `tree.Root` so `CallDeferred` / `_Process` continue executing when `tree.Paused = true`.
+  - `SceneTree.Paused` (`bool`), `SceneTree.GetFrame()` (`long`), `SceneTree.SignalName.ProcessFrame` (`event Action ProcessFrame`).
+
+### 5. `0Harmony.dll` Live Patch Introspection (`HarmonyLib`)
+- `IEnumerable<MethodBase> methods = Harmony.GetAllPatchedMethods();`
+- `Patches? info = Harmony.GetPatchInfo(method);`
+- `HarmonyLib.Patches`:
+  - Public readonly **fields**: `Prefixes`, `Postfixes`, `Transpilers`, `Finalizers`, `InnerPrefixes`, `InnerPostfixes` (`ReadOnlyCollection<Patch>`).
+  - Public **property**: `Owners` (`ReadOnlyCollection<string>`).
+- `HarmonyLib.Patch`:
+  - Public readonly **fields**: `owner` (`string`), `priority` (`int`), `index` (`int`), `before` (`string[]`), `after` (`string[]`).
+  - Public **property**: `PatchMethod` (`MethodInfo`).
+
 
