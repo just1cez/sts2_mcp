@@ -24,7 +24,7 @@
   "name": "STS2 MCP Bridge",
   "author": "sts2_mcp",
   "description": "Local HTTP bridge for MCP automation and mod testing",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "min_game_version": "0.111.1",
   "has_pck": false,
   "has_dll": true,
@@ -905,5 +905,45 @@ File.WriteAllText(snapshotPath, json);
 - `HarmonyLib.Patch`:
   - Public readonly **fields**: `owner` (`string`), `priority` (`int`), `index` (`int`), `before` (`string[]`), `after` (`string[]`).
   - Public **property**: `PatchMethod` (`MethodInfo`).
+
+---
+
+## (n) v0.4.0 Co-op / Local ENet Lobby & Synchronizer APIs
+
+**Namespaces:** `MegaCrit.Sts2.Core.Multiplayer`, `MegaCrit.Sts2.Core.Multiplayer.Connection`, `MegaCrit.Sts2.Core.Multiplayer.Game`, `MegaCrit.Sts2.Core.Multiplayer.Game.Lobby`, `MegaCrit.Sts2.Core.Entities.Multiplayer`, `MegaCrit.Sts2.Core.GameActions`
+
+### 1. Local ENet Co-op Lobby Hosting & Joining (No Steam Lobby Required)
+- **Host:**
+  - `var netService = new NetHostGameService(PeerVersionInfo.LocalDefault());`
+  - `NetErrorInfo? err = netService.StartENetHost(ushort port, int maxClients);` *(default test port `33771`, `maxClients: 2..4`)*
+  - `var lobby = new StartRunLobby(GameMode.Standard, netService, IStartRunLobbyListener listener, int maxPlayers);`
+  - `lobby.AddLocalHostPlayer(new UnlockState(SaveManager.Instance.Progress), SaveManager.Instance.Progress.MaxMultiplayerAscension);`
+- **Client:**
+  - `var initializer = new ENetClientConnectionInitializer(ulong netId, string ip, ushort port);`
+  - `var joinFlow = new JoinFlow(new NetClientGameService(PeerVersionInfo.LocalDefault()));`
+  - `JoinResult res = await joinFlow.Begin(initializer, tree);` *(must run on Godot main thread)*
+  - When `res.sessionState == RunSessionState.InLobby`: `var lobby = new StartRunLobby(res.gameMode, joinFlow.NetService, listener, -1); lobby.InitializeFromMessage(res.joinResponse.Value);`
+- **Lobby Controls & Frame Pumping:**
+  - While the lobby is active (before `RunManager.Instance` takes ownership of `NetService`), pump `lobby.NetService.Update()` every frame from a `SceneTree.ProcessFrame` callback!
+  - `lobby.SetLocalCharacter(CharacterModel)`, `lobby.SetSeed(string)`, `lobby.SyncAscensionChange(int)`, `lobby.SetReady(bool)`.
+  - When all players call `SetReady(true)`, `IStartRunLobbyListener.BeginRun(string seed, List<ActModel> acts, IReadOnlyList<ModifierModel> modifiers)` triggers on both host and clients.
+  - Embark cleanly with zero save-slot pollution:
+    `await NGame.Instance.StartNewMultiplayerRun(lobby, shouldSave: false, acts, modifiers, seed, lobby.Ascension);`
+    followed by `lobby.CleanUp(disconnectSession: false);`.
+
+### 2. In-Run Co-op Synchronizers & Actions (`RunManager.Instance`)
+- **Map Voting (`RunManager.Instance.MapSelectionSynchronizer`):**
+  - Read: `MapVote? vote = RunManager.Instance.MapSelectionSynchronizer.GetVote(Player);` (`MapVote` fields: `MapCoord coord`, `int mapGenerationCount`).
+  - Vote/Cancel: enqueue `new VoteForMapCoordAction(Player, new MapLocation(runState.CurrentMapCoord, runState.CurrentActIndex), MapVote? destination)` via `RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(...)` (`destination: null` cancels the active vote).
+- **Shared Events (`RunManager.Instance.EventSynchronizer`):**
+  - `bool IsShared` *(only safe when an event is active)*, `uint? GetPlayerVote(Player)`, `void ChooseLocalOption(int index)`.
+- **Treasure Relic Voting (`RunManager.Instance.TreasureRoomRelicSynchronizer`):**
+  - `IReadOnlyList<RelicModel> CurrentRelics`, `PlayerVote GetPlayerVote(Player)` (`bool voteReceived`, `int? index`), `void PickRelicLocally(int? index)`, `void SkipRelicLocally()`.
+- **Act Transition Sync (`RunManager.Instance.ActChangeSynchronizer`):**
+  - `bool IsWaitingForOtherPlayers()`, enqueue `new VoteToMoveToNextActAction(Player, runState.CurrentActIndex)`.
+- **Combat End-Turn Ready & Undo (`CombatManager.Instance`):**
+  - `bool IsPlayerReadyToEndTurn(Player)` — true when player pressed End Turn and is waiting for teammates.
+  - Undo: enqueue `new UndoEndPlayerTurnAction(Player, int turnNumber)` via `RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(...)`, invoking `CombatManager.Instance.UndoReadyToEndTurn(player)`.
+
 
 

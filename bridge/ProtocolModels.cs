@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace Sts2McpBridge;
 
 // ---------------------------------------------------------------------------
-// Request DTOs matching docs/protocol.md v1.2
+// Request DTOs matching docs/protocol.md v1.3
 // ---------------------------------------------------------------------------
 
 public sealed class ActionItemRequest
@@ -174,7 +174,7 @@ public sealed class SnapshotLoadRequest
 }
 
 // ---------------------------------------------------------------------------
-// Response DTOs matching docs/protocol.md v1.2
+// Response DTOs matching docs/protocol.md v1.3
 // ---------------------------------------------------------------------------
 
 public sealed record ActionExecutionItemResult(
@@ -183,7 +183,8 @@ public sealed record ActionExecutionItemResult(
     [property: JsonPropertyName("ok")] bool Ok,
     [property: JsonPropertyName("message")] string Message,
     [property: JsonPropertyName("elapsed_ms")] long ElapsedMs,
-    [property: JsonPropertyName("error")] BridgeErrorDto? Error
+    [property: JsonPropertyName("error")] BridgeErrorDto? Error,
+    [property: JsonPropertyName("details")] [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object? Details = null
 );
 
 public sealed record ActResponseDto(
@@ -219,6 +220,14 @@ public static class ParamHelpers
         if (p is null || !p.TryGetValue(key, out var el)) return null;
         if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var n)) return n;
         if (el.ValueKind == JsonValueKind.String && long.TryParse(el.GetString(), out var sn)) return sn;
+        return null;
+    }
+
+    public static ulong? GetULong(Dictionary<string, JsonElement>? p, string key)
+    {
+        if (p is null || !p.TryGetValue(key, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetUInt64(out var n)) return n;
+        if (el.ValueKind == JsonValueKind.String && ulong.TryParse(el.GetString(), out var sn)) return sn;
         return null;
     }
 

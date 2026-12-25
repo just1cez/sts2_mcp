@@ -19,6 +19,7 @@ using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -40,19 +41,30 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using MegaCrit.Sts2.Core.Nodes.Screens.TreasureRoomRelic;
 using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Executes native STS2 game actions on Godot's main thread (protocol v1.2: 16 actions),
+/// Executes native STS2 game actions on Godot's main thread (protocol v1.3: 18 actions incl. Co-op
+/// undo_end_turn, vote_next_act, map_move voting/cancel, shared events & treasure voting),
 /// enforces expected_state_version, handles all 5 grid card-select screens + hand_select +
 /// rooms + overlays cleanly, and waits for ActionQueue / animations to settle.
 /// </summary>
 public sealed class ActionExecutor
 {
+    private sealed record ActionDispatchResult(
+        string Message,
+        bool ShouldBumpVersion,
+        bool ShouldWaitIdle,
+        object? Details = null);
+
     private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    private static readonly PropertyInfo? EventOptionButtonIndexProp =
+        typeof(NEventOptionButton).GetProperty("Index", PrivateInstance | BindingFlags.Public);
 
     private static readonly FieldInfo? HandSelectConfirmButtonField =
         typeof(NPlayerHand).GetField("_selectModeConfirmButton", PrivateInstance);
@@ -159,15 +171,15 @@ public sealed class ActionExecutor
 
             try
             {
-                var (msg, shouldWaitIdle) = await ExecuteSingleActionAsync(actionName, item.Params, remainingBudget, ct)
+                var dispatch = await ExecuteSingleActionAsync(actionName, item.Params, remainingBudget, request.WaitForIdle, ct)
                     .ConfigureAwait(false);
 
-                if (shouldWaitIdle)
+                if (dispatch.ShouldBumpVersion)
                 {
                     _versionTracker.Bump();
                 }
 
-                if (request.WaitForIdle && shouldWaitIdle)
+                if (request.WaitForIdle && dispatch.ShouldWaitIdle)
                 {
                     var idleRemaining = Math.Max(150, timeoutMs - (int)batchSw.ElapsedMilliseconds);
                     var settled = await WaitForIdleAsync(idleRemaining, ct).ConfigureAwait(false);
@@ -178,7 +190,7 @@ public sealed class ActionExecutor
                 }
 
                 itemSw.Stop();
-                results.Add(new ActionExecutionItemResult(i, actionName, true, msg, itemSw.ElapsedMilliseconds, null));
+                results.Add(new ActionExecutionItemResult(i, actionName, true, dispatch.Message, itemSw.ElapsedMilliseconds, null, dispatch.Details));
             }
             catch (BridgeException bex)
             {
@@ -316,10 +328,11 @@ public sealed class ActionExecutor
         }
     }
 
-    private async Task<(string Message, bool ShouldWaitIdle)> ExecuteSingleActionAsync(
+    private async Task<ActionDispatchResult> ExecuteSingleActionAsync(
         string action,
         Dictionary<string, JsonElement>? p,
         int timeoutMs,
+        bool waitForIdle,
         CancellationToken ct)
     {
         switch (action)
@@ -328,57 +341,99 @@ public sealed class ActionExecutor
             {
                 var waitTimeout = Math.Clamp(ParamHelpers.GetInt(p, "timeout_ms") ?? timeoutMs, 100, 60000);
                 var settled = await WaitForIdleAsync(waitTimeout, ct).ConfigureAwait(false);
-                return (settled ? "Game is idle." : $"Timed out waiting for idle after {waitTimeout}ms.", false);
+                return new ActionDispatchResult(
+                    settled ? "Game is idle." : $"Timed out waiting for idle after {waitTimeout}ms.",
+                    ShouldBumpVersion: false,
+                    ShouldWaitIdle: false);
             }
 
             case "wait_for":
-                return (await ExecuteWaitForAsync(p, timeoutMs, ct).ConfigureAwait(false), false);
+                return new ActionDispatchResult(
+                    await ExecuteWaitForAsync(p, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: false,
+                    ShouldWaitIdle: false);
 
             case "start_run":
-                return (await ExecuteStartRunAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await ExecuteStartRunAsync(p, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "abandon_run":
-                return (await ExecuteAbandonRunAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await ExecuteAbandonRunAsync(p, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "continue_run":
-                return (await ExecuteContinueRunAsync(timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await ExecuteContinueRunAsync(timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "play_card":
-                return (await _dispatcher.RunAsync(() => ExecutePlayCardOnMainThread(p), timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await _dispatcher.RunAsync(() => ExecutePlayCardOnMainThread(p), timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "use_potion":
-                return (await _dispatcher.RunAsync(() => ExecuteUsePotionOnMainThread(p), timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await _dispatcher.RunAsync(() => ExecuteUsePotionOnMainThread(p), timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "discard_potion":
-                return (await _dispatcher.RunAsync(() => ExecuteDiscardPotionOnMainThread(p), timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await _dispatcher.RunAsync(() => ExecuteDiscardPotionOnMainThread(p), timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "end_turn":
-                return (await _dispatcher.RunAsync(ExecuteEndTurnOnMainThread, timeoutMs, ct).ConfigureAwait(false), true);
+                return await ExecuteEndTurnAsync(timeoutMs, waitForIdle, ct).ConfigureAwait(false);
+
+            case "undo_end_turn":
+                return await ExecuteUndoEndTurnAsync(timeoutMs, waitForIdle, ct).ConfigureAwait(false);
+
+            case "vote_next_act":
+                return await _dispatcher.RunAsync(ExecuteVoteNextActOnMainThread, timeoutMs, ct).ConfigureAwait(false);
 
             case "choose_option":
-                return (await ExecuteChooseOptionAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
+                return await ExecuteChooseOptionAsync(p, timeoutMs, ct).ConfigureAwait(false);
 
             case "choose_cards":
-                return (await ExecuteChooseCardsAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await ExecuteChooseCardsAsync(p, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "proceed":
-                return (await ExecuteProceedAsync(timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await ExecuteProceedAsync(timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "skip":
-                return (await _dispatcher.RunAsync(ExecuteSkipOnMainThread, timeoutMs, ct).ConfigureAwait(false), true);
+                return await _dispatcher.RunAsync(ExecuteSkipOnMainThread, timeoutMs, ct).ConfigureAwait(false);
 
             case "map_move":
-                return (await _dispatcher.RunAsync(() => ExecuteMapMoveOnMainThread(p), timeoutMs, ct).ConfigureAwait(false), true);
+                return await ExecuteMapMoveAsync(p, timeoutMs, waitForIdle, ct).ConfigureAwait(false);
 
             case "open_map":
-                return (await _dispatcher.RunAsync(ExecuteOpenMapOnMainThread, timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await _dispatcher.RunAsync(ExecuteOpenMapOnMainThread, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             case "close_map":
-                return (await _dispatcher.RunAsync(ExecuteCloseMapOnMainThread, timeoutMs, ct).ConfigureAwait(false), true);
+                return new ActionDispatchResult(
+                    await _dispatcher.RunAsync(ExecuteCloseMapOnMainThread, timeoutMs, ct).ConfigureAwait(false),
+                    ShouldBumpVersion: true,
+                    ShouldWaitIdle: true);
 
             default:
                 throw BridgeException.InvalidArgument(
-                    $"Unknown action '{action}'. Supported: start_run, abandon_run, continue_run, play_card, use_potion, discard_potion, end_turn, choose_option, choose_cards, proceed, skip, map_move, open_map, close_map, wait_idle, wait_for.");
+                    $"Unknown action '{action}'. Supported: start_run, abandon_run, continue_run, play_card, use_potion, discard_potion, end_turn, undo_end_turn, vote_next_act, choose_option, choose_cards, proceed, skip, map_move, open_map, close_map, wait_idle, wait_for.");
         }
     }
 
@@ -393,6 +448,11 @@ public sealed class ActionExecutor
         var wantLogContains = ParamHelpers.GetString(p, "log_contains");
         var wantEventKind = ParamHelpers.GetString(p, "event_kind")?.Trim();
         var wantNodePath = ParamHelpers.GetString(p, "node_path")?.Trim();
+        var wantLobbyPlayerCountGte = ParamHelpers.GetInt(p, "lobby_player_count_gte");
+        var wantInRun = ParamHelpers.GetBool(p, "in_run");
+        var wantAllPlayersReadyEndTurn = ParamHelpers.GetBool(p, "all_players_ready_end_turn");
+        var wantTeammateEndedTurn = ParamHelpers.GetBool(p, "teammate_ended_turn");
+        var wantMapVotesCountGte = ParamHelpers.GetInt(p, "map_votes_count_gte");
         var explicitSinceSeq = ParamHelpers.GetLong(p, "since_seq");
         var fresh = ParamHelpers.GetBool(p, "fresh") ?? false;
 
@@ -405,12 +465,17 @@ public sealed class ActionExecutor
             wantIsIdle.HasValue ||
             !string.IsNullOrWhiteSpace(wantLogContains) ||
             !string.IsNullOrWhiteSpace(wantEventKind) ||
-            !string.IsNullOrWhiteSpace(wantNodePath);
+            !string.IsNullOrWhiteSpace(wantNodePath) ||
+            wantLobbyPlayerCountGte.HasValue ||
+            wantInRun.HasValue ||
+            wantAllPlayersReadyEndTurn.HasValue ||
+            wantTeammateEndedTurn.HasValue ||
+            wantMapVotesCountGte.HasValue;
 
         if (!hasPredicate)
         {
             throw BridgeException.InvalidArgument(
-                "wait_for requires at least one predicate (screen, overlay_type, in_combat, round_gte, state_version_gt, is_idle, log_contains, event_kind, node_path).");
+                "wait_for requires at least one predicate (screen, overlay_type, in_combat, round_gte, state_version_gt, is_idle, log_contains, event_kind, node_path, lobby_player_count_gte, in_run, all_players_ready_end_turn, teammate_ended_turn, map_votes_count_gte).");
         }
 
         var pollMs = Math.Clamp(ParamHelpers.GetInt(p, "poll_interval_ms") ?? 50, 20, 1000);
@@ -462,13 +527,57 @@ public sealed class ActionExecutor
                     _eventRecorder?.EnsureSubscribedOnMainThread();
                 }
 
+                var startupComplete = GameHelpers.IsGameStartupComplete();
                 var (screen, _) = _stateReader.DetectScreenOnMainThread();
-                var inCombat = GameHelpers.IsGameStartupComplete() && CombatManager.Instance.IsInProgress;
+                var inRun = startupComplete && RunManager.Instance.IsInProgress;
+                var inCombat = inRun && CombatManager.Instance.IsInProgress;
                 var round = inCombat ? CombatManager.Instance.DebugOnlyGetState()?.RoundNumber : null;
                 var isIdle = _stateReader.IsIdleOnMainThread();
                 var overlayType = !string.IsNullOrWhiteSpace(wantOverlayType)
                     ? _stateReader.ReadActiveOverlayTypeOnMainThread()
                     : null;
+
+                var lobbyPlayerCount = CoopLobbyManager.Instance.PlayerCount;
+                var allPlayersReadyEndTurn = false;
+                var teammateEndedTurn = false;
+                var mapVotesCount = 0;
+
+                if (inRun)
+                {
+                    var rs = RunManager.Instance.DebugOnlyGetState();
+                    if (rs?.Players is not null)
+                    {
+                        if (inCombat)
+                        {
+                            try { allPlayersReadyEndTurn = CombatManager.Instance.AllPlayersReadyToEndTurn(); } catch { }
+                            foreach (var pl in rs.Players)
+                            {
+                                try
+                                {
+                                    if (!LocalContext.IsMe(pl) && CombatManager.Instance.IsPlayerReadyToEndTurn(pl))
+                                    {
+                                        teammateEndedTurn = true;
+                                        break;
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+
+                        var mapSync = RunManager.Instance.MapSelectionSynchronizer;
+                        if (mapSync is not null)
+                        {
+                            foreach (var pl in rs.Players)
+                            {
+                                try
+                                {
+                                    if (mapSync.GetVote(pl).HasValue) mapVotesCount++;
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
 
                 bool? nodeExists = null;
                 if (!string.IsNullOrWhiteSpace(wantNodePath))
@@ -488,7 +597,7 @@ public sealed class ActionExecutor
                     }
                 }
 
-                return (screen, overlayType, inCombat, round, isIdle, nodeExists);
+                return (screen, overlayType, inRun, inCombat, round, isIdle, nodeExists, lobbyPlayerCount, allPlayersReadyEndTurn, teammateEndedTurn, mapVotesCount);
             }, Math.Min(3000, waitTimeoutMs), ct).ConfigureAwait(false);
 
             var currentVersion = _versionTracker.Current;
@@ -504,6 +613,11 @@ public sealed class ActionExecutor
                 !string.Equals(snapshot.overlayType ?? "none", wantOverlayType, StringComparison.OrdinalIgnoreCase))
             {
                 failed.Add($"overlay_type (expected '{wantOverlayType}', got '{snapshot.overlayType ?? "none"}')");
+            }
+
+            if (wantInRun.HasValue && snapshot.inRun != wantInRun.Value)
+            {
+                failed.Add($"in_run (expected {wantInRun.Value}, got {snapshot.inRun})");
             }
 
             if (wantInCombat.HasValue && snapshot.inCombat != wantInCombat.Value)
@@ -524,6 +638,26 @@ public sealed class ActionExecutor
             if (wantIsIdle.HasValue && snapshot.isIdle != wantIsIdle.Value)
             {
                 failed.Add($"is_idle (expected {wantIsIdle.Value}, got {snapshot.isIdle})");
+            }
+
+            if (wantLobbyPlayerCountGte.HasValue && snapshot.lobbyPlayerCount < wantLobbyPlayerCountGte.Value)
+            {
+                failed.Add($"lobby_player_count_gte (expected >= {wantLobbyPlayerCountGte.Value}, got {snapshot.lobbyPlayerCount})");
+            }
+
+            if (wantAllPlayersReadyEndTurn.HasValue && snapshot.allPlayersReadyEndTurn != wantAllPlayersReadyEndTurn.Value)
+            {
+                failed.Add($"all_players_ready_end_turn (expected {wantAllPlayersReadyEndTurn.Value}, got {snapshot.allPlayersReadyEndTurn})");
+            }
+
+            if (wantTeammateEndedTurn.HasValue && snapshot.teammateEndedTurn != wantTeammateEndedTurn.Value)
+            {
+                failed.Add($"teammate_ended_turn (expected {wantTeammateEndedTurn.Value}, got {snapshot.teammateEndedTurn})");
+            }
+
+            if (wantMapVotesCountGte.HasValue && snapshot.mapVotesCount < wantMapVotesCountGte.Value)
+            {
+                failed.Add($"map_votes_count_gte (expected >= {wantMapVotesCountGte.Value}, got {snapshot.mapVotesCount})");
             }
 
             bool? logMatched = null;
@@ -557,10 +691,15 @@ public sealed class ActionExecutor
             {
                 ["screen"] = snapshot.screen,
                 ["overlay_type"] = snapshot.overlayType,
+                ["in_run"] = snapshot.inRun,
                 ["in_combat"] = snapshot.inCombat,
                 ["round"] = snapshot.round,
                 ["state_version"] = currentVersion,
                 ["is_idle"] = snapshot.isIdle,
+                ["lobby_player_count"] = snapshot.lobbyPlayerCount,
+                ["all_players_ready_end_turn"] = snapshot.allPlayersReadyEndTurn,
+                ["teammate_ended_turn"] = snapshot.teammateEndedTurn,
+                ["map_votes_count"] = snapshot.mapVotesCount,
                 ["log_matched"] = logMatched,
                 ["event_matched"] = eventMatched,
                 ["node_exists"] = snapshot.nodeExists
@@ -976,19 +1115,263 @@ public sealed class ActionExecutor
         return $"Discarded potion in slot {slot}.";
     }
 
-    private static string ExecuteEndTurnOnMainThread()
+    private async Task<ActionDispatchResult> ExecuteEndTurnAsync(int timeoutMs, bool waitForIdle, CancellationToken ct)
     {
-        var (_, me, _, pcs) = RequirePlayerPlayPhase();
-        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
-            new EndPlayerTurnAction(me, pcs.TurnNumber));
-        return $"Ended player turn {pcs.TurnNumber}.";
+        var (turnNumber, roundNumber, isMultiplayer) = await _dispatcher.RunAsync(() =>
+        {
+            var (rs, me, cs, pcs) = RequirePlayerPlayPhase();
+            if (CombatManager.Instance.IsPlayerReadyToEndTurn(me))
+            {
+                throw BridgeException.IllegalAction("Local player has already ended their turn.");
+            }
+
+            var turn = pcs.TurnNumber;
+            var round = cs.RoundNumber;
+            var mp = rs.Players.Count > 1;
+            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new EndPlayerTurnAction(me, turn));
+            return (turn, round, mp);
+        }, timeoutMs, ct).ConfigureAwait(false);
+
+        if (!isMultiplayer)
+        {
+            return new ActionDispatchResult(
+                $"Ended player turn {turnNumber}.",
+                ShouldBumpVersion: true,
+                ShouldWaitIdle: true,
+                Details: new Dictionary<string, object?>
+                {
+                    ["turn_number"] = turnNumber,
+                    ["waiting_for_teammates"] = false
+                });
+        }
+
+        if (!waitForIdle)
+        {
+            var waitingNow = await _dispatcher.RunAsync(() =>
+            {
+                if (!CombatManager.Instance.IsInProgress) return false;
+                var rs = RunManager.Instance.DebugOnlyGetState();
+                var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                return me is not null &&
+                       CombatManager.Instance.IsPlayerReadyToEndTurn(me) &&
+                       !CombatManager.Instance.AllPlayersReadyToEndTurn();
+            }, Math.Min(2000, timeoutMs), ct).ConfigureAwait(false);
+
+            return new ActionDispatchResult(
+                waitingNow
+                    ? $"Ended player turn {turnNumber} (waiting for teammates)."
+                    : $"Ended player turn {turnNumber}.",
+                ShouldBumpVersion: true,
+                ShouldWaitIdle: false,
+                Details: new Dictionary<string, object?>
+                {
+                    ["turn_number"] = turnNumber,
+                    ["waiting_for_teammates"] = waitingNow
+                });
+        }
+
+        // In Co-op: wait until local player is marked ready-to-end-turn (if waiting for teammates,
+        // stop immediately without hanging!) OR if all players ended turn, wait for enemy turn/next turn to settle.
+        var sw = Stopwatch.StartNew();
+        await Task.Delay(60, ct).ConfigureAwait(false);
+
+        var waitingForTeammates = false;
+        while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+        {
+            var probe = await _dispatcher.RunAsync(() =>
+            {
+                if (!CombatManager.Instance.IsInProgress)
+                {
+                    return (Done: true, WaitingForTeammates: false);
+                }
+
+                var rs = RunManager.Instance.DebugOnlyGetState();
+                var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                var cs = CombatManager.Instance.DebugOnlyGetState();
+                var pcs = me?.PlayerCombatState;
+                if (me is null || cs is null)
+                {
+                    return (Done: true, WaitingForTeammates: false);
+                }
+
+                var turnAdvanced = cs.RoundNumber > roundNumber || (pcs is not null && pcs.TurnNumber > turnNumber);
+                if (turnAdvanced)
+                {
+                    return (Done: _stateReader.IsIdleOnMainThread(), WaitingForTeammates: false);
+                }
+
+                var localReady = CombatManager.Instance.IsPlayerReadyToEndTurn(me);
+                var allReady = CombatManager.Instance.AllPlayersReadyToEndTurn();
+                var executorRunning = RunManager.Instance.ActionExecutor?.IsRunning ?? false;
+
+                if (localReady && !allReady && !executorRunning)
+                {
+                    return (Done: true, WaitingForTeammates: true);
+                }
+
+                return (Done: false, WaitingForTeammates: localReady && !allReady);
+            }, Math.Min(3000, timeoutMs), ct).ConfigureAwait(false);
+
+            waitingForTeammates = probe.WaitingForTeammates;
+            if (probe.Done)
+            {
+                break;
+            }
+
+            var remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0) break;
+            await Task.Delay(Math.Min(50, remaining), ct).ConfigureAwait(false);
+        }
+
+        return new ActionDispatchResult(
+            waitingForTeammates
+                ? $"Ended player turn {turnNumber} (waiting for teammates)."
+                : $"Ended player turn {turnNumber}.",
+            ShouldBumpVersion: true,
+            ShouldWaitIdle: false,
+            Details: new Dictionary<string, object?>
+            {
+                ["turn_number"] = turnNumber,
+                ["waiting_for_teammates"] = waitingForTeammates
+            });
+    }
+
+    private async Task<ActionDispatchResult> ExecuteUndoEndTurnAsync(int timeoutMs, bool waitForIdle, CancellationToken ct)
+    {
+        var (turnNumber, roundNumber) = await _dispatcher.RunAsync(() =>
+        {
+            GameHelpers.EnsureGameStartupComplete();
+            if (!RunManager.Instance.IsInProgress || !CombatManager.Instance.IsInProgress)
+            {
+                throw BridgeException.IllegalAction("undo_end_turn requires an active combat encounter.");
+            }
+
+            var rs = RunManager.Instance.DebugOnlyGetState()
+                ?? throw BridgeException.IllegalAction("RunState is null.");
+            var me = LocalContext.GetMe(rs)
+                ?? throw BridgeException.IllegalAction("Local player not found.");
+            var cs = CombatManager.Instance.DebugOnlyGetState()
+                ?? throw BridgeException.IllegalAction("CombatState is null.");
+            var pcs = me.PlayerCombatState
+                ?? throw BridgeException.IllegalAction("PlayerCombatState is null.");
+
+            var cm = CombatManager.Instance;
+            if (!cm.IsPlayerReadyToEndTurn(me))
+            {
+                throw BridgeException.IllegalAction("Cannot undo_end_turn: local player has not ended their turn.");
+            }
+
+            if (cs.CurrentSide != CombatSide.Player || cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo)
+            {
+                throw BridgeException.IllegalAction("Cannot undo_end_turn: turn end is already in progress.");
+            }
+
+            var turn = pcs.TurnNumber;
+            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new UndoEndPlayerTurnAction(me, turn));
+            return (turn, cs.RoundNumber);
+        }, timeoutMs, ct).ConfigureAwait(false);
+
+        var undone = true;
+        if (waitForIdle)
+        {
+            var sw = Stopwatch.StartNew();
+            await Task.Delay(50, ct).ConfigureAwait(false);
+
+            while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+            {
+                var probe = await _dispatcher.RunAsync(() =>
+                {
+                    if (!CombatManager.Instance.IsInProgress)
+                    {
+                        return (Done: true, Undone: false);
+                    }
+
+                    var rs = RunManager.Instance.DebugOnlyGetState();
+                    var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                    var cs = CombatManager.Instance.DebugOnlyGetState();
+                    var pcs = me?.PlayerCombatState;
+                    if (me is null || cs is null || pcs is null)
+                    {
+                        return (Done: true, Undone: false);
+                    }
+
+                    if (cs.RoundNumber > roundNumber || pcs.TurnNumber > turnNumber)
+                    {
+                        return (Done: true, Undone: false);
+                    }
+
+                    var stillReady = CombatManager.Instance.IsPlayerReadyToEndTurn(me);
+                    if (!stillReady && !CombatManager.Instance.PlayerActionsDisabled)
+                    {
+                        return (Done: true, Undone: true);
+                    }
+
+                    return (Done: false, Undone: !stillReady);
+                }, Math.Min(3000, timeoutMs), ct).ConfigureAwait(false);
+
+                undone = probe.Undone;
+                if (probe.Done) break;
+
+                var remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                await Task.Delay(Math.Min(50, remaining), ct).ConfigureAwait(false);
+            }
+        }
+
+        return new ActionDispatchResult(
+            undone
+                ? $"Undid end turn for turn {turnNumber}."
+                : $"undo_end_turn submitted for turn {turnNumber}, but turn already advanced.",
+            ShouldBumpVersion: true,
+            ShouldWaitIdle: false,
+            Details: new Dictionary<string, object?>
+            {
+                ["undone"] = undone,
+                ["turn_number"] = turnNumber
+            });
+    }
+
+    private static ActionDispatchResult ExecuteVoteNextActOnMainThread()
+    {
+        GameHelpers.EnsureGameStartupComplete();
+        if (!RunManager.Instance.IsInProgress)
+        {
+            throw BridgeException.IllegalAction("Cannot vote_next_act: no active run.");
+        }
+
+        var rs = RunManager.Instance.DebugOnlyGetState()
+            ?? throw BridgeException.IllegalAction("RunState is null.");
+        var me = LocalContext.GetMe(rs)
+            ?? throw BridgeException.IllegalAction("Local player not found.");
+
+        var actIndex = rs.CurrentActIndex;
+        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new VoteToMoveToNextActAction(me, actIndex));
+
+        var waiting = false;
+        try
+        {
+            waiting = RunManager.Instance.ActChangeSynchronizer?.IsWaitingForOtherPlayers() ?? false;
+        }
+        catch { }
+
+        return new ActionDispatchResult(
+            waiting
+                ? $"Voted to move to next act from act index {actIndex} (waiting for other players)."
+                : $"Voted to move to next act from act index {actIndex}.",
+            ShouldBumpVersion: true,
+            ShouldWaitIdle: true,
+            Details: new Dictionary<string, object?>
+            {
+                ["act_index"] = actIndex,
+                ["waiting_for_other_players"] = waiting
+            });
     }
 
     // -----------------------------------------------------------------------
     // Overlay / Room / Map actions (v1.2 hardened)
     // -----------------------------------------------------------------------
 
-    private async Task<string> ExecuteChooseOptionAsync(Dictionary<string, JsonElement>? p, int timeoutMs, CancellationToken ct)
+    private async Task<ActionDispatchResult> ExecuteChooseOptionAsync(Dictionary<string, JsonElement>? p, int timeoutMs, CancellationToken ct)
     {
         var index = ParamHelpers.GetInt(p, "index");
         var id = ParamHelpers.GetString(p, "id");
@@ -999,7 +1382,7 @@ public sealed class ActionExecutor
             throw BridgeException.InvalidArgument("choose_option requires 'index', 'id', or 'label'.");
         }
 
-        var pendingTask = await _dispatcher.RunAsync<Task<string>?>(() =>
+        var pendingTask = await _dispatcher.RunAsync<Task<ActionDispatchResult>?>(() =>
         {
             GameHelpers.EnsureGameStartupComplete();
 
@@ -1015,7 +1398,7 @@ public sealed class ActionExecutor
                     b => b.Name.ToString(),
                     b => StateReader.ExtractNodeText(b) ?? b.Name.ToString());
                 chosen.ForceClick();
-                return Task.FromResult($"Clicked modal button '{chosen.Name}'.");
+                return Task.FromResult(new ActionDispatchResult($"Clicked modal button '{chosen.Name}'.", true, true));
             }
 
             // 2. Capstone screen
@@ -1030,7 +1413,7 @@ public sealed class ActionExecutor
                     b => b.Name.ToString(),
                     b => StateReader.ExtractNodeText(b) ?? b.Name.ToString());
                 chosen.ForceClick();
-                return Task.FromResult($"Clicked capstone button '{chosen.Name}'.");
+                return Task.FromResult(new ActionDispatchResult($"Clicked capstone button '{chosen.Name}'.", true, true));
             }
 
             // 2b. Map screen covers overlays and room controls (StackIsCovered == true)
@@ -1055,7 +1438,7 @@ public sealed class ActionExecutor
                             (b, i) => $"reward_{i}",
                             (b, _) => b.Reward is not null ? GameHelpers.SafeLoc(b.Reward.Description) : "");
                         chosen.ForceClick();
-                        return Task.FromResult($"Claimed reward '{GameHelpers.SafeLoc(chosen.Reward?.Description, "reward")}'.");
+                        return Task.FromResult(new ActionDispatchResult($"Claimed reward '{GameHelpers.SafeLoc(chosen.Reward?.Description, "reward")}'.", true, true));
                     }
 
                     case NCardRewardSelectionScreen cardRewardScreen:
@@ -1112,7 +1495,7 @@ public sealed class ActionExecutor
 
                         var chosen = PickOption(combined, index, id, label, x => x.Id, x => x.Label);
                         chosen.Click();
-                        return Task.FromResult($"Selected card reward option '{chosen.Label}'.");
+                        return Task.FromResult(new ActionDispatchResult($"Selected card reward option '{chosen.Label}'.", true, true));
                     }
 
                     case NChooseARelicSelection relicScreen:
@@ -1134,7 +1517,7 @@ public sealed class ActionExecutor
                             else chosen.EmitSignal(NClickableControl.SignalName.Released, chosen);
                         }
 
-                        return Task.FromResult($"Selected relic '{chosen.Relic?.Model?.Id}'.");
+                        return Task.FromResult(new ActionDispatchResult($"Selected relic '{chosen.Relic?.Model?.Id}'.", true, true));
                     }
 
                     case NChooseABundleSelectionScreen bundleScreen:
@@ -1147,12 +1530,12 @@ public sealed class ActionExecutor
                             (_, idx) => $"Card Bundle {idx + 1}");
                         chosen.Hitbox.ForceClick();
                         GameHelpers.FindFirst<NConfirmButton>(bundleScreen)?.ForceClick();
-                        return Task.FromResult("Selected card bundle.");
+                        return Task.FromResult(new ActionDispatchResult("Selected card bundle.", true, true));
                     }
                 }
             }
 
-            // 4. Event Room
+            // 4. Event Room (Co-op shared event voting via EventSynchronizer.ChooseLocalOption)
             var eventRoom = NRun.Instance?.EventRoom;
             if (eventRoom is not null && GodotObject.IsInstanceValid(eventRoom))
             {
@@ -1169,8 +1552,35 @@ public sealed class ActionExecutor
                         throw BridgeException.IllegalAction("Selected event option is locked or disabled.");
                     }
 
+                    var eventTitle = GameHelpers.SafeLoc(chosen.Option?.Title, "option");
+                    var isProceed = chosen.Option?.IsProceed ?? false;
+                    var eventSync = RunManager.Instance.EventSynchronizer;
+                    var isShared = false;
+                    if (!isProceed && eventSync is not null && eventSync.Events is { Count: > 0 })
+                    {
+                        try { isShared = eventSync.IsShared; } catch { }
+                    }
+
+                    if (isShared && eventSync is not null)
+                    {
+                        var optIdx = EventOptionButtonIndexProp?.GetValue(chosen) is int rawIdx
+                            ? rawIdx
+                            : optBtns.IndexOf(chosen);
+                        eventSync.ChooseLocalOption(optIdx);
+                        return Task.FromResult(new ActionDispatchResult(
+                            $"Voted for shared event option '{eventTitle}' (index {optIdx}).",
+                            ShouldBumpVersion: true,
+                            ShouldWaitIdle: true,
+                            Details: new Dictionary<string, object?>
+                            {
+                                ["is_shared"] = true,
+                                ["option_index"] = optIdx,
+                                ["voted"] = true
+                            }));
+                    }
+
                     chosen.ForceClick();
-                    return Task.FromResult($"Chose event option '{GameHelpers.SafeLoc(chosen.Option?.Title, "option")}'.");
+                    return Task.FromResult(new ActionDispatchResult($"Chose event option '{eventTitle}'.", true, true));
                 }
 
                 var ancientLayout = GameHelpers.FindFirst<NAncientEventLayout>(eventRoom);
@@ -1178,7 +1588,7 @@ public sealed class ActionExecutor
                 if (dialogueHitbox is not null && dialogueHitbox.IsVisibleInTree())
                 {
                     dialogueHitbox.EmitSignal(NClickableControl.SignalName.Released, dialogueHitbox);
-                    return Task.FromResult("Advanced ancient dialogue.");
+                    return Task.FromResult(new ActionDispatchResult("Advanced ancient dialogue.", true, true));
                 }
             }
 
@@ -1198,7 +1608,7 @@ public sealed class ActionExecutor
                 }
 
                 chosen.ForceClick();
-                return Task.FromResult($"Chose rest site option '{GameHelpers.SafeLoc(chosen.Option?.Title, chosen.Option?.OptionId ?? "")}'.");
+                return Task.FromResult(new ActionDispatchResult($"Chose rest site option '{GameHelpers.SafeLoc(chosen.Option?.Title, chosen.Option?.OptionId ?? "")}'.", true, true));
             }
 
             // 6. Merchant / Shop Room
@@ -1253,32 +1663,71 @@ public sealed class ActionExecutor
                 return WaitForPurchaseOrOverlayAsync(purchaseTask, entry.Cost, timeoutMs, ct);
             }
 
-            // 7. Treasure Room (uses verified _chestButton / "%Chest" + _relicCollection!)
+            // 7. Treasure Room (supports Co-op relic voting via TreasureRoomRelicSynchronizer.PickRelicLocally)
             var treasureRoom = NRun.Instance?.TreasureRoom;
             if (treasureRoom is not null && GodotObject.IsInstanceValid(treasureRoom))
             {
+                var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+                var syncRelics = treasureSync?.CurrentRelics;
                 var relicHolders = StateReader.GetActiveTreasureRelicHolders(treasureRoom);
-                if (relicHolders.Count > 0)
+
+                if (relicHolders.Count > 0 || syncRelics is { Count: > 0 })
                 {
-                    // Bypass NTreasureRoomRelicCollection's 200ms _openedTicks guard for automated calls
                     if (TreasureRelicCollectionField?.GetValue(treasureRoom) is NTreasureRoomRelicCollection coll &&
                         TreasureRelicOpenedTicksField is not null)
                     {
                         TreasureRelicOpenedTicksField.SetValue(coll, 0UL);
                     }
 
-                    var chosen = PickOption(relicHolders, index, id, label,
-                        h => h.Relic?.Model?.Id.ToString() ?? "",
-                        h => h.Relic?.Model is { } m ? GameHelpers.SafeLoc(m.Title, m.Id.Entry) : "");
-                    chosen.ForceClick();
-                    return Task.FromResult($"Claimed treasure relic '{chosen.Relic?.Model?.Id}'.");
+                    int relicIndex;
+                    string relicId;
+                    if (relicHolders.Count > 0)
+                    {
+                        var chosen = PickOption(relicHolders, index, id, label,
+                            h => h.Relic?.Model?.Id.ToString() ?? "",
+                            h => h.Relic?.Model is { } m ? GameHelpers.SafeLoc(m.Title, m.Id.Entry) : "");
+                        relicIndex = chosen.Index;
+                        relicId = chosen.Relic?.Model?.Id.ToString() ?? $"treasure_relic_{relicIndex}";
+                    }
+                    else
+                    {
+                        var relicsList = syncRelics!.ToList();
+                        var chosen = PickOption(relicsList, index, id, label,
+                            r => r.Id.ToString(),
+                            r => GameHelpers.SafeLoc(r.Title, r.Id.Entry));
+                        relicIndex = relicsList.IndexOf(chosen);
+                        relicId = chosen.Id.ToString();
+                    }
+
+                    var isMp = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
+                    if (treasureSync is not null && syncRelics is { Count: > 0 })
+                    {
+                        treasureSync.PickRelicLocally(relicIndex);
+                        return Task.FromResult(new ActionDispatchResult(
+                            isMp
+                                ? $"Voted for treasure relic '{relicId}' (index {relicIndex})."
+                                : $"Claimed treasure relic '{relicId}'.",
+                            ShouldBumpVersion: true,
+                            ShouldWaitIdle: true,
+                            Details: isMp
+                                ? new Dictionary<string, object?> { ["voted"] = true, ["relic_index"] = relicIndex, ["relic_id"] = relicId }
+                                : null));
+                    }
+
+                    if (relicHolders.Count > 0)
+                    {
+                        var chosenHolder = relicHolders.FirstOrDefault(h => h.Index == relicIndex) ?? relicHolders[0];
+                        chosenHolder.ForceClick();
+                    }
+
+                    return Task.FromResult(new ActionDispatchResult($"Claimed treasure relic '{relicId}'.", true, true));
                 }
 
                 var chest = StateReader.GetTreasureChestButton(treasureRoom);
                 if (chest is not null && chest.IsVisibleInTree() && chest.IsEnabled)
                 {
                     chest.ForceClick();
-                    return Task.FromResult("Opened treasure chest.");
+                    return Task.FromResult(new ActionDispatchResult("Opened treasure chest.", true, true));
                 }
             }
 
@@ -1287,13 +1736,13 @@ public sealed class ActionExecutor
 
         if (pendingTask is null)
         {
-            return "Option selected.";
+            return new ActionDispatchResult("Option selected.", true, true);
         }
 
         return await pendingTask.ConfigureAwait(false);
     }
 
-    private async Task<string> WaitForPurchaseOrOverlayAsync(
+    private async Task<ActionDispatchResult> WaitForPurchaseOrOverlayAsync(
         Task<bool> purchaseTask,
         int cost,
         int timeoutMs,
@@ -1310,7 +1759,7 @@ public sealed class ActionExecutor
                     throw BridgeException.IllegalAction("Shop purchase failed.");
                 }
 
-                return $"Purchased shop item for {cost} gold.";
+                return new ActionDispatchResult($"Purchased shop item for {cost} gold.", true, true);
             }
 
             var overlayOpened = await _dispatcher.RunAsync(
@@ -1318,13 +1767,13 @@ public sealed class ActionExecutor
                 2000, ct).ConfigureAwait(false);
             if (overlayOpened)
             {
-                return $"Initiated shop purchase ({cost} gold); selection overlay opened.";
+                return new ActionDispatchResult($"Initiated shop purchase ({cost} gold); selection overlay opened.", true, true);
             }
 
             await Task.Delay(50, ct).ConfigureAwait(false);
         }
 
-        return $"Shop purchase ({cost} gold) still pending.";
+        return new ActionDispatchResult($"Shop purchase ({cost} gold) still pending.", true, true);
     }
 
     private async Task<string> ExecuteChooseCardsAsync(Dictionary<string, JsonElement>? p, int timeoutMs, CancellationToken ct)
@@ -1778,7 +2227,7 @@ public sealed class ActionExecutor
         return "Returned from game over screen to main menu.";
     }
 
-    private static string ExecuteSkipOnMainThread()
+    private static ActionDispatchResult ExecuteSkipOnMainThread()
     {
         GameHelpers.EnsureGameStartupComplete();
 
@@ -1790,7 +2239,7 @@ public sealed class ActionExecutor
             if (capBack is not null && GodotObject.IsInstanceValid(capBack) && capBack.IsEnabled)
             {
                 capBack.ForceClick();
-                return "Closed capstone screen.";
+                return new ActionDispatchResult("Closed capstone screen.", true, true);
             }
         }
 
@@ -1832,7 +2281,7 @@ public sealed class ActionExecutor
                 if (skipBtn is not null)
                 {
                     skipBtn.ForceClick();
-                    return "Skipped card reward.";
+                    return new ActionDispatchResult("Skipped card reward.", true, true);
                 }
             }
         }
@@ -1846,7 +2295,7 @@ public sealed class ActionExecutor
             if (skipBtn is { IsEnabled: true } && skipBtn.IsVisibleInTree())
             {
                 skipBtn.ForceClick();
-                return "Clicked skip button.";
+                return new ActionDispatchResult("Clicked skip button.", true, true);
             }
 
             var closeBtn = overlayNode.GetNodeOrNull<NClickableControl>("%Close")
@@ -1854,76 +2303,303 @@ public sealed class ActionExecutor
             if (closeBtn is { IsEnabled: true } && closeBtn.IsVisibleInTree())
             {
                 closeBtn.ForceClick();
-                return "Clicked back/cancel button.";
+                return new ActionDispatchResult("Clicked back/cancel button.", true, true);
             }
+        }
+
+        // Treasure Room relic skip (Co-op & singleplayer via TreasureRoomRelicSynchronizer.SkipRelicLocally)
+        var treasureRoom = NRun.Instance?.TreasureRoom;
+        var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+        if (treasureRoom is not null && GodotObject.IsInstanceValid(treasureRoom) &&
+            treasureSync is not null && treasureSync.CurrentRelics is { Count: > 0 })
+        {
+            var isMp = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
+            treasureSync.SkipRelicLocally();
+            if (!isMp)
+            {
+                NMapScreen.Instance?.SetTravelEnabled(enabled: true);
+                TaskHelper.RunSafely(RunManager.Instance.ProceedFromTerminalRewardsScreen());
+            }
+
+            return new ActionDispatchResult(
+                isMp ? "Voted to skip treasure relic." : "Skipped treasure relic.",
+                ShouldBumpVersion: true,
+                ShouldWaitIdle: true,
+                Details: isMp
+                    ? new Dictionary<string, object?> { ["voted"] = true, ["skipped"] = true, ["relic_index"] = null }
+                    : null);
         }
 
         throw BridgeException.IllegalAction("No skip/cancel button available on current screen.");
     }
 
-    private static string ExecuteMapMoveOnMainThread(Dictionary<string, JsonElement>? p)
+    private async Task<ActionDispatchResult> ExecuteMapMoveAsync(
+        Dictionary<string, JsonElement>? p,
+        int timeoutMs,
+        bool waitForIdle,
+        CancellationToken ct)
     {
-        GameHelpers.EnsureGameStartupComplete();
-        if (!RunManager.Instance.IsInProgress)
+        var cancelVote = ParamHelpers.GetBool(p, "cancel_vote") ?? false;
+
+        var submission = await _dispatcher.RunAsync(() =>
         {
-            throw BridgeException.IllegalAction("Cannot move on map: no active run.");
-        }
-
-        var rs = RunManager.Instance.DebugOnlyGetState()
-            ?? throw BridgeException.IllegalAction("RunState is null.");
-        var me = LocalContext.GetMe(rs)
-            ?? throw BridgeException.IllegalAction("Local player not found.");
-
-        var col = ParamHelpers.GetInt(p, "col");
-        var row = ParamHelpers.GetInt(p, "row");
-        var index = ParamHelpers.GetInt(p, "index");
-
-        var available = StateReader.GetAvailableMapPoints(rs);
-        MapPoint? target = null;
-
-        if (col.HasValue && row.HasValue)
-        {
-            target = available.FirstOrDefault(pt => pt.coord.col == col.Value && pt.coord.row == row.Value);
-            if (target is null && NMapScreen.Instance?.IsDebugTravelEnabled == true)
+            GameHelpers.EnsureGameStartupComplete();
+            if (!RunManager.Instance.IsInProgress)
             {
-                target = rs.Map?.GetPoint(col.Value, row.Value);
-            }
-        }
-        else if (index.HasValue)
-        {
-            if (index.Value < 0 || index.Value >= available.Count)
-            {
-                throw BridgeException.ValidationError(
-                    $"Map node index {index.Value} out of range (available_nodes: {available.Count}).");
+                throw BridgeException.IllegalAction("Cannot move on map: no active run.");
             }
 
-            target = available[index.Value];
-        }
-        else
-        {
-            throw BridgeException.InvalidArgument("map_move requires either ('col' and 'row') or 'index'.");
-        }
+            var rs = RunManager.Instance.DebugOnlyGetState()
+                ?? throw BridgeException.IllegalAction("RunState is null.");
+            var me = LocalContext.GetMe(rs)
+                ?? throw BridgeException.IllegalAction("Local player not found.");
 
-        if (target is null)
-        {
-            throw BridgeException.IllegalAction(
-                "Requested map node is not reachable from current position.",
-                new { available_count = available.Count });
-        }
+            var netService = RunManager.Instance.NetService;
+            var isMultiplayer = rs.Players.Count > 1 ||
+                (netService is not null && netService.Type != NetGameType.Singleplayer && netService.Type != NetGameType.None);
+            var startCoord = rs.CurrentMapCoord;
+            var startFloor = rs.TotalFloor;
 
-        if (NMapScreen.Instance is { IsOpen: true } mapScreen && GodotObject.IsInstanceValid(mapScreen))
-        {
-            var uiPoint = GameHelpers.FindAll<NMapPoint>(mapScreen)
-                .FirstOrDefault(mp => mp.Point is not null && mp.Point.coord.Equals(target.coord) && mp.IsEnabled);
-            if (uiPoint is not null)
+            if (cancelVote)
             {
-                uiPoint.ForceClick();
-                return $"Moved to map node ({target.coord.col}, {target.coord.row}) [{target.PointType}].";
+                var source = new MapLocation(rs.CurrentMapCoord, rs.CurrentActIndex);
+                RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
+                    new VoteForMapCoordAction(me, source, null));
+
+                if (NMapScreen.Instance is { } mapScreenCancel && GodotObject.IsInstanceValid(mapScreenCancel))
+                {
+                    try
+                    {
+                        mapScreenCancel.PlayerVoteDictionary[me] = null;
+                        mapScreenCancel.RefreshAllMapPointVotes();
+                    }
+                    catch { }
+                }
+
+                return (
+                    Cancelled: true,
+                    IsMultiplayer: isMultiplayer,
+                    TargetCoord: (MapCoord?)null,
+                    TargetType: string.Empty,
+                    StartCoord: startCoord,
+                    StartFloor: startFloor,
+                    Message: "Cancelled map vote.");
+            }
+
+            var col = ParamHelpers.GetInt(p, "col");
+            var row = ParamHelpers.GetInt(p, "row");
+            var index = ParamHelpers.GetInt(p, "index");
+
+            var available = StateReader.GetAvailableMapPoints(rs);
+            MapPoint? target = null;
+
+            if (col.HasValue && row.HasValue)
+            {
+                target = available.FirstOrDefault(pt => pt.coord.col == col.Value && pt.coord.row == row.Value);
+                if (target is null && NMapScreen.Instance?.IsDebugTravelEnabled == true)
+                {
+                    target = rs.Map?.GetPoint(col.Value, row.Value);
+                }
+            }
+            else if (index.HasValue)
+            {
+                if (index.Value < 0 || index.Value >= available.Count)
+                {
+                    throw BridgeException.ValidationError(
+                        $"Map node index {index.Value} out of range (available_nodes: {available.Count}).");
+                }
+
+                target = available[index.Value];
+            }
+            else
+            {
+                throw BridgeException.InvalidArgument("map_move requires either ('col' and 'row'), 'index', or 'cancel_vote=true'.");
+            }
+
+            if (target is null)
+            {
+                throw BridgeException.IllegalAction(
+                    "Requested map node is not reachable from current position.",
+                    new { available_count = available.Count });
+            }
+
+            if (isMultiplayer)
+            {
+                var mapScreenMp = NMapScreen.Instance;
+                var usedMapUi = false;
+                if (mapScreenMp is not null && GodotObject.IsInstanceValid(mapScreenMp) && mapScreenMp.IsOpen)
+                {
+                    var uiPoint = GameHelpers.FindAll<NMapPoint>(mapScreenMp)
+                        .FirstOrDefault(mp => mp.Point is not null && mp.Point.coord.Equals(target.coord));
+                    if (uiPoint is not null &&
+                        (!mapScreenMp.PlayerVoteDictionary.TryGetValue(me, out var existingUiVote) ||
+                         existingUiVote != target.coord))
+                    {
+                        mapScreenMp.OnMapPointSelectedLocally(uiPoint);
+                        usedMapUi = true;
+                    }
+                }
+
+                if (!usedMapUi)
+                {
+                    var source = new MapLocation(rs.CurrentMapCoord, rs.CurrentActIndex);
+                    var vote = new MapVote
+                    {
+                        coord = target.coord,
+                        mapGenerationCount = RunManager.Instance.MapSelectionSynchronizer.MapGenerationCount
+                    };
+                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
+                        new VoteForMapCoordAction(me, source, vote));
+
+                    if (mapScreenMp is not null && GodotObject.IsInstanceValid(mapScreenMp))
+                    {
+                        try
+                        {
+                            mapScreenMp.PlayerVoteDictionary[me] = target.coord;
+                            mapScreenMp.RefreshAllMapPointVotes();
+                        }
+                        catch { }
+                    }
+                }
+
+                return (
+                    Cancelled: false,
+                    IsMultiplayer: true,
+                    TargetCoord: (MapCoord?)target.coord,
+                    TargetType: target.PointType.ToString(),
+                    StartCoord: startCoord,
+                    StartFloor: startFloor,
+                    Message: $"Voted for map node ({target.coord.col}, {target.coord.row}) [{target.PointType}].");
+            }
+
+            if (NMapScreen.Instance is { IsOpen: true } mapScreen && GodotObject.IsInstanceValid(mapScreen))
+            {
+                var uiPoint = GameHelpers.FindAll<NMapPoint>(mapScreen)
+                    .FirstOrDefault(mp => mp.Point is not null && mp.Point.coord.Equals(target.coord) && mp.IsEnabled);
+                if (uiPoint is not null)
+                {
+                    uiPoint.ForceClick();
+                    return (
+                        Cancelled: false,
+                        IsMultiplayer: false,
+                        TargetCoord: (MapCoord?)target.coord,
+                        TargetType: target.PointType.ToString(),
+                        StartCoord: startCoord,
+                        StartFloor: startFloor,
+                        Message: $"Moved to map node ({target.coord.col}, {target.coord.row}) [{target.PointType}].");
+                }
+            }
+
+            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new MoveToMapCoordAction(me, target.coord));
+            return (
+                Cancelled: false,
+                IsMultiplayer: false,
+                TargetCoord: (MapCoord?)target.coord,
+                TargetType: target.PointType.ToString(),
+                StartCoord: startCoord,
+                StartFloor: startFloor,
+                Message: $"Enqueued MoveToMapCoordAction to ({target.coord.col}, {target.coord.row}) [{target.PointType}].");
+        }, timeoutMs, ct).ConfigureAwait(false);
+
+        if (!submission.IsMultiplayer)
+        {
+            return new ActionDispatchResult(
+                submission.Message,
+                ShouldBumpVersion: true,
+                ShouldWaitIdle: !submission.Cancelled,
+                Details: submission.Cancelled ? new Dictionary<string, object?> { ["cancelled"] = true } : null);
+        }
+
+        if (submission.Cancelled)
+        {
+            if (waitForIdle)
+            {
+                var sw = Stopwatch.StartNew();
+                await Task.Delay(50, ct).ConfigureAwait(false);
+                while (sw.ElapsedMilliseconds < Math.Min(timeoutMs, 3000) && !ct.IsCancellationRequested)
+                {
+                    var cleared = await _dispatcher.RunAsync(() =>
+                    {
+                        var rs = RunManager.Instance.DebugOnlyGetState();
+                        var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                        if (me is null) return true;
+                        return !RunManager.Instance.MapSelectionSynchronizer.GetVote(me).HasValue;
+                    }, 1500, ct).ConfigureAwait(false);
+
+                    if (cleared) break;
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                }
+            }
+
+            return new ActionDispatchResult(
+                submission.Message,
+                ShouldBumpVersion: true,
+                ShouldWaitIdle: false,
+                Details: new Dictionary<string, object?> { ["cancelled"] = true });
+        }
+
+        // Multiplayer map vote: settle when either the room transition completes OR our vote is recorded & idle
+        var transitioned = false;
+        if (waitForIdle && submission.TargetCoord.HasValue)
+        {
+            var targetCoord = submission.TargetCoord.Value;
+            var sw = Stopwatch.StartNew();
+            await Task.Delay(60, ct).ConfigureAwait(false);
+
+            while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+            {
+                var probe = await _dispatcher.RunAsync(() =>
+                {
+                    var rs = RunManager.Instance.DebugOnlyGetState();
+                    var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                    if (rs is null || me is null)
+                    {
+                        return (Done: true, Transitioned: false);
+                    }
+
+                    var moved = rs.TotalFloor > submission.StartFloor ||
+                                (rs.CurrentMapCoord.HasValue && rs.CurrentMapCoord != submission.StartCoord);
+                    var mapTraveling = NMapScreen.Instance is { IsTraveling: true } ms && GodotObject.IsInstanceValid(ms);
+                    var idle = _stateReader.IsIdleOnMainThread();
+
+                    if (moved)
+                    {
+                        return (Done: idle && !mapTraveling, Transitioned: true);
+                    }
+
+                    var vote = RunManager.Instance.MapSelectionSynchronizer?.GetVote(me);
+                    var allVoted = rs.Players.All(pl => RunManager.Instance.MapSelectionSynchronizer?.GetVote(pl).HasValue == true);
+                    if (vote.HasValue && vote.Value.coord.Equals(targetCoord) && !allVoted && !mapTraveling && idle)
+                    {
+                        return (Done: true, Transitioned: false);
+                    }
+
+                    return (Done: false, Transitioned: false);
+                }, Math.Min(3000, timeoutMs), ct).ConfigureAwait(false);
+
+                transitioned = probe.Transitioned;
+                if (probe.Done) break;
+
+                var remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                await Task.Delay(Math.Min(50, remaining), ct).ConfigureAwait(false);
             }
         }
 
-        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new MoveToMapCoordAction(me, target.coord));
-        return $"Enqueued MoveToMapCoordAction to ({target.coord.col}, {target.coord.row}) [{target.PointType}].";
+        var tc = submission.TargetCoord!.Value;
+        return new ActionDispatchResult(
+            transitioned
+                ? $"Moved to map node ({tc.col}, {tc.row}) [{submission.TargetType}]."
+                : $"Voted for map node ({tc.col}, {tc.row}) [{submission.TargetType}] (waiting for teammates).",
+            ShouldBumpVersion: true,
+            ShouldWaitIdle: false,
+            Details: new Dictionary<string, object?>
+            {
+                ["col"] = tc.col,
+                ["row"] = tc.row,
+                ["voted"] = true,
+                ["transitioned"] = transitioned
+            });
     }
 
     private static string ExecuteOpenMapOnMainThread()

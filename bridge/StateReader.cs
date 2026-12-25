@@ -17,6 +17,8 @@ using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -44,9 +46,9 @@ using MegaCrit.Sts2.Core.Saves;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Reads complete STS2 runtime game state (protocol v1.2: screen, run, combat richness incl.
-/// orbs/allies/incoming_damage/card extras, map, accurate overlays & CardSelectorPrefs,
-/// legal_actions, and is_idle) and updates StateVersionTracker on observed transitions.
+/// Reads complete STS2 runtime game state (protocol v1.3: screen, coop_lobby, run & multiplayer sync,
+/// combat richness incl. orbs/allies/incoming_damage/card extras, map, accurate overlays &
+/// CardSelectorPrefs, legal_actions incl. undo_end_turn, and is_idle) and updates StateVersionTracker.
 /// </summary>
 public sealed class StateReader
 {
@@ -85,6 +87,9 @@ public sealed class StateReader
         typeof(NTreasureRoom).GetField("_relicCollection", PrivateInstance);
     private static readonly FieldInfo? TreasureRelicHoldersInUseField =
         typeof(NTreasureRoomRelicCollection).GetField("_holdersInUse", PrivateInstance);
+
+    private static readonly FieldInfo? ActChangeReadyPlayersField =
+        typeof(ActChangeSynchronizer).GetField("_readyPlayers", PrivateInstance);
 
     private readonly StateVersionTracker _versionTracker;
     private readonly EventRecorder? _eventRecorder;
@@ -194,8 +199,10 @@ public sealed class StateReader
 
             if (!RunManager.Instance.IsInProgress)
             {
-                return true;
+                return !CoopLobbyManager.Instance.IsBeginningRun;
             }
+
+            if (CoopLobbyManager.Instance.IsBeginningRun) return false;
 
             var mapScreen = NMapScreen.Instance;
             if (IsValid(mapScreen) && mapScreen.IsTraveling) return false;
@@ -229,13 +236,24 @@ public sealed class StateReader
                 var cm = CombatManager.Instance;
                 if (cm.IsStarting || cm.IsEnding) return false;
                 if (cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo) return false;
-                if (cm.PlayerActionsDisabled) return false;
 
                 var rs = RunManager.Instance.DebugOnlyGetState();
                 var me = rs is not null ? LocalContext.GetMe(rs) : null;
+                var cs = cm.DebugOnlyGetState();
+
+                // In Co-op, ending turn locally sets PlayerActionsDisabled = true while waiting for teammates.
+                // Treat that waiting state as idle so end_turn does not hang and undo_end_turn can run.
+                var waitingForTeammatesEndTurn =
+                    (rs?.Players?.Count ?? 1) > 1 &&
+                    me is not null &&
+                    cs is not null &&
+                    cs.CurrentSide == CombatSide.Player &&
+                    cm.IsPlayerReadyToEndTurn(me) &&
+                    !cm.AllPlayersReadyToEndTurn();
+
+                if (cm.PlayerActionsDisabled && !waitingForTeammatesEndTurn) return false;
                 if (me is not null && cm.IsExecutingCardOrPotionEffect(me)) return false;
 
-                var cs = cm.DebugOnlyGetState();
                 if (cs is not null && cs.CurrentSide != CombatSide.Player) return false;
                 if (me?.PlayerCombatState is not null && me.PlayerCombatState.Phase != PlayerTurnPhase.Play) return false;
                 if (IsValid(playerHand) && playerHand.InCardPlay) return false;
@@ -279,6 +297,11 @@ public sealed class StateReader
 
             if (IsValid(ngame.MainMenu))
             {
+                if (CoopLobbyManager.Instance.IsActive && !SafeRunInProgress())
+                {
+                    return ("coop_lobby", SafeNodePath(ngame.MainMenu));
+                }
+
                 var charSelect = ngame.MainMenu.GetNodeOrNull<Control>("Submenus/CharacterSelectScreen");
                 if (IsValid(charSelect) && charSelect.Visible)
                 {
@@ -388,6 +411,11 @@ public sealed class StateReader
                 }
             }
 
+            if (CoopLobbyManager.Instance.IsActive && !SafeRunInProgress())
+            {
+                return ("coop_lobby", currentScenePath);
+            }
+
             return ("unknown", currentScenePath);
         }
         catch
@@ -446,12 +474,16 @@ public sealed class StateReader
 
         var overlayDict = BuildOverlayDto(screen, runState, me, normalizedDetail);
 
+        var coopLobbyDict = CoopLobbyManager.Instance.IsActive
+            ? CoopLobbyManager.Instance.GetState()
+            : null;
+
         var legalActions = BuildLegalActions(screen, isIdle, inRun, runState, me, combatState, mapDict, overlayDict);
 
-        var digest = ComputeStateDigest(screen, inRun, inCombat, runState, me, combatState, overlayDict, legalActions.Count);
+        var digest = ComputeStateDigest(screen, inRun, inCombat, runState, me, combatState, overlayDict, coopLobbyDict, legalActions.Count);
         _versionTracker.ObserveDigest(digest);
 
-        return new Dictionary<string, object?>
+        var state = new Dictionary<string, object?>
         {
             ["screen"] = screen,
             ["scene_path"] = scenePath,
@@ -465,6 +497,13 @@ public sealed class StateReader
             ["overlay"] = overlayDict,
             ["legal_actions"] = legalActions
         };
+
+        if (coopLobbyDict is not null)
+        {
+            state["coop_lobby"] = coopLobbyDict;
+        }
+
+        return state;
     }
 
     // -----------------------------------------------------------------------
@@ -544,6 +583,7 @@ public sealed class StateReader
                 playersDto.Add(new Dictionary<string, object?>
                 {
                     ["index"] = pi,
+                    ["net_id"] = p.NetId,
                     ["character_id"] = p.Character.Id.ToString(),
                     ["character_name"] = GameHelpers.SafeLoc(p.Character.Title, p.Character.Id.Entry),
                     ["hp"] = p.Creature.CurrentHp,
@@ -557,7 +597,11 @@ public sealed class StateReader
             }
         }
 
-        return new Dictionary<string, object?>
+        var netService = RunManager.Instance.NetService;
+        var isMultiplayer = (rs.Players?.Count ?? 1) > 1 ||
+            (netService is not null && netService.Type != NetGameType.Singleplayer && netService.Type != NetGameType.None);
+
+        var runDict = new Dictionary<string, object?>
         {
             ["character_id"] = me.Character.Id.ToString(),
             ["character_name"] = GameHelpers.SafeLoc(me.Character.Title, me.Character.Id.Entry),
@@ -573,12 +617,198 @@ public sealed class StateReader
             ["room_type"] = rs.CurrentRoom is not null ? GameHelpers.ToSnakeCase(rs.CurrentRoom.RoomType.ToString()) : "unassigned",
             ["deck_count"] = me.Deck.Cards.Count,
             ["max_potion_slots"] = me.PotionSlots.Count,
-            ["is_multiplayer"] = (rs.Players?.Count ?? 1) > 1,
+            ["is_multiplayer"] = isMultiplayer,
             ["local_player_index"] = localPlayerIndex,
             ["players"] = playersDto,
             ["relics"] = relics,
             ["potions"] = potions,
             ["deck"] = deck
+        };
+
+        if (isMultiplayer)
+        {
+            runDict["multiplayer"] = BuildMultiplayerDto(rs, me, localPlayerIndex, inCombat);
+        }
+
+        return runDict;
+    }
+
+    private static Dictionary<string, object?> BuildMultiplayerDto(
+        RunState rs,
+        Player me,
+        int localPlayerIndex,
+        bool inCombat)
+    {
+        var rm = RunManager.Instance;
+        var netService = rm.NetService;
+        var netType = netService?.Type.ToString() ?? NetGameType.Singleplayer.ToString();
+        var localNetId = netService?.NetId ?? LocalContext.NetId ?? me.NetId;
+
+        var connectedPlayerIds = new List<ulong>();
+        try
+        {
+            if (rm.RunLobby is { } runLobby)
+            {
+                connectedPlayerIds.AddRange(runLobby.PlayerIds);
+            }
+            else if (netService is NetHostGameService hostSvc)
+            {
+                connectedPlayerIds.Add(hostSvc.NetId);
+                foreach (var peer in hostSvc.ConnectedPeers)
+                {
+                    if (!connectedPlayerIds.Contains(peer.peerId))
+                    {
+                        connectedPlayerIds.Add(peer.peerId);
+                    }
+                }
+            }
+            else if (rs.Players is not null)
+            {
+                foreach (var p in rs.Players)
+                {
+                    connectedPlayerIds.Add(p.NetId);
+                }
+            }
+        }
+        catch { }
+
+        var mapVotes = new List<Dictionary<string, object?>>();
+        var mapSync = rm.MapSelectionSynchronizer;
+        if (mapSync is not null && rs.Players is not null)
+        {
+            for (var pi = 0; pi < rs.Players.Count; pi++)
+            {
+                var p = rs.Players[pi];
+                try
+                {
+                    var vote = mapSync.GetVote(p);
+                    if (vote.HasValue)
+                    {
+                        mapVotes.Add(new Dictionary<string, object?>
+                        {
+                            ["player_index"] = pi,
+                            ["net_id"] = p.NetId,
+                            ["col"] = vote.Value.coord.col,
+                            ["row"] = vote.Value.coord.row
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
+
+        var eventIsShared = false;
+        var eventVotes = new List<Dictionary<string, object?>>();
+        var eventSync = rm.EventSynchronizer;
+        if (eventSync is not null && rs.CurrentRoom is EventRoom && eventSync.Events is { Count: > 0 })
+        {
+            try
+            {
+                eventIsShared = eventSync.IsShared;
+            }
+            catch { }
+
+            if (rs.Players is not null)
+            {
+                for (var pi = 0; pi < rs.Players.Count; pi++)
+                {
+                    var p = rs.Players[pi];
+                    try
+                    {
+                        var vote = eventSync.GetPlayerVote(p);
+                        if (vote.HasValue)
+                        {
+                            eventVotes.Add(new Dictionary<string, object?>
+                            {
+                                ["player_index"] = pi,
+                                ["net_id"] = p.NetId,
+                                ["option_index"] = (int)vote.Value
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        var treasureVotes = new List<Dictionary<string, object?>>();
+        var treasureSync = rm.TreasureRoomRelicSynchronizer;
+        if (treasureSync is not null && treasureSync.CurrentRelics is { Count: > 0 } && rs.Players is not null)
+        {
+            for (var pi = 0; pi < rs.Players.Count; pi++)
+            {
+                var p = rs.Players[pi];
+                try
+                {
+                    var vote = treasureSync.GetPlayerVote(p);
+                    treasureVotes.Add(new Dictionary<string, object?>
+                    {
+                        ["player_index"] = pi,
+                        ["net_id"] = p.NetId,
+                        ["vote_received"] = vote?.voteReceived ?? false,
+                        ["relic_index"] = vote?.index
+                    });
+                }
+                catch { }
+            }
+        }
+
+        var actChangeWaiting = false;
+        var actSync = rm.ActChangeSynchronizer;
+        if (actSync is not null)
+        {
+            try
+            {
+                var readyPlayers = ActChangeReadyPlayersField?.GetValue(actSync) as List<bool>;
+                if (readyPlayers is not null && localPlayerIndex >= 0 && localPlayerIndex < readyPlayers.Count)
+                {
+                    actChangeWaiting = readyPlayers[localPlayerIndex] && actSync.IsWaitingForOtherPlayers();
+                }
+                else
+                {
+                    var inBossOrVictory = rs.CurrentRoom is { RoomType: RoomType.Boss } or { IsVictoryRoom: true };
+                    actChangeWaiting = inBossOrVictory && actSync.IsWaitingForOtherPlayers();
+                }
+            }
+            catch { }
+        }
+
+        var combatReadyList = new List<Dictionary<string, object?>>();
+        var localEndedTurn = false;
+        var allEndedTurn = false;
+        if (inCombat && rs.Players is not null)
+        {
+            try { allEndedTurn = CombatManager.Instance.AllPlayersReadyToEndTurn(); } catch { }
+            for (var pi = 0; pi < rs.Players.Count; pi++)
+            {
+                var p = rs.Players[pi];
+                var ended = false;
+                try { ended = CombatManager.Instance.IsPlayerReadyToEndTurn(p); } catch { }
+                if (LocalContext.IsMe(p)) localEndedTurn = ended;
+
+                combatReadyList.Add(new Dictionary<string, object?>
+                {
+                    ["player_index"] = pi,
+                    ["net_id"] = p.NetId,
+                    ["ended_turn"] = ended
+                });
+            }
+        }
+
+        var waitingForTeammatesEndTurn = inCombat && localEndedTurn && !allEndedTurn;
+
+        return new Dictionary<string, object?>
+        {
+            ["net_type"] = netType,
+            ["local_net_id"] = localNetId,
+            ["connected_player_ids"] = connectedPlayerIds,
+            ["map_votes"] = mapVotes,
+            ["event_is_shared"] = eventIsShared,
+            ["event_votes"] = eventVotes,
+            ["treasure_votes"] = treasureVotes,
+            ["act_change_waiting"] = actChangeWaiting,
+            ["combat_ready_to_end_turn"] = combatReadyList,
+            ["waiting_for_teammates_end_turn"] = waitingForTeammatesEndTurn
         };
     }
 
@@ -1734,6 +1964,7 @@ public sealed class StateReader
 
         var opts = new List<Dictionary<string, object?>>();
         var relicHolders = GetActiveTreasureRelicHolders(room);
+        var syncRelics = RunManager.Instance.TreasureRoomRelicSynchronizer?.CurrentRelics;
 
         if (relicHolders.Count > 0)
         {
@@ -1750,6 +1981,21 @@ public sealed class StateReader
                     true));
             }
         }
+        else if (syncRelics is { Count: > 0 })
+        {
+            for (var i = 0; i < syncRelics.Count; i++)
+            {
+                var model = syncRelics[i];
+                opts.Add(MakeOption(
+                    i,
+                    model.Id.ToString(),
+                    GameHelpers.SafeLoc(model.Title, model.Id.Entry),
+                    SafeRelicDesc(model),
+                    "treasure_relic",
+                    null,
+                    true));
+            }
+        }
         else
         {
             var hasOpened = TreasureHasOpenedField?.GetValue(room) is bool b && b;
@@ -1760,8 +2006,11 @@ public sealed class StateReader
             }
         }
 
+        var hasRelics = relicHolders.Count > 0 || syncRelics is { Count: > 0 };
+        var isMultiplayer = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
         var canProceed = IsValid(room.ProceedButton) && room.ProceedButton.IsEnabled && room.ProceedButton.IsVisibleInTree();
-        return MakeOverlay("treasure", "Treasure Room", string.Empty, 0, 1, false, canProceed, opts);
+        var canSkip = hasRelics && (isMultiplayer || (canProceed && room.ProceedButton.IsSkip));
+        return MakeOverlay("treasure", "Treasure Room", string.Empty, 0, 1, canSkip, canProceed, opts);
     }
 
     public static NClickableControl? GetTreasureChestButton(NTreasureRoom room)
@@ -1824,6 +2073,16 @@ public sealed class StateReader
     {
         var actions = new List<Dictionary<string, object?>>();
         if (screen == "booting") return actions;
+
+        if (screen == "coop_lobby")
+        {
+            if (!isIdle)
+            {
+                actions.Add(MakeLegalAction("wait_idle", "Wait for Co-op run startup to settle", new Dictionary<string, object?>()));
+            }
+
+            return actions;
+        }
 
         if (screen is "main_menu" or "character_select")
         {
@@ -1905,6 +2164,21 @@ public sealed class StateReader
                 }
             }
 
+            if (rs is not null && rs.Players.Count > 1 && me is not null)
+            {
+                try
+                {
+                    if (RunManager.Instance.MapSelectionSynchronizer?.GetVote(me).HasValue == true)
+                    {
+                        actions.Add(MakeLegalAction(
+                            "map_move",
+                            "Cancel Map Vote",
+                            new Dictionary<string, object?> { ["cancel_vote"] = true }));
+                    }
+                }
+                catch { }
+            }
+
             var mapScreen = NMapScreen.Instance;
             if (IsValid(mapScreen) && mapScreen.IsOpen)
             {
@@ -1916,10 +2190,24 @@ public sealed class StateReader
 
         if (screen == "combat" && cs is not null && me is not null)
         {
+            var cm = CombatManager.Instance;
             var pcs = me.PlayerCombatState;
+            var isReadyToEndTurn = false;
+            try { isReadyToEndTurn = cm.IsPlayerReadyToEndTurn(me); } catch { }
+
+            if (isReadyToEndTurn &&
+                cs.CurrentSide == CombatSide.Player &&
+                !cm.EndingPlayerTurnPhaseOne &&
+                !cm.EndingPlayerTurnPhaseTwo &&
+                !cm.AllPlayersReadyToEndTurn())
+            {
+                actions.Add(MakeLegalAction("undo_end_turn", "Undo End Turn", new Dictionary<string, object?>()));
+            }
+
             var canAct = cs.CurrentSide == CombatSide.Player &&
                          pcs?.Phase == PlayerTurnPhase.Play &&
-                         !CombatManager.Instance.PlayerActionsDisabled;
+                         !cm.PlayerActionsDisabled &&
+                         !isReadyToEndTurn;
 
             if (canAct && pcs is not null)
             {
@@ -2041,10 +2329,28 @@ public sealed class StateReader
         Player? me,
         CombatState? cs,
         Dictionary<string, object?>? overlay,
+        Dictionary<string, object?>? coopLobby,
         int legalActionCount)
     {
-        var sb = new StringBuilder(160);
+        var sb = new StringBuilder(192);
         sb.Append(screen).Append('|').Append(inRun ? '1' : '0').Append('|').Append(inCombat ? '1' : '0');
+        if (coopLobby is not null)
+        {
+            var readyCount = 0;
+            var playerCount = 0;
+            if (coopLobby.TryGetValue("players", out var lpObj) && lpObj is List<Dictionary<string, object?>> lps)
+            {
+                playerCount = lps.Count;
+                foreach (var lp in lps)
+                {
+                    if (lp.TryGetValue("is_ready", out var rObj) && rObj is bool rb && rb) readyCount++;
+                }
+            }
+
+            var beginning = coopLobby.TryGetValue("is_beginning_run", out var bObj) && bObj is bool bb && bb;
+            sb.Append("|cl=").Append(playerCount).Append('/').Append(readyCount).Append('/').Append(beginning ? '1' : '0');
+        }
+
         if (rs is not null && me is not null)
         {
             sb.Append("|f=").Append(rs.TotalFloor)
@@ -2053,6 +2359,29 @@ public sealed class StateReader
               .Append("|d=").Append(me.Deck.Cards.Count)
               .Append("|r=").Append(me.Relics.Count)
               .Append("|p=").Append(me.Potions.Count());
+
+            if (rs.Players is { Count: > 1 })
+            {
+                var mv = 0;
+                var et = 0;
+                for (var pi = 0; pi < rs.Players.Count; pi++)
+                {
+                    var pl = rs.Players[pi];
+                    try
+                    {
+                        if (RunManager.Instance.MapSelectionSynchronizer?.GetVote(pl).HasValue == true) mv++;
+                    }
+                    catch { }
+
+                    try
+                    {
+                        if (inCombat && CombatManager.Instance.IsPlayerReadyToEndTurn(pl)) et |= (1 << pi);
+                    }
+                    catch { }
+                }
+
+                sb.Append("|mp=").Append(mv).Append('/').Append(et);
+            }
         }
 
         if (cs is not null && me?.PlayerCombatState is { } pcs)

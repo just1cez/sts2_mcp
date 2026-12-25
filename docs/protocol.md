@@ -1,6 +1,6 @@
 # STS2 MCP Bridge HTTP Protocol Specification
 
-- **Protocol Version:** `1.2` (backward-compatible superset of `1.1`)
+- **Protocol Version:** `1.3` (backward-compatible superset of `1.1` and `1.2`)
 - **Target Game:** Slay the Spire 2 (`v0.111.1`, Godot 4.5.1 Mono / .NET 9)
 - **Transport:** HTTP/1.1 JSON over localhost loopback (`127.0.0.1`)
 - **Default Base URL:** `http://127.0.0.1:15526`
@@ -100,6 +100,7 @@ Every endpoint returns the same JSON envelope:
 Canonical values returned by `/health`, `/state`, and `/screenshot`:
 - `"booting"` — Engine starting / `NGame` not ready
 - `"main_menu"` — Title / main menu screen
+- `"coop_lobby"` — Local ENet Co-op lobby managed by `CoopLobbyManager` before run embarkation (v1.3)
 - `"character_select"` — Character & run setup screen
 - `"map"` — Act map screen
 - `"combat"` — Active combat encounter
@@ -130,8 +131,8 @@ Fast liveness & readiness check.
 **Response `data`:**
 ```json
 {
-  "bridge_version": "0.3.0",
-  "protocol_version": "1.2",
+  "bridge_version": "0.4.0",
+  "protocol_version": "1.3",
   "game_version": "v0.111.1",
   "pid": 12345,
   "uptime_ms": 18432,
@@ -228,6 +229,7 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
     "players": [
       {
         "index": 0,
+        "net_id": 1,
         "character_id": "CHARACTER.SAMPLEMOD-SAMPLE_HERO",
         "character_name": "Sample Hero",
         "hp": 72,
@@ -239,6 +241,7 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
         "ended_turn": false
       }
     ],
+    "multiplayer": null,
     "relics": [
       {
         "id": "RELIC.FROZEN_PENDANT",
@@ -377,8 +380,11 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
 }
 ```
 
-**Notes on v1.1 / v1.2 state fields:**
-- `run.is_multiplayer` (`bool`), `run.local_player_index` (`int`), and `run.players[]` (additive co-op awareness in v1.2): in singleplayer runs `is_multiplayer` is `false` and `players` contains the 1 local player; in co-op runs all players appear with `is_local`, `is_alive`, `hp`/`max_hp`, `block`, `gold`, and `ended_turn`. Existing `run.*` and `combat.player.*` fields always reflect the local player unchanged.
+**Notes on v1.1 / v1.2 / v1.3 state fields:**
+- `coop_lobby` (top-level, v1.3): omitted when inactive; when a local ENet Co-op lobby is active, contains `{ "active": true, "role": "host"|"client"|"none", "port": 33771, "host": "127.0.0.1", "net_id": 1, "seed": "...", "ascension": 0, "should_save": false, "is_beginning_run": false, "last_error": null, "players": [{ "net_id": 1, "slot_id": 0, "character_id": "CHARACTER.IRONCLAD", "character_name": "Ironclad", "is_ready": false, "is_local": true }] }`.
+- `run.is_multiplayer` (`bool`), `run.local_player_index` (`int`), `run.players[]` (each entry includes `net_id`, `is_local`, `is_alive`, `hp`/`max_hp`, `block`, `gold`, and `ended_turn`), and `run.multiplayer` (v1.3, omitted in singleplayer):
+  - `run.multiplayer` exposes `{ "net_type": "Host"|"Client", "local_net_id": ulong, "connected_player_ids": ulong[], "map_votes": [{ "player_index", "net_id", "col", "row" }], "event_is_shared": bool, "event_votes": [{ "player_index", "net_id", "option_index" }], "treasure_votes": [{ "player_index", "net_id", "vote_received", "relic_index" }], "act_change_waiting": bool, "combat_ready_to_end_turn": [{ "player_index", "net_id", "ended_turn" }], "waiting_for_teammates_end_turn": bool }`.
+  - Existing singleplayer `run.*` and `combat.player.*` fields remain 100% unchanged.
 - `combat.player.orbs`: populated as `{ "capacity": int, "items": [...] }` whenever `PlayerCombatState.OrbQueue` exists (even if `items` is empty when `capacity > 0`, e.g. Defect), or `null` when the character has no orb queue (`capacity == 0` and `items` empty).
 - `combat.allies`: list of non-player allied creatures/pets (e.g. Necrobinder's Osty pet). Empty `[]` when no allies are present.
 - `combat.incoming_damage`: integer sum of `damage * hits` across all living enemies with attack intents this turn (`0` if none).
@@ -494,7 +500,7 @@ Executes a single action or a sequential batch of actions on the main thread.
 | `return_state` | `string` | `"standard"` | `"none"`, `"summary"`, `"standard"`, or `"full"` |
 | `stop_on_error` | `bool` | `true` | For batches, abort remaining actions on first failure |
 
-**Supported Actions (16):**
+**Supported Actions (18):**
 | Action | `params` Schema | Behavior |
 | --- | --- | --- |
 | `start_run` | `{ "character_id": string, "seed"?: string, "ascension"?: int, "should_save"?: bool, "force"?: bool }` | Start a new run with chosen character (accepts full `ModelId` or case-insensitive entry/name like `"SampleHero"` or `"IRONCLAD"`). Defaults `should_save: false` for safe save-slot isolation. If `force: true`, abandons/cleans up an active run first. |
@@ -503,16 +509,18 @@ Executes a single action or a sequential batch of actions on the main thread.
 | `play_card` | `{ "card_index"?: int, "instance_id"?: string, "card_id"?: string, "target_index"?: int }` | Play a card from hand. `target_index` indexes `combat.enemies` (auto-selected if omitted and exactly 1 targetable enemy exists). |
 | `use_potion` | `{ "slot": int, "target_index"?: int }` | Use potion in 0-based `slot`. |
 | `discard_potion` | `{ "slot": int }` | Discard potion in 0-based `slot`. |
-| `end_turn` | `{}` | End player combat turn. |
-| `choose_option` | `{ "index"?: int, "id"?: string, "label"?: string }` | Choose an option from the active screen/overlay (event, dialogue, rest site, reward, card reward alternative, shop item/removal, treasure chest/relic, modal). |
+| `end_turn` | `{}` | End player combat turn. In Co-op (v1.3), marks local player ready to end turn without hanging while waiting for teammates (`details.waiting_for_teammates`). |
+| `undo_end_turn` | `{}` | Enqueues `UndoEndPlayerTurnAction` in Co-op combat when local player is ready to end turn while teammates are still acting (v1.3; `details: { undone, turn_number }`). |
+| `choose_option` | `{ "index"?: int, "id"?: string, "label"?: string }` | Choose an option from the active screen/overlay (event, dialogue, rest site, reward, card reward alternative, shop item/removal, treasure chest/relic, modal). In Co-op shared events & treasure voting (v1.3), submits the local vote without blocking for remote peers. |
 | `choose_cards` | `{ "indices": int[], "confirm"?: bool, "cancel"?: bool }` | Select card(s) in `hand_select`, `card_reward`, or any of the 5 deck/simple card-select overlays (default `confirm: true`, `cancel: false`). |
 | `proceed` | `{}` | Trigger proceed / continue / leave / confirm / dialogue-advance / game-over return-to-main-menu button on current screen. |
-| `skip` | `{}` | Skip an optional prompt or reward (e.g., card reward skip button). |
-| `map_move` | `{ "col"?: int, "row"?: int, "index"?: int }` | Move to a reachable map node by `(col, row)` or 0-based `index` into `map.available_nodes`. |
+| `skip` | `{}` | Skip an optional prompt or reward (e.g., card reward skip button, or `TreasureRoomRelicSynchronizer.SkipRelicLocally()` in Co-op). |
+| `map_move` | `{ "col"?: int, "row"?: int, "index"?: int, "cancel_vote"?: bool }` | Move to a reachable map node by `(col, row)` or 0-based `index` into `map.available_nodes`. In Co-op (v1.3), votes via `VoteForMapCoordAction` without failing while waiting for teammates, and `cancel_vote: true` cancels the active map vote. |
+| `vote_next_act` | `{}` | Enqueues `VoteToMoveToNextActAction` for the current act index in Co-op transitions (v1.3; `details: { act_index, waiting_for_other_players }`). |
 | `open_map` | `{}` | Open the Act map overlay during a run. |
 | `close_map` | `{}` | Close the Act map overlay during a run. |
 | `wait_idle` | `{ "timeout_ms"?: int }` | No-op action that waits until `is_idle == true`. |
-| `wait_for` | `{ "screen"?: string, "overlay_type"?: string, "in_combat"?: bool, "round_gte"?: int, "state_version_gt"?: int, "is_idle"?: bool, "log_contains"?: string, "event_kind"?: string, "node_path"?: string, "poll_interval_ms"?: int, "timeout_ms"?: int }` | Declarative predicate wait (v1.2). All specified conditions are AND-ed and evaluated every `poll_interval_ms` (default `50`, clamped `20..1000`) until satisfied or `timeout_ms` expires (`504 TIMEOUT` with `error.details.failed_predicates` and `error.details.last_observed`). |
+| `wait_for` | `{ "screen"?: string, "overlay_type"?: string, "in_combat"?: bool, "round_gte"?: int, "state_version_gt"?: int, "is_idle"?: bool, "log_contains"?: string, "event_kind"?: string, "node_path"?: string, "lobby_player_count_gte"?: int, "in_run"?: bool, "all_players_ready_end_turn"?: bool, "teammate_ended_turn"?: bool, "map_votes_count_gte"?: int, "poll_interval_ms"?: int, "timeout_ms"?: int }` | Declarative predicate wait (v1.2 + v1.3 Co-op predicates). All specified conditions are AND-ed and evaluated every `poll_interval_ms` (default `50`, clamped `20..1000`) until satisfied or `timeout_ms` expires (`504 TIMEOUT` with `error.details.failed_predicates` and `error.details.last_observed`). |
 
 **Response `data`:**
 ```json
@@ -524,7 +532,8 @@ Executes a single action or a sequential batch of actions on the main thread.
       "ok": true,
       "message": "Played Strike targeting Jaw Worm",
       "elapsed_ms": 215,
-      "error": null
+      "error": null,
+      "details": null
     }
   ],
   "settled": true,
@@ -580,7 +589,7 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 }
 ```
 
-**Supported Helpers (18):**
+**Supported Helpers (24):**
 | `helper` | `params` Schema | Behavior |
 | --- | --- | --- |
 | `set_timescale` | `{ "scale": float }` | Sets `Engine.TimeScale` (clamped `0.1..10.0`). |
@@ -600,6 +609,12 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 | `heal_full` | `{}` | Restores player to full HP. |
 | `pause_tree` | `{ "paused": bool }` | Sets `SceneTree.Paused` (v1.2). Bridge remains responsive via a `ProcessMode.Always` runtime helper node. |
 | `step_frames` | `{ "frames"?: int }` | Unpauses `SceneTree` for `frames` (`1..120`, default `1`) `ProcessFrame` ticks, then re-pauses (v1.2) for frame-accurate VFX/Spine inspection. |
+| `coop_host` | `{ "port"?: int (33771), "max_players"?: int (4, 2..4), "character_id"?: string, "seed"?: string, "ascension"?: int (0..20), "should_save"?: bool (false) }` | Hosts a local ENet Co-op lobby via `NetHostGameService.StartENetHost` + `StartRunLobby` (v1.3; defaults `should_save: false`). |
+| `coop_join` | `{ "host"?: string ("127.0.0.1"), "port"?: int (33771), "net_id"?: ulong (1001), "character_id"?: string, "should_save"?: bool (false) }` | Joins a local ENet Co-op lobby via `ENetClientConnectionInitializer` + `JoinFlow` + `StartRunLobby` (v1.3; defaults `should_save: false`). |
+| `coop_ready` | `{ "ready"?: bool (true) }` | Sets local Co-op lobby readiness (`StartRunLobby.SetReady`); when all lobby players are ready, embarks cleanly into a multiplayer run (v1.3). |
+| `coop_set_character` | `{ "character_id": string }` | Changes local character inside an active Co-op lobby (v1.3). |
+| `coop_disconnect` | `{}` | Disconnects and cleans up the active Co-op lobby/ENet session (v1.3). |
+| `coop_status` | `{}` | Read-only snapshot of `CoopLobbyManager` state (`active`, `role`, `players[]`, etc.) (v1.3). |
 | `list_helpers` | `{}` | Returns the list of helpers implemented by the running bridge. |
 
 **Response `data`:**

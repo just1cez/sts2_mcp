@@ -99,6 +99,15 @@ public sealed class BridgeRuntimeNode
 
     private void OnProcessFrame()
     {
+        try
+        {
+            CoopLobbyManager.Instance.Tick();
+        }
+        catch
+        {
+            // CoopLobbyManager.Tick handles and logs its own errors once; never disrupt frame stepping
+        }
+
         TaskCompletionSource<long>? toComplete = null;
         var shouldPause = false;
         SceneTree? attachedTree = null;

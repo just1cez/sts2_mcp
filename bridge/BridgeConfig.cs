@@ -7,8 +7,8 @@ namespace Sts2McpBridge;
 
 public sealed class BridgeConfig
 {
-    public const string BridgeVersion = "0.3.0";
-    public const string ProtocolVersion = "1.2";
+    public const string BridgeVersion = "0.4.0";
+    public const string ProtocolVersion = "1.3";
     public const int DefaultPort = 15526;
     public const string DefaultHost = "127.0.0.1";
     public const int DefaultMainThreadTimeoutMs = 15000;

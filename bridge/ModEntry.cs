@@ -7,7 +7,7 @@ using MegaCrit.Sts2.Core.Modding;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// STS2 ModInitializer entry point (v0.3.0 / Protocol v1.2 — 18 HTTP routes).
+/// STS2 ModInitializer entry point (v0.4.0 / Protocol v1.3 — 18 HTTP routes, Co-op lobby & actions).
 /// Runs inside OneTimeInitialization.ExecuteVeryEarly() BEFORE ModelDb, LocManager, and NDevConsole exist.
 /// Safely initializes LogBuffer, EventRecorder, PerfMonitor, MainThreadDispatcher, and HttpBridgeServer
 /// without ever crashing the game.
@@ -56,6 +56,7 @@ public static class ModEntry
             _dispatcher.CaptureMainThread();
 
             _versionTracker = new StateVersionTracker();
+            CoopLobbyManager.Instance.Configure(_logBuffer, _versionTracker);
             _stateReader = new StateReader(_versionTracker, _eventRecorder);
             _catalogReader = new CatalogReader();
             _sceneInspector = new SceneInspector(_config, _logBuffer);
@@ -142,7 +143,7 @@ public static class ModEntry
             return new RouteResult(data);
         });
 
-        // 4.4 POST /act (16 actions incl. v1.2 wait_for)
+        // 4.4 POST /act (18 actions incl. v1.2 wait_for, v1.3 undo_end_turn & vote_next_act)
         server.Map("POST", "/act", async ctx =>
         {
             var req = ctx.ParseJsonBody<ActRequest>(HttpBridgeServer.JsonOptions);
@@ -169,7 +170,7 @@ public static class ModEntry
             }).ConfigureAwait(false);
         });
 
-        // 4.6 POST /debug/helper (18 helpers incl. v1.2 pause_tree, step_frames)
+        // 4.6 POST /debug/helper (24 helpers incl. v1.2 pause_tree/step_frames & v1.3 coop_*)
         server.Map("POST", "/debug/helper", async ctx =>
         {
             var req = ctx.ParseJsonBody<DebugHelperRequest>(HttpBridgeServer.JsonOptions);
@@ -388,6 +389,7 @@ public static class ModEntry
     {
         try
         {
+            CoopLobbyManager.Instance.Disconnect();
             BridgeRuntimeNode.DetachGlobal();
             _eventRecorder?.Unsubscribe();
             _dispatcher?.Shutdown();

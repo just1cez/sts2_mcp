@@ -51,6 +51,12 @@ public sealed class DevConsoleBridge
         "heal_full",
         "pause_tree",
         "step_frames",
+        "coop_host",
+        "coop_join",
+        "coop_ready",
+        "coop_set_character",
+        "coop_disconnect",
+        "coop_status",
         "list_helpers"
     ];
 
@@ -651,6 +657,112 @@ public sealed class DevConsoleBridge
                         ["paused"] = true,
                         ["frame"] = finalFrame
                     });
+            }
+
+            case "coop_host":
+            {
+                var rawPort = ParamHelpers.GetInt(p, "port") ?? 33771;
+                var port = (ushort)Math.Clamp(rawPort, 1024, 65535);
+                var maxPlayers = Math.Clamp(ParamHelpers.GetInt(p, "max_players") ?? 4, 2, 4);
+                var characterId = ParamHelpers.GetString(p, "character_id");
+                var seed = ParamHelpers.GetString(p, "seed");
+                var ascension = Math.Clamp(ParamHelpers.GetInt(p, "ascension") ?? 0, 0, 20);
+                var shouldSave = ParamHelpers.GetBool(p, "should_save") ?? false;
+
+                var lobbyState = await _dispatcher.RunAsync(
+                    () => CoopLobbyManager.Instance.HostLobby(port, maxPlayers, characterId, seed, ascension, shouldSave),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    $"Hosted Co-op ENet lobby on port {port} (max_players={maxPlayers}, should_save={shouldSave}).",
+                    null, null,
+                    lobbyState);
+            }
+
+            case "coop_join":
+            {
+                var host = ParamHelpers.GetString(p, "host") ?? "127.0.0.1";
+                var rawPort = ParamHelpers.GetInt(p, "port") ?? 33771;
+                var port = (ushort)Math.Clamp(rawPort, 1024, 65535);
+                var netId = ParamHelpers.GetULong(p, "net_id") ?? 1001UL;
+                var characterId = ParamHelpers.GetString(p, "character_id");
+                var shouldSave = ParamHelpers.GetBool(p, "should_save") ?? false;
+
+                var lobbyState = await _dispatcher.RunTaskAsync(
+                    () => CoopLobbyManager.Instance.JoinLobbyAsync(host, port, netId, characterId, shouldSave, timeoutMs, ct),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    $"Joined Co-op ENet lobby at {host}:{port} (net_id={netId}).",
+                    null, null,
+                    lobbyState);
+            }
+
+            case "coop_ready":
+            {
+                var ready = ParamHelpers.GetBool(p, "ready") ?? true;
+                var lobbyState = await _dispatcher.RunAsync(
+                    () => CoopLobbyManager.Instance.SetReady(ready),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                result = MakeHelperResult(
+                    name,
+                    ready ? "Marked local Co-op lobby player ready." : "Marked local Co-op lobby player not ready.",
+                    null, null,
+                    lobbyState);
+                break;
+            }
+
+            case "coop_set_character":
+            {
+                var characterId = ParamHelpers.GetString(p, "character_id")
+                    ?? throw BridgeException.InvalidArgument("'params.character_id' is required for coop_set_character.");
+
+                var lobbyState = await _dispatcher.RunAsync(
+                    () => CoopLobbyManager.Instance.SetCharacter(characterId),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    $"Set local Co-op lobby character to '{characterId}'.",
+                    null, null,
+                    lobbyState);
+            }
+
+            case "coop_disconnect":
+            {
+                var lobbyState = await _dispatcher.RunAsync(
+                    () => CoopLobbyManager.Instance.Disconnect(),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    "Disconnected from Co-op lobby.",
+                    null, null,
+                    lobbyState);
+            }
+
+            case "coop_status":
+            {
+                var lobbyState = await _dispatcher.RunAsync(
+                    () => CoopLobbyManager.Instance.GetState(),
+                    timeoutMs,
+                    ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    CoopLobbyManager.Instance.IsActive
+                        ? $"Co-op lobby active (role={lobbyState["role"]})."
+                        : "No active Co-op lobby.",
+                    null, null,
+                    lobbyState);
             }
 
             default:
