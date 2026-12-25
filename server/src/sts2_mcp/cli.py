@@ -1,4 +1,4 @@
-"""CLI entry point for sts2-mcp (server runner + `doctor` + `init-config`)."""
+"""CLI entry point for sts2-mcp (server runner + `doctor` + `init-config` + `setup`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from .config import ServerConfig
-from .doctor import format_doctor_report, generate_client_config, run_doctor
+from .doctor import (
+    format_doctor_report,
+    format_setup_report,
+    generate_client_config,
+    install_bridge,
+    run_doctor,
+)
 from .server import configure_stderr_logging, create_server
 
 SUPPORTED_CLIENTS = ("claude-desktop", "claude-code", "cursor", "vscode", "antigravity")
@@ -45,7 +51,7 @@ def _build_server_parser() -> argparse.ArgumentParser:
         prog="sts2-mcp",
         description=(
             "Slay the Spire 2 MCP Server (communicates with Sts2McpBridge over localhost HTTP). "
-            "Subcommands: `sts2-mcp doctor`, `sts2-mcp init-config`."
+            "Subcommands: `sts2-mcp doctor`, `sts2-mcp init-config`, `sts2-mcp setup` (alias: `install-bridge`)."
         ),
     )
     parser.add_argument(
@@ -120,6 +126,38 @@ def _build_init_config_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_setup_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sts2-mcp setup",
+        description=(
+            "Install or build the Sts2McpBridge mod into <STS2_GAME_DIR>/mods/Sts2McpBridge/ "
+            "and optionally enable it in settings.save (with automatic backup)."
+        ),
+    )
+    parser.add_argument("--from-zip", default=None, help="Install Sts2McpBridge from a local .zip archive.")
+    parser.add_argument("--from-url", default=None, help="Download and install Sts2McpBridge .zip from an explicit URL.")
+    parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Download and install Sts2McpBridge-<tag>.zip from GitHub Releases (e.g. v0.4.0).",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Build & deploy bridge/Sts2McpBridge.csproj with `dotnet build -c Release -p:DeployToGame=true`.",
+    )
+    parser.add_argument(
+        "--enable-mod",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Ensure mods_enabled=true and Sts2McpBridge enabled in settings.save (default: enabled; use --no-enable-mod to skip).",
+    )
+    parser.add_argument("--game-dir", default=None, help="Override Slay the Spire 2 install directory.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate and print planned actions without modifying files.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    return parser
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] == "doctor":
@@ -131,6 +169,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ns.command = "init-config"
         ns.game_dir_explicit = ns.game_dir is not None
         ns.bridge_url_explicit = ns.bridge_url is not None
+        return ns
+    if raw and raw[0] in {"setup", "install-bridge"}:
+        ns = _build_setup_parser().parse_args(raw[1:])
+        ns.command = "setup"
         return ns
     ns = _build_server_parser().parse_args(raw)
     ns.command = "serve"
@@ -171,6 +213,23 @@ def main(argv: list[str] | None = None) -> None:
         )
         sys.stdout.write(json.dumps(payload["config"], ensure_ascii=False, indent=2) + "\n")
         return
+
+    if args.command == "setup":
+        config = _config_from_args(args)
+        report = install_bridge(
+            config,
+            from_zip=args.from_zip,
+            from_url=args.from_url,
+            release_tag=args.release_tag,
+            build=bool(args.build),
+            enable_mod=bool(args.enable_mod),
+            dry_run=bool(args.dry_run),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_setup_report(report) + "\n")
+        sys.exit(0 if report.get("ok") else 1)
 
     log_level = cast(Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], args.log_level)
     configure_stderr_logging(log_level)

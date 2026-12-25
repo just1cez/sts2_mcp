@@ -1,0 +1,148 @@
+{
+  "suite_name": "vanilla_ironclad_basics",
+  "character": "IRONCLAD",
+  "seed": "SCENARIO_IC_001",
+  "ascension": 0,
+  "timescale": 4.0,
+  "mod_id": "vanilla",
+  "snapshot_name": null,
+  "cases": [
+    {
+      "name": "bash_applies_vulnerable_and_deals_damage",
+      "description": "Playing Bash (2E) on enemy 0 deals 8 damage, applies 2 Vulnerable, and records events in expected order.",
+      "tags": ["combat", "ironclad", "attack", "debuff"],
+      "setup": {
+        "encounter": "ENCOUNTER.BOWLBUGS_WEAK",
+        "energy": 3,
+        "block": 0,
+        "spawn_cards": [
+          {"id": "CARD.BASH", "pile": "hand", "upgraded": false}
+        ]
+      },
+      "steps": [
+        {"action": "play_card", "card_id": "CARD.BASH", "target_index": 0},
+        {"action": "wait_for", "is_idle": true}
+      ],
+      "assert": {
+        "screen": "combat",
+        "player": {
+          "energy": 1,
+          "energy_delta": -2
+        },
+        "enemies": [
+          {
+            "index": 0,
+            "hp_delta_lte": -8,
+            "alive": true,
+            "has_power": [
+              {"id": "POWER.VULNERABLE_POWER", "min_amount": 2}
+            ]
+          }
+        ],
+        "combat": {
+          "round": 1,
+          "over": false
+        },
+        "events_contain": [
+          {"kind": "DamageReceivedEntry", "min_count": 1},
+          {"kind": "PowerReceivedEntry", "details_contains": "VULNERABLE", "min_count": 1}
+        ],
+        "events_order": [
+          "CardPlayStartedEntry",
+          "DamageReceivedEntry",
+          "PowerReceivedEntry"
+        ],
+        "zero_errors": true
+      }
+    },
+    {
+      "name": "defend_ironclad_gains_block",
+      "description": "Playing Defend (1E) grants at least 5 Block and records a BlockGainedEntry event.",
+      "tags": ["combat", "ironclad", "skill", "block"],
+      "setup": {
+        "encounter": "ENCOUNTER.BOWLBUGS_WEAK",
+        "energy": 3,
+        "block": 0,
+        "spawn_cards": [
+          {"id": "CARD.DEFEND_IRONCLAD", "pile": "hand", "upgraded": false}
+        ]
+      },
+      "steps": [
+        {"action": "play_card", "card_id": "CARD.DEFEND_IRONCLAD"},
+        {"action": "wait_for", "is_idle": true}
+      ],
+      "assert": {
+        "screen": "combat",
+        "player": {
+          "energy": 2,
+          "energy_delta": -1,
+          "block_gte": 5,
+          "block_delta_gte": 5
+        },
+        "combat": {
+          "round": 1,
+          "over": false
+        },
+        "events_contain": [
+          {"kind": "CardPlayStartedEntry", "min_count": 1},
+          {"kind": "BlockGainedEntry", "min_count": 1}
+        ],
+        "events_order": [
+          "CardPlayStartedEntry",
+          "BlockGainedEntry"
+        ],
+        "zero_errors": true
+      }
+    },
+    {
+      "name": "strength_boosts_strike_ironclad_damage",
+      "description": "With +2 Strength, Strike (base 6 damage) deals at least 8 damage to enemy 0.",
+      "tags": ["combat", "ironclad", "attack", "power"],
+      "setup": {
+        "encounter": "ENCOUNTER.BOWLBUGS_WEAK",
+        "energy": 3,
+        "block": 0,
+        "spawn_cards": [
+          {"id": "CARD.STRIKE_IRONCLAD", "pile": "hand", "upgraded": false}
+        ],
+        "apply_powers": [
+          {"target": "player", "id": "POWER.STRENGTH_POWER", "amount": 2}
+        ]
+      },
+      "steps": [
+        {"action": "play_card", "card_id": "CARD.STRIKE_IRONCLAD", "target_index": 0},
+        {"action": "wait_for", "is_idle": true}
+      ],
+      "assert": {
+        "screen": "combat",
+        "player": {
+          "energy": 2,
+          "energy_delta": -1,
+          "has_power": [
+            {"id": "POWER.STRENGTH_POWER", "min_amount": 2}
+          ]
+        },
+        "enemies": [
+          {
+            "index": 0,
+            "hp_delta_lte": -8,
+            "alive": true
+          }
+        ],
+        "combat": {
+          "round": 1,
+          "over": false
+        },
+        "events_contain": [
+          {"kind": "CardPlayStartedEntry", "min_count": 1},
+          {"kind": "DamageReceivedEntry", "min_count": 1}
+        ],
+        "events_order": [
+          "CardPlayStartedEntry",
+          "DamageReceivedEntry"
+        ],
+        "zero_errors": true
+      }
+    }
+  ]
+}

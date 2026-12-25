@@ -263,3 +263,112 @@ async def test_batch_callgraph_single_invocation_and_api_check_clamps_max_chars(
     # Clamped minimum is 1000 chars, not 10
     assert r_api["truncated"] is True
     assert len(r_api["output"]) >= 1000
+
+
+async def test_code_inspector_diff_and_pck_audit_mocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "game"
+    (game_dir / "data_sts2_windows_x86_64").mkdir(parents=True)
+    sts2_dll = game_dir / "data_sts2_windows_x86_64" / "sts2.dll"
+    sts2_dll.write_bytes(b"NEW_STS2")
+    old_dll = tmp_path / "sts2_old.dll"
+    old_dll.write_bytes(b"OLD_STS2")
+    base_pck = game_dir / "SlayTheSpire2.pck"
+    base_pck.write_bytes(b"GDPC")
+    mod_dir = game_dir / "mods" / "SampleMod"
+    mod_dir.mkdir(parents=True)
+    mod_dll = mod_dir / "SampleMod.dll"
+    mod_dll.write_bytes(b"MOD_DLL")
+    mod_pck = mod_dir / "SampleMod.pck"
+    mod_pck.write_bytes(b"GDPC")
+    exe = tmp_path / "Sts2Inspector.exe"
+    exe.write_bytes(b"MZ")
+
+    seen_cmds: list[list[str]] = []
+
+    async def _fake_run(self, cmd: list[str], *, timeout_s: float = 30.0):
+        seen_cmds.append(cmd)
+        if "diff" in cmd:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "summary": {"added_types": 2, "removed_types": 1, "modified_types": 3, "breaking_for_mod": 1},
+                        "breaking_changes": [{"type": "MegaCrit.Sts2.Core.Models.CardModel", "member": "OnPlay"}],
+                    }
+                ),
+                "",
+                25,
+            )
+        if "pck-audit" in cmd:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "healthy": True,
+                        "total_entries": 14,
+                        "missing_references": [],
+                        "invalid_uids": [],
+                        "localization_issues": [],
+                    }
+                ),
+                "",
+                18,
+            )
+        return (0, "OK", "", 2)
+
+    monkeypatch.setattr(CodeInspector, "_run_exe", _fake_run)
+    cfg = ServerConfig(game_dir=game_dir, inspector_exe_override=exe)
+    inspector = CodeInspector(cfg)
+
+    # 1. CodeInspector.diff directly & via inspect(mode="diff")
+    r_diff = await inspector.inspect(
+        mode="diff",
+        target="sts2",
+        compare_to=str(old_dll),
+        namespace="MegaCrit.Sts2.Core.Models",
+        query="Card",
+        mod_target="SampleMod",
+        include_private=True,
+        max_results=150,
+    )
+    assert r_diff["ok"] is True
+    assert r_diff["mode"] == "diff"
+    assert r_diff["report"]["summary"]["breaking_for_mod"] == 1
+    diff_cmd = seen_cmds[-1]
+    assert diff_cmd[1] == "diff"
+    assert str(old_dll) == diff_cmd[2]
+    assert str(sts2_dll) == diff_cmd[3]
+    assert "--namespace" in diff_cmd and "MegaCrit.Sts2.Core.Models" in diff_cmd
+    assert "--filter" in diff_cmd and "Card" in diff_cmd
+    assert "--mod" in diff_cmd and str(mod_dll) in diff_cmd
+    assert "--include-private" in diff_cmd
+    assert "--json" in diff_cmd
+    assert "--max" in diff_cmd and "150" in diff_cmd
+
+    # Missing compare_to returns INVALID_ARGUMENT
+    r_diff_missing = await inspector.inspect(mode="diff", target="sts2")
+    assert r_diff_missing["ok"] is False
+    assert r_diff_missing["error_code"] == "INVALID_ARGUMENT"
+
+    # 2. CodeInspector.pck_audit directly & via inspect_assets(mode="audit")
+    r_audit = await inspector.inspect_assets(
+        mode="audit",
+        target="SampleMod",
+        dll_target="SampleMod",
+        lang="eng",
+        max_results=80,
+    )
+    assert r_audit["ok"] is True
+    assert r_audit["mode"] == "audit"
+    assert r_audit["healthy"] is True
+    assert r_audit["report"]["total_entries"] == 14
+    audit_cmd = seen_cmds[-1]
+    assert audit_cmd[1] == "pck-audit"
+    assert "--pck" in audit_cmd and str(mod_pck) in audit_cmd
+    assert "--base-pck" in audit_cmd and str(base_pck) in audit_cmd
+    assert "--dll" in audit_cmd and str(mod_dll) in audit_cmd
+    assert "--lang" in audit_cmd and "eng" in audit_cmd
+    assert "--json" in audit_cmd
+    assert "--max" in audit_cmd and "80" in audit_cmd

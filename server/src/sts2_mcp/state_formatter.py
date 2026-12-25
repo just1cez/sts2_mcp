@@ -56,6 +56,170 @@ def _fmt_legal_action(act: dict[str, Any]) -> str:
     return f"{name}({kv})"
 
 
+def _fmt_votes(votes: Any) -> str:
+    if not votes:
+        return "none"
+    if isinstance(votes, dict):
+        parts = []
+        for k, v in votes.items():
+            if isinstance(v, dict) and "col" in v and "row" in v:
+                parts.append(f"{k}->({v['col']},{v['row']})")
+            else:
+                parts.append(f"{k}->{v}")
+        return ", ".join(parts)
+    if isinstance(votes, list):
+        parts = []
+        for item in votes:
+            if isinstance(item, dict):
+                who = (
+                    item.get("player_name")
+                    if item.get("player_name") is not None
+                    else (
+                        f"P{item['player_index']}"
+                        if item.get("player_index") is not None
+                        else item.get("player_id", item.get("net_id"))
+                    )
+                )
+                if "col" in item and "row" in item:
+                    target = f"({item['col']},{item['row']})"
+                elif isinstance(item.get("coord"), dict):
+                    c = item["coord"]
+                    target = f"({c.get('col')},{c.get('row')})"
+                elif "relic_index" in item or "vote_received" in item:
+                    if item.get("vote_received") is False and item.get("relic_index") is None:
+                        target = "pending"
+                    else:
+                        target = f"relic#{item.get('relic_index')}" if item.get("relic_index") is not None else "skip"
+                else:
+                    target = item.get("option_index", item.get("vote", item.get("choice", item.get("target"))))
+                parts.append(f"{who}->{target}" if who is not None else str(target))
+            else:
+                parts.append(str(item))
+        return ", ".join(parts)
+    return str(votes)
+
+
+def _fmt_coop_lobby(lobby: dict[str, Any]) -> list[str]:
+    if lobby.get("active") is False:
+        return []
+    hdr_bits: list[str] = []
+    if lobby.get("role"):
+        hdr_bits.append(f"role={lobby['role']}")
+    if lobby.get("port") is not None:
+        hdr_bits.append(f"port={lobby['port']}")
+    if lobby.get("host") or lobby.get("address"):
+        hdr_bits.append(f"host={lobby.get('host') or lobby.get('address')}")
+    if lobby.get("seed"):
+        hdr_bits.append(f"seed={lobby['seed']}")
+    if lobby.get("ascension") is not None:
+        hdr_bits.append(f"A{lobby['ascension']}")
+    players = lobby.get("players") or []
+    hdr_bits.append(f"players={len(players)}")
+    if lobby.get("is_beginning_run") is True:
+        hdr_bits.append("starting=true")
+    if lobby.get("all_ready") is True:
+        hdr_bits.append("all_ready=true")
+    elif lobby.get("can_start") is True:
+        hdr_bits.append("can_start=true")
+
+    out = ["Co-op Lobby: " + " | ".join(hdr_bits)]
+    for i, pl in enumerate(players):
+        if not isinstance(pl, dict):
+            continue
+        idx = pl.get("slot_id") if pl.get("slot_id") is not None else pl.get("index", i)
+        tag = "*" if pl.get("is_local") else ""
+        host_tag = " [HOST]" if pl.get("is_host") else ""
+        name = pl.get("name") or pl.get("player_name") or (f"net:{pl['net_id']}" if pl.get("net_id") is not None else f"P{idx}")
+        char = pl.get("character_name") or pl.get("character_id") or "?"
+        ready_val = pl.get("is_ready") if "is_ready" in pl else pl.get("ready")
+        ready_tag = " [READY]" if ready_val else " [NOT_READY]"
+        out.append(f"- [{idx}]{tag}{name} ({char}){host_tag}{ready_tag}")
+    return out
+
+
+def _fmt_multiplayer_section(mp: dict[str, Any]) -> str | None:
+    bits: list[str] = []
+    if mp.get("net_type"):
+        bits.append(f"net={mp['net_type']}")
+    elif mp.get("role"):
+        bits.append(f"role={mp['role']}")
+
+    map_votes = mp.get("map_votes")
+    if map_votes:
+        bits.append(f"map_votes=[{_fmt_votes(map_votes)}]")
+
+    ev_votes = mp.get("shared_event_votes") if mp.get("shared_event_votes") is not None else mp.get("event_votes")
+    if ev_votes:
+        shared_prefix = "shared_" if mp.get("event_is_shared") else ""
+        bits.append(f"{shared_prefix}event_votes=[{_fmt_votes(ev_votes)}]")
+    elif mp.get("event_is_shared"):
+        bits.append("shared_event=true")
+
+    tr_votes = mp.get("treasure_votes") if mp.get("treasure_votes") is not None else mp.get("relic_votes")
+    if tr_votes:
+        bits.append(f"treasure_votes=[{_fmt_votes(tr_votes)}]")
+
+    act_votes = mp.get("next_act_votes") if mp.get("next_act_votes") is not None else mp.get("act_votes")
+    if act_votes:
+        bits.append(f"next_act_votes=[{_fmt_votes(act_votes)}]")
+
+    ready_end = (
+        mp.get("combat_ready_to_end_turn")
+        if mp.get("combat_ready_to_end_turn") is not None
+        else (
+            mp.get("ready_to_end_turn")
+            if mp.get("ready_to_end_turn") is not None
+            else (
+                mp.get("players_ready_end_turn")
+                if mp.get("players_ready_end_turn") is not None
+                else mp.get("ended_turn_players")
+            )
+        )
+    )
+    if ready_end:
+        if isinstance(ready_end, list):
+            formatted_ready = []
+            for entry in ready_end:
+                if isinstance(entry, dict):
+                    p_lbl = f"P{entry['player_index']}" if entry.get("player_index") is not None else str(entry.get("net_id", "?"))
+                    formatted_ready.append(f"{p_lbl}:{'END' if entry.get('ended_turn') else 'PLAY'}")
+                else:
+                    formatted_ready.append(str(entry))
+            bits.append("ready_end_turn=[" + ", ".join(formatted_ready) + "]")
+        else:
+            bits.append(f"ready_end_turn={ready_end}")
+
+    waiting_parts: list[str] = []
+    if isinstance(mp.get("waiting_flags"), dict):
+        for k, v in mp["waiting_flags"].items():
+            if v:
+                waiting_parts.append(str(k))
+    elif isinstance(mp.get("waiting_flags"), list):
+        waiting_parts.extend(str(x) for x in mp["waiting_flags"] if x)
+    for w_key in (
+        "waiting_for_teammates_end_turn",
+        "act_change_waiting",
+        "waiting_for_players",
+        "waiting_for_teammates",
+        "waiting_for_map_votes",
+        "waiting_for_end_turn",
+        "waiting_for_event",
+        "waiting_for_treasure",
+        "is_waiting",
+    ):
+        val = mp.get(w_key)
+        if val is True:
+            waiting_parts.append(w_key)
+        elif isinstance(val, list) and val:
+            waiting_parts.append(f"{w_key}=[{','.join(str(x) for x in val)}]")
+    if waiting_parts:
+        bits.append("waiting=" + ",".join(waiting_parts))
+
+    if not bits:
+        return None
+    return "Multiplayer: " + " | ".join(bits)
+
+
 def render_compact_state(
     state: dict[str, Any] | None,
     *,
@@ -71,6 +235,7 @@ def render_compact_state(
     combat = state.get("combat")
     map_data = state.get("map")
     overlay = state.get("overlay")
+    coop_lobby = state.get("coop_lobby")
     legal = state.get("legal_actions") or []
 
     header_parts = [f"# STS2 v{state_version}", f"screen={screen}", f"idle={str(is_idle).lower()}"]
@@ -84,6 +249,9 @@ def render_compact_state(
         header_parts.append(f"x{state['timescale']}")
 
     lines: list[str] = [" | ".join(header_parts)]
+
+    if isinstance(coop_lobby, dict) and coop_lobby:
+        lines.extend(_fmt_coop_lobby(coop_lobby))
 
     if run:
         char_label = run.get("character_name") or run.get("character_id") or "?"
@@ -145,6 +313,12 @@ def render_compact_state(
                     f"HP {pl.get('hp')}/{pl.get('max_hp')}{blk} G{pl.get('gold', 0)}{dead}{et}"
                 )
             lines.append("Co-op Players: " + "; ".join(co_parts))
+
+        mp_section = run.get("multiplayer")
+        if isinstance(mp_section, dict) and mp_section:
+            mp_line = _fmt_multiplayer_section(mp_section)
+            if mp_line:
+                lines.append(mp_line)
 
         relics = run.get("relics") or []
         if relics:
@@ -585,4 +759,102 @@ def compute_state_diff(
             diff["overlay"] = None
     diff["legal_actions_count"] = len(curr_state.get("legal_actions") or [])
 
+    # Co-op lobby changes (v1.3)
+    prev_lobby = prev_state.get("coop_lobby")
+    curr_lobby = curr_state.get("coop_lobby")
+    if prev_lobby != curr_lobby:
+        prev_l_players = {
+            str(p.get("net_id") or p.get("id") or p.get("index", i)): p
+            for i, p in enumerate((prev_lobby or {}).get("players") or [])
+            if isinstance(p, dict)
+        }
+        curr_l_players = {
+            str(p.get("net_id") or p.get("id") or p.get("index", i)): p
+            for i, p in enumerate((curr_lobby or {}).get("players") or [])
+            if isinstance(p, dict)
+        }
+        ready_changes: list[dict[str, Any]] = []
+        for key, cp in curr_l_players.items():
+            pp = prev_l_players.get(key)
+            c_ready = bool(cp.get("is_ready") if "is_ready" in cp else cp.get("ready"))
+            p_ready = bool(pp.get("is_ready") if "is_ready" in pp else pp.get("ready")) if pp else None
+            if pp is None or c_ready != p_ready:
+                ready_changes.append(
+                    {
+                        "player": cp.get("name") or cp.get("player_name") or key,
+                        "character": cp.get("character_name") or cp.get("character_id"),
+                        "prev_ready": p_ready,
+                        "is_ready": c_ready,
+                    }
+                )
+        diff["coop_lobby_changed"] = True
+        diff["coop_lobby_delta"] = {
+            "prev_player_count": len(prev_l_players),
+            "player_count": len(curr_l_players),
+            "ready_changes": ready_changes,
+            "coop_lobby": curr_lobby,
+        }
+
+    # In-run multiplayer vote / ready / waiting deltas (v1.3)
+    prev_mp = prev_run.get("multiplayer")
+    curr_mp = curr_run.get("multiplayer")
+    prev_players_by_idx = {
+        int(p.get("index", i)): p
+        for i, p in enumerate(prev_run.get("players") or [])
+        if isinstance(p, dict)
+    }
+    ended_turn_changes: list[dict[str, Any]] = []
+    for i, cp in enumerate(curr_run.get("players") or []):
+        if not isinstance(cp, dict):
+            continue
+        p_idx = int(cp.get("index", i))
+        pp = prev_players_by_idx.get(p_idx)
+        if pp is not None and bool(pp.get("ended_turn")) != bool(cp.get("ended_turn")):
+            ended_turn_changes.append(
+                {
+                    "index": p_idx,
+                    "character": cp.get("character_name") or cp.get("character_id"),
+                    "is_local": bool(cp.get("is_local")),
+                    "prev_ended_turn": bool(pp.get("ended_turn")),
+                    "ended_turn": bool(cp.get("ended_turn")),
+                }
+            )
+
+    if prev_mp != curr_mp or ended_turn_changes:
+        p_mp = prev_mp if isinstance(prev_mp, dict) else {}
+        c_mp = curr_mp if isinstance(curr_mp, dict) else {}
+        mp_delta: dict[str, Any] = {}
+        for field_key in (
+            "map_votes",
+            "event_is_shared",
+            "shared_event_votes",
+            "event_votes",
+            "treasure_votes",
+            "relic_votes",
+            "next_act_votes",
+            "act_votes",
+            "act_change_waiting",
+            "combat_ready_to_end_turn",
+            "ready_to_end_turn",
+            "players_ready_end_turn",
+            "ended_turn_players",
+            "waiting_for_teammates_end_turn",
+            "waiting_flags",
+            "waiting_for_players",
+            "waiting_for_teammates",
+            "waiting_for_map_votes",
+            "waiting_for_end_turn",
+            "is_waiting",
+        ):
+            if p_mp.get(field_key) != c_mp.get(field_key):
+                mp_delta[field_key] = c_mp.get(field_key)
+        if ended_turn_changes:
+            mp_delta["players_ended_turn_changed"] = ended_turn_changes
+        diff["multiplayer_changed"] = True
+        diff["multiplayer_delta"] = mp_delta
+
     return diff
+
+
+# Backwards/forwards alias
+format_compact_state = render_compact_state

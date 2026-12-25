@@ -1,0 +1,92 @@
+{
+  "suite_name": "vanilla_defect_orbs",
+  "character": "DEFECT",
+  "seed": "SCENARIO_DF_001",
+  "ascension": 0,
+  "timescale": 4.0,
+  "mod_id": "vanilla",
+  "snapshot_name": null,
+  "cases": [
+    {
+      "name": "zap_channels_lightning_orb",
+      "description": "Playing Zap (1E) channels a Lightning orb, resulting in at least 1 orb including ORB.LIGHTNING and an OrbChanneledEntry event.",
+      "tags": ["combat", "defect", "orbs", "skill"],
+      "setup": {
+        "encounter": "ENCOUNTER.BOWLBUGS_WEAK",
+        "energy": 3,
+        "block": 0,
+        "spawn_cards": [
+          {"id": "CARD.ZAP", "pile": "hand", "upgraded": false}
+        ]
+      },
+      "steps": [
+        {"action": "play_card", "card_id": "CARD.ZAP"},
+        {"action": "wait_for", "is_idle": true}
+      ],
+      "assert": {
+        "screen": "combat",
+        "player": {
+          "energy": 2,
+          "energy_delta": -1,
+          "orbs_count_gte": 1,
+          "orbs_contains": ["ORB.LIGHTNING_ORB"]
+        },
+        "combat": {
+          "round": 1,
+          "over": false
+        },
+        "events_contain": [
+          {"kind": "CardPlayStartedEntry", "min_count": 1},
+          {"kind": "OrbChanneledEntry", "details_contains": "LIGHTNING", "min_count": 1}
+        ],
+        "events_order": [
+          "CardPlayStartedEntry",
+          "OrbChanneledEntry"
+        ],
+        "zero_errors": true
+      }
+    },
+    {
+      "name": "dualcast_evokes_lightning_and_deals_damage",
+      "description": "Channeling Lightning with Zap then playing Dualcast (1E) evokes the front orb twice and deals damage.",
+      "tags": ["combat", "defect", "orbs", "evoke"],
+      "setup": {
+        "encounter": "ENCOUNTER.BOWLBUGS_WEAK",
+        "energy": 3,
+        "block": 0,
+        "spawn_cards": [
+          {"id": "CARD.ZAP", "pile": "hand", "upgraded": false},
+          {"id": "CARD.DUALCAST", "pile": "hand", "upgraded": false}
+        ]
+      },
+      "steps": [
+        {"action": "play_card", "card_id": "CARD.ZAP"},
+        {"action": "wait_for", "is_idle": true},
+        {"action": "play_card", "card_id": "CARD.DUALCAST"},
+        {"action": "wait_for", "is_idle": true}
+      ],
+      "assert": {
+        "screen": "combat",
+        "player": {
+          "energy": 1,
+          "energy_delta": -2
+        },
+        "combat": {
+          "round": 1,
+          "over": false
+        },
+        "events_contain": [
+          {"kind": "OrbChanneledEntry", "min_count": 1},
+          {"kind": "DamageReceivedEntry", "min_count": 1}
+        ],
+        "events_order": [
+          "CardPlayStartedEntry",
+          "OrbChanneledEntry",
+          "CardPlayStartedEntry",
+          "DamageReceivedEntry"
+        ],
+        "zero_errors": true
+      }
+    }
+  ]
+}

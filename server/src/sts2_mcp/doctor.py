@@ -1,12 +1,16 @@
-"""Preflight environment diagnostics (`sts2-mcp doctor`) and MCP client config generator (`init-config`)."""
+"""Preflight diagnostics (`sts2-mcp doctor`), bridge installer (`setup`), and MCP client config generator (`init-config`)."""
 
 from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlparse
 
@@ -14,6 +18,11 @@ import httpx
 
 from . import __protocol_version__, __version__
 from .config import DEFAULT_BRIDGE_PORT, ServerConfig
+from .process_manager import ProcessManager
+
+DEFAULT_RELEASE_BASE_URL = "https://github.com/just1cez/sts2_mcp/releases/download"
+BRIDGE_REQUIRED_FILES = ("Sts2McpBridge.dll", "Sts2McpBridge.json")
+BRIDGE_OPTIONAL_FILES = ("Sts2McpBridge.pdb",)
 
 
 def _pkg_version(name: str) -> str:
@@ -309,6 +318,54 @@ def _check_bridge_http(config: ServerConfig) -> dict[str, Any]:
     }
 
 
+def _check_steam_client() -> dict[str, Any]:
+    """Read-only Windows check whether the Steam client is running and signed in."""
+    if sys.platform != "win32":
+        return {
+            "id": "steam_client",
+            "name": "Steam Client Session",
+            "status": "pass",
+            "message": "Non-Windows platform; skipping Windows Steam registry check.",
+            "details": {"platform": sys.platform},
+            "remediation": None,
+        }
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess") as key:
+            active_user, _ = winreg.QueryValueEx(key, "ActiveUser")
+            steam_pid, _ = winreg.QueryValueEx(key, "pid")
+    except OSError:
+        return {
+            "id": "steam_client",
+            "name": "Steam Client Session",
+            "status": "warn",
+            "message": "Could not detect an active Steam client session in registry.",
+            "details": {"signed_in": False},
+            "remediation": "Open and sign in to Steam before launching Slay the Spire 2.",
+        }
+
+    signed_in = isinstance(active_user, int) and active_user > 0
+    pid_i = int(steam_pid) if isinstance(steam_pid, int) else 0
+    if signed_in:
+        return {
+            "id": "steam_client",
+            "name": "Steam Client Session",
+            "status": "pass",
+            "message": f"Steam client signed in (PID={pid_i}).",
+            "details": {"signed_in": True, "pid": pid_i},
+            "remediation": None,
+        }
+    return {
+        "id": "steam_client",
+        "name": "Steam Client Session",
+        "status": "warn",
+        "message": "Steam client is not signed in (ActiveUser=0); Slay the Spire 2 requires an active Steam session to initialize.",
+        "details": {"signed_in": False, "pid": pid_i},
+        "remediation": "Start Steam and sign in to your account before launching Slay the Spire 2.",
+    }
+
+
 def run_doctor(config: ServerConfig | None = None) -> dict[str, Any]:
     """Run all read-only environment preflight checks."""
     cfg = config or ServerConfig()
@@ -319,6 +376,7 @@ def run_doctor(config: ServerConfig | None = None) -> dict[str, Any]:
         _check_bridge_mod(cfg),
         _check_inspector(cfg),
         _check_settings_save(cfg),
+        _check_steam_client(),
         _check_bridge_http(cfg),
     ]
     counts = {
@@ -455,3 +513,417 @@ def generate_client_config(
         "transport": "stdio",
         "config": snippet,
     }
+
+
+def _validate_zip_members_safe(zf: zipfile.ZipFile) -> tuple[bool, str | None]:
+    """Validate every member path in a zip archive against Zip-Slip traversal and symlinks."""
+    for info in zf.infolist():
+        raw = info.filename
+        if not raw:
+            continue
+        if "\x00" in raw:
+            return False, f"Unsafe zip entry contains NUL byte: {raw!r}"
+        # Reject Unix symlinks
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            return False, f"Unsafe symlink entry in zip archive: {raw!r}"
+        # Reject absolute POSIX or Windows paths / drive letters
+        if raw.startswith("/") or raw.startswith("\\"):
+            return False, f"Unsafe absolute path in zip archive (Zip-Slip protection): {raw!r}"
+        win_path = PureWindowsPath(raw)
+        if win_path.drive or win_path.is_absolute():
+            return False, f"Unsafe drive/absolute path in zip archive (Zip-Slip protection): {raw!r}"
+        normalized = raw.replace("\\", "/")
+        posix_parts = PurePosixPath(normalized).parts
+        if ".." in posix_parts:
+            return False, f"Unsafe parent traversal in zip archive (Zip-Slip protection): {raw!r}"
+        if any(":" in part for part in posix_parts):
+            return False, f"Unsafe colon/drive component in zip archive (Zip-Slip protection): {raw!r}"
+    return True, None
+
+
+def _extract_bridge_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely inspect and extract Sts2McpBridge files from a zip archive into `dest_dir`."""
+    if not zip_path.is_file():
+        return {
+            "ok": False,
+            "error_code": "ZIP_NOT_FOUND",
+            "message": f"Bridge zip archive not found: {zip_path}",
+        }
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            safe, err_msg = _validate_zip_members_safe(zf)
+            if not safe:
+                return {
+                    "ok": False,
+                    "error_code": "ZIP_SLIP_DETECTED",
+                    "message": err_msg or "Zip archive failed Zip-Slip safety checks.",
+                }
+
+            allowed_map = {name.lower(): name for name in (*BRIDGE_REQUIRED_FILES, *BRIDGE_OPTIONAL_FILES)}
+            selected: dict[str, zipfile.ZipInfo] = {}
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                base = PurePosixPath(info.filename.replace("\\", "/")).name
+                canonical = allowed_map.get(base.lower())
+                if canonical and canonical not in selected:
+                    selected[canonical] = info
+
+            missing = [req for req in BRIDGE_REQUIRED_FILES if req not in selected]
+            if missing:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_BRIDGE_ARCHIVE",
+                    "message": f"Zip archive {zip_path.name} is missing required bridge file(s): {', '.join(missing)}.",
+                    "details": {"found_entries": [i.filename for i in zf.infolist()[:50]]},
+                }
+
+            resolved_dest = dest_dir.resolve()
+            planned_files: list[str] = []
+            manifest_version: str | None = None
+
+            if not dry_run:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+
+            for canonical, info in selected.items():
+                target_file = (dest_dir / canonical).resolve()
+                if not target_file.is_relative_to(resolved_dest):
+                    return {
+                        "ok": False,
+                        "error_code": "ZIP_SLIP_DETECTED",
+                        "message": f"Resolved target path escapes destination directory: {target_file}",
+                    }
+                planned_files.append(str(dest_dir / canonical))
+                data = zf.read(info)
+                if canonical == "Sts2McpBridge.json":
+                    try:
+                        parsed = json.loads(data.decode("utf-8-sig"))
+                        if isinstance(parsed, dict) and parsed.get("version"):
+                            manifest_version = str(parsed["version"]).strip()
+                    except (UnicodeDecodeError, ValueError):
+                        pass
+                if not dry_run:
+                    fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=".bridge_", suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                        os.replace(tmp_name, dest_dir / canonical)
+                    except OSError:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "source_zip": str(zip_path),
+                "dest_dir": str(dest_dir),
+                "installed_files": sorted(planned_files),
+                "manifest_version": manifest_version,
+            }
+    except zipfile.BadZipFile as exc:
+        return {
+            "ok": False,
+            "error_code": "INVALID_BRIDGE_ARCHIVE",
+            "message": f"File is not a valid zip archive ({zip_path}): {exc}",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error_code": "INSTALL_IO_ERROR",
+            "message": f"Failed extracting bridge archive {zip_path}: {exc}",
+        }
+
+
+def install_bridge(
+    config: ServerConfig | None = None,
+    *,
+    from_zip: str | Path | None = None,
+    from_url: str | None = None,
+    release_tag: str | None = None,
+    build: bool = False,
+    enable_mod: bool = True,
+    dry_run: bool = False,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Install or build Sts2McpBridge into `<STS2_GAME_DIR>/mods/Sts2McpBridge/` and optionally enable it in settings.save."""
+    cfg = config or ServerConfig()
+    dest_dir = cfg.mods_dir / "Sts2McpBridge"
+
+    explicit_modes = sum(
+        1
+        for flag in (
+            bool(from_zip),
+            bool(from_url),
+            bool(release_tag),
+            bool(build),
+        )
+        if flag
+    )
+    if explicit_modes > 1:
+        return {
+            "ok": False,
+            "error_code": "INVALID_ARGUMENT",
+            "message": "Specify at most one of --from-zip, --from-url, --release-tag, or --build.",
+        }
+
+    # Resolve install mode
+    mode: str
+    resolved_url: str | None = None
+    if from_zip:
+        mode = "zip"
+    elif from_url:
+        mode = "url"
+        resolved_url = from_url.strip()
+    elif release_tag:
+        mode = "release"
+        raw_tag = release_tag.strip()
+        tag = raw_tag if raw_tag.startswith("v") else f"v{raw_tag}"
+        resolved_url = f"{DEFAULT_RELEASE_BASE_URL}/{tag}/Sts2McpBridge-{tag}.zip"
+    elif build:
+        mode = "build"
+    elif cfg.bridge_project_path.is_file() and shutil.which("dotnet"):
+        mode = "build"
+    else:
+        mode = "release"
+        tag = f"v{__version__}"
+        resolved_url = f"{DEFAULT_RELEASE_BASE_URL}/{tag}/Sts2McpBridge-{tag}.zip"
+
+    install_result: dict[str, Any]
+    if mode == "zip":
+        assert from_zip is not None
+        install_result = _extract_bridge_zip(Path(from_zip), dest_dir, dry_run=dry_run)
+    elif mode in {"url", "release"}:
+        assert resolved_url is not None
+        parsed_u = urlparse(resolved_url)
+        if parsed_u.scheme not in {"http", "https"} or not parsed_u.netloc:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": f"Invalid download URL: {resolved_url!r}",
+            }
+        if dry_run:
+            install_result = {
+                "ok": True,
+                "dry_run": True,
+                "download_url": resolved_url,
+                "dest_dir": str(dest_dir),
+                "installed_files": [str(dest_dir / f) for f in BRIDGE_REQUIRED_FILES],
+            }
+        else:
+            tmp_zip_path: Path | None = None
+            try:
+                resp = httpx.get(resolved_url, follow_redirects=True, timeout=httpx.Timeout(timeout_s, connect=10.0))
+                if resp.status_code == 404:
+                    return {
+                        "ok": False,
+                        "error_code": "RELEASE_NOT_FOUND",
+                        "message": (
+                            f"Bridge release archive not found (HTTP 404): {resolved_url}. "
+                            "Use --build from a repository checkout or --from-zip <path>."
+                        ),
+                        "details": {"url": resolved_url, "http_status": 404},
+                    }
+                if resp.status_code != 200:
+                    return {
+                        "ok": False,
+                        "error_code": "DOWNLOAD_FAILED",
+                        "message": f"Failed to download {resolved_url} (HTTP {resp.status_code}).",
+                        "details": {"url": resolved_url, "http_status": resp.status_code},
+                    }
+                fd, tmp_name = tempfile.mkstemp(prefix="sts2_bridge_", suffix=".zip")
+                tmp_zip_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(resp.content)
+                install_result = _extract_bridge_zip(tmp_zip_path, dest_dir, dry_run=False)
+                install_result["download_url"] = resolved_url
+            except httpx.HTTPError as exc:
+                return {
+                    "ok": False,
+                    "error_code": "DOWNLOAD_FAILED",
+                    "message": (
+                        f"Network error downloading {resolved_url}: {exc}. "
+                        "If offline, pass --from-zip <path> or --build."
+                    ),
+                    "details": {"url": resolved_url},
+                }
+            finally:
+                if tmp_zip_path is not None and tmp_zip_path.exists():
+                    try:
+                        tmp_zip_path.unlink()
+                    except OSError:
+                        pass
+    else:
+        # mode == "build"
+        csproj = cfg.bridge_project_path
+        if not csproj.is_file():
+            return {
+                "ok": False,
+                "error_code": "PROJECT_NOT_FOUND",
+                "message": f"Bridge project not found at {csproj}. Pass --from-zip or --release-tag outside a repo checkout.",
+            }
+        cmd = [
+            "dotnet",
+            "build",
+            str(csproj),
+            "-c",
+            "Release",
+            "-p:DeployToGame=true",
+            f"-p:Sts2GameDir={cfg.game_dir}",
+        ]
+        if dry_run:
+            install_result = {
+                "ok": True,
+                "dry_run": True,
+                "command": cmd,
+                "project": str(csproj),
+                "dest_dir": str(dest_dir),
+                "installed_files": [str(dest_dir / f) for f in BRIDGE_REQUIRED_FILES],
+            }
+        else:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(csproj.parent),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except FileNotFoundError:
+                return {
+                    "ok": False,
+                    "error_code": "DOTNET_NOT_FOUND",
+                    "message": "'dotnet' CLI not found on PATH. Install .NET 9 SDK or pass --from-zip / --release-tag.",
+                }
+            except subprocess.TimeoutExpired:
+                return {
+                    "ok": False,
+                    "error_code": "BUILD_TIMEOUT",
+                    "message": "dotnet build timed out after 120s.",
+                }
+
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error_code": "BUILD_FAILED",
+                    "message": f"dotnet build failed with exit code {proc.returncode}.",
+                    "details": {
+                        "command": cmd,
+                        "exit_code": proc.returncode,
+                        "stdout_tail": "\n".join(proc.stdout.splitlines()[-30:]),
+                        "stderr_tail": "\n".join(proc.stderr.splitlines()[-30:]),
+                    },
+                }
+
+            deployed = sorted(str(p) for p in dest_dir.iterdir() if p.is_file()) if dest_dir.is_dir() else []
+            install_result = {
+                "ok": True,
+                "dry_run": False,
+                "command": cmd,
+                "project": str(csproj),
+                "dest_dir": str(dest_dir),
+                "installed_files": deployed,
+            }
+
+    if not install_result.get("ok"):
+        return {
+            "ok": False,
+            "mode": mode,
+            "dry_run": dry_run,
+            "game_dir": str(cfg.game_dir),
+            "dest_dir": str(dest_dir),
+            "error_code": install_result.get("error_code", "SETUP_FAILED"),
+            "message": install_result.get("message", "Bridge installation failed."),
+            "details": install_result.get("details"),
+        }
+
+    # Optional settings.save update (with automatic backup)
+    enable_result: dict[str, Any] | None = None
+    warnings: list[str] = []
+    if enable_mod:
+        settings_file = cfg.resolve_settings_path()
+        if dry_run:
+            enable_result = {
+                "ok": True,
+                "dry_run": True,
+                "settings_path": str(settings_file),
+                "settings_exists": settings_file.is_file(),
+                "planned_action": "ensure_mod_enabled(mod_id='Sts2McpBridge', enabled=True, backup=True)",
+            }
+        elif settings_file.is_file():
+            mgr = ProcessManager(cfg)
+            enable_result = mgr.ensure_mod_enabled(mod_id="Sts2McpBridge", enabled=True, backup=True)
+            if not enable_result.get("ok"):
+                warnings.append(f"Could not update settings.save: {enable_result.get('message')}")
+        else:
+            enable_result = {
+                "ok": False,
+                "skipped": True,
+                "settings_path": str(settings_file),
+                "message": f"settings.save not found at {settings_file} (launch Slay the Spire 2 once, then re-run).",
+            }
+            warnings.append(enable_result["message"])
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "dry_run": dry_run,
+        "server_version": __version__,
+        "protocol_version": __protocol_version__,
+        "game_dir": str(cfg.game_dir),
+        "dest_dir": str(dest_dir),
+        "install": install_result,
+        "enable_mod": enable_result,
+        "warnings": warnings,
+    }
+
+
+run_setup = install_bridge
+
+
+def format_setup_report(report: dict[str, Any]) -> str:
+    """Format `sts2-mcp setup` result for terminal display."""
+    prefix = "[DRY-RUN] " if report.get("dry_run") else ""
+    if not report.get("ok"):
+        return f"{prefix}sts2-mcp setup FAILED ({report.get('error_code', 'ERROR')}): {report.get('message')}"
+
+    lines = [
+        f"{prefix}sts2-mcp setup OK (mode={report.get('mode')}, server v{report.get('server_version')})",
+        f"  Game Dir : {report.get('game_dir')}",
+        f"  Dest Dir : {report.get('dest_dir')}",
+    ]
+    inst = report.get("install") or {}
+    if inst.get("download_url"):
+        lines.append(f"  Source   : {inst['download_url']}")
+    elif inst.get("source_zip"):
+        lines.append(f"  Source   : {inst['source_zip']}")
+    elif inst.get("project"):
+        lines.append(f"  Project  : {inst['project']}")
+
+    files = inst.get("installed_files") or []
+    if files:
+        lines.append(f"  Files    : {', '.join(Path(f).name for f in files)}")
+
+    en = report.get("enable_mod")
+    if isinstance(en, dict):
+        if en.get("dry_run"):
+            lines.append(f"  Settings : would enable Sts2McpBridge in {en.get('settings_path')}")
+        elif en.get("ok"):
+            changed = "updated" if en.get("changed") else "already enabled"
+            lines.append(f"  Settings : Sts2McpBridge {changed} in {en.get('settings_path')}")
+            if en.get("backup_path"):
+                lines.append(f"  Backup   : {en['backup_path']}")
+
+    for warn in report.get("warnings") or []:
+        lines.append(f"  Warning  : {warn}")
+    return "\n".join(lines)

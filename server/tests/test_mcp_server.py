@@ -16,6 +16,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import ImageContent, TextContent
 
+from sts2_mcp import __protocol_version__, __version__
 from sts2_mcp.bridge_client import BridgeClient
 from sts2_mcp.code_inspector import CodeInspector
 from sts2_mcp.config import ServerConfig
@@ -242,8 +243,8 @@ def mock_bridge():
                     {
                         "ok": True,
                         "data": {
-                            "bridge_version": "0.3.0",
-                            "protocol_version": "1.2",
+                            "bridge_version": "0.4.0",
+                            "protocol_version": "1.3",
                             "game_version": "v0.111.1",
                             "pid": 12345,
                             "uptime_ms": 5000,
@@ -942,6 +943,7 @@ async def test_real_stdio_mcp_smoke_test(mock_bridge) -> None:
         async with ClientSession(read_stream, write_stream) as session:
             init_result = await session.initialize()
             assert init_result.server_info.name == "sts2-mcp"
+            assert init_result.server_info.version == "0.4.0"
 
             tools_result = await session.list_tools()
             assert {t.name for t in tools_result.tools} == EXPECTED_TOOLS
@@ -1139,3 +1141,170 @@ def test_card_id_boundary_matching() -> None:
     assert _card_id_matches("CARD.SAMPLEMOD-ICE_BOLT", "ICE_BOLT") is True
     assert _card_id_matches("CARD.SUPER_STRIKE", "STRIKE") is False
     assert _card_id_matches("CARD.IRONCLAD_STRIKE", "STRIKE") is False
+
+
+async def test_v040_diff_audit_scenarios_coop_and_surface_count(
+    mock_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, mock_state = mock_bridge
+    assert __version__ == "0.4.0"
+    assert __protocol_version__ == "1.3"
+
+    cfg = ServerConfig(
+        bridge_url=base_url,
+        appdata_dir=tmp_path,
+        game_dir=tmp_path / "game",
+        screenshot_dir=tmp_path / "shots",
+    )
+    bridge = BridgeClient(base_url)
+    proc_mgr = ProcessManager(cfg)
+    inspector = CodeInspector(cfg)
+    mcp = create_server(cfg, bridge_client=bridge, process_manager=proc_mgr, code_inspector=inspector)
+
+    try:
+        # Surface remains strictly 13 tools / 8 resources / 4 prompts
+        assert {t.name for t in await mcp.list_tools()} == EXPECTED_TOOLS
+        assert {str(r.uri) for r in await mcp.list_resources()} == EXPECTED_STATIC_RESOURCES
+        assert {t.uri_template for t in await mcp.list_resource_templates()} == EXPECTED_TEMPLATES
+        assert {p.name for p in await mcp.list_prompts()} == EXPECTED_PROMPTS
+
+        # 1. sts2_inspect_code(mode="diff")
+        seen_diff_args: dict[str, Any] = {}
+
+        async def _fake_diff(old_dll, new_dll="sts2", **kwargs):
+            seen_diff_args.update({"old_dll": old_dll, "new_dll": new_dll, **kwargs})
+            return {"ok": True, "mode": "diff", "report": {"summary": {"breaking_for_mod": 0}}}
+
+        monkeypatch.setattr(inspector, "diff", _fake_diff)
+        r_diff = await mcp.call_tool(
+            "sts2_inspect_code",
+            {
+                "mode": "diff",
+                "target": "sts2",
+                "compare_to": "old_sts2.dll",
+                "namespace": "MegaCrit.Sts2.Core.Models",
+                "query": "Card",
+                "mod_target": "SampleMod",
+                "include_private": True,
+            },
+        )
+        assert r_diff.structured_content["ok"] is True
+        assert seen_diff_args["old_dll"] == "old_sts2.dll"
+        assert seen_diff_args["mod_target"] == "SampleMod"
+        assert seen_diff_args["include_private"] is True
+
+        # 2. sts2_assets(mode="audit")
+        seen_audit_args: dict[str, Any] = {}
+
+        async def _fake_pck_audit(target="sts2", **kwargs):
+            seen_audit_args.update({"target": target, **kwargs})
+            return {"ok": True, "mode": "audit", "healthy": True, "report": {"healthy": True, "total_entries": 10}}
+
+        monkeypatch.setattr(inspector, "pck_audit", _fake_pck_audit)
+        r_audit = await mcp.call_tool(
+            "sts2_assets",
+            {"mode": "audit", "target": "SampleMod", "dll_target": "SampleMod", "base_pck": "sts2", "lang": "eng"},
+        )
+        assert r_audit.structured_content["ok"] is True
+        assert r_audit.structured_content["data"]["healthy"] is True
+        assert seen_audit_args["dll_target"] == "SampleMod"
+        assert seen_audit_args["base_pck"] == "sts2"
+
+        # 3. sts2_test_flow(flow="run_scenarios") with inline scenario_spec
+        inline_spec = {
+            "suite_name": "inline_smoke",
+            "character": "IRONCLAD",
+            "seed": "SCEN01",
+            "cases": [
+                {
+                    "name": "spawn_and_play_mock_card",
+                    "setup": {
+                        "spawn_cards": [{"id": "CARD.SAMPLE_ICE_BOLT", "pile": "hand"}],
+                    },
+                    "steps": [
+                        {"action": "play_card", "card_id": "CARD.SAMPLE_ICE_BOLT", "target_index": 0},
+                        {"action": "wait_for", "is_idle": True},
+                    ],
+                    "assert": {
+                        "screen": "combat",
+                        "combat": {"round": 1, "over": False},
+                        "zero_errors": True,
+                        "max_orphan_delta": 0,
+                    },
+                }
+            ],
+        }
+        r_scen = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "run_scenarios", "scenario_spec": inline_spec},
+        )
+        assert r_scen.structured_content["ok"] is True
+        assert r_scen.structured_content["data"]["passed"] is True
+        assert r_scen.structured_content["data"]["passed_cases"] == 1
+        assert "# Scenario Suite: inline_smoke" in r_scen.structured_content["data"]["markdown"]
+
+        # Missing scenario_path & scenario_spec returns INVALID_ARGUMENT
+        r_scen_bad = await mcp.call_tool("sts2_test_flow", {"flow": "run_scenarios"})
+        assert r_scen_bad.structured_content["ok"] is False
+        assert r_scen_bad.structured_content["error"]["code"] == "INVALID_ARGUMENT"
+
+        # 4. Co-op sts2_act actions & wait_for predicates + Co-op sts2_debug helpers
+        r_undo = await mcp.call_tool("sts2_act", {"action": "undo_end_turn"})
+        assert r_undo.structured_content["ok"] is True
+
+        r_vote = await mcp.call_tool("sts2_act", {"action": "vote_next_act"})
+        assert r_vote.structured_content["ok"] is True
+
+        r_wf = await mcp.call_tool(
+            "sts2_act",
+            {"action": "wait_for", "params": {"lobby_player_count_gte": 2, "all_players_ready_end_turn": True}},
+        )
+        assert r_wf.structured_content["ok"] is True
+
+        r_coop = await mcp.call_tool("sts2_debug", {"mode": "helper", "helper": "coop_status"})
+        assert r_coop.structured_content["ok"] is True
+
+        # 5. rebuild_and_retest automatically runs pck_audit when a .pck exists alongside deployed mod DLL
+        deployed_dir = tmp_path / "custom_mod_deploy"
+        deployed_dir.mkdir(parents=True)
+        deployed_dll = deployed_dir / "SampleMod.dll"
+        deployed_pck = deployed_dir / "SampleMod.pck"
+        deployed_dll.write_bytes(b"DLL")
+        deployed_pck.write_bytes(b"GDPC")
+        fake_inspector = tmp_path / "Sts2Inspector.exe"
+        fake_inspector.write_bytes(b"MZ")
+        cfg.inspector_exe_override = fake_inspector
+
+        async def _ok_build(*args, **kwargs):
+            return {"ok": True, "exit_code": 0, "deployed_files": [str(deployed_dll), str(deployed_pck)]}
+
+        async def _ok_inspect(*, mode: str, **kwargs):
+            return {"ok": True, "compatible": True, "report": {"compatible": True}}
+
+        pck_audit_called: list[str] = []
+
+        async def _track_pck_audit(target="sts2", **kwargs):
+            pck_audit_called.append(str(target))
+            return {"ok": True, "mode": "audit", "healthy": True, "report": {"healthy": True, "total_entries": 5}}
+
+        async def _ok_stop(*args, **kwargs):
+            return {"ok": True, "stopped_pids": []}
+
+        def _ok_launch(*args, **kwargs):
+            return {"ok": True, "pid": None}
+
+        monkeypatch.setattr(proc_mgr, "build_and_deploy", _ok_build)
+        monkeypatch.setattr(inspector, "inspect", _ok_inspect)
+        monkeypatch.setattr(inspector, "pck_audit", _track_pck_audit)
+        monkeypatch.setattr(proc_mgr, "stop", _ok_stop)
+        monkeypatch.setattr(proc_mgr, "launch", _ok_launch)
+
+        r_retest = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "rebuild_and_retest", "mod_id": "SampleMod", "project_path": "SampleMod.csproj"},
+        )
+        assert r_retest.structured_content["ok"] is True
+        assert pck_audit_called == [str(deployed_pck)]
+        assert r_retest.structured_content["data"]["pck_audit"]["healthy"] is True
+    finally:
+        await bridge.aclose()

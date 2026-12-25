@@ -254,3 +254,77 @@ def test_render_compact_state_renders_affliction_overlay_flags_coop_and_none_idl
     assert "can_cancel" in compact
     assert "Block 12" in compact
     assert "[DEAD]" in compact
+
+
+def test_render_compact_state_and_diff_for_coop_lobby_and_multiplayer_votes() -> None:
+    # 1. Co-op lobby screen rendering & ready-status diff
+    lobby_s1: dict[str, Any] = {
+        "screen": "coop_lobby",
+        "is_idle": True,
+        "in_run": False,
+        "in_combat": False,
+        "coop_lobby": {
+            "active": True,
+            "role": "host",
+            "port": 33771,
+            "seed": "COOPSEED1",
+            "ascension": 2,
+            "players": [
+                {"slot_id": 0, "net_id": 1, "character_id": "CHARACTER.IRONCLAD", "character_name": "Ironclad", "is_ready": True, "is_local": True},
+                {"slot_id": 1, "net_id": 2, "character_id": "CHARACTER.DEFECT", "character_name": "Defect", "is_ready": False, "is_local": False},
+            ],
+        },
+        "legal_actions": [],
+    }
+    lobby_md = render_compact_state(lobby_s1, state_version=5)
+    assert "Co-op Lobby: role=host | port=33771 | seed=COOPSEED1 | A2 | players=2" in lobby_md
+    assert "(Ironclad) [READY]" in lobby_md
+    assert "(Defect) [NOT_READY]" in lobby_md
+
+    lobby_s2 = json.loads(json.dumps(lobby_s1))
+    lobby_s2["coop_lobby"]["players"][1]["is_ready"] = True
+    lobby_diff = compute_state_diff(lobby_s1, lobby_s2, from_version=5, to_version=6)
+    assert lobby_diff["full_refresh"] is False
+    assert lobby_diff["coop_lobby_changed"] is True
+    assert len(lobby_diff["coop_lobby_delta"]["ready_changes"]) == 1
+    assert lobby_diff["coop_lobby_delta"]["ready_changes"][0]["is_ready"] is True
+
+    # 2. In-run multiplayer section (map votes, shared event votes, treasure votes, end-turn ready & waiting flags)
+    mp_s1 = _combat_state()
+    mp_s1["run"]["multiplayer"] = {
+        "net_type": "Host",
+        "local_net_id": 1,
+        "map_votes": [{"player_index": 0, "net_id": 1, "col": 2, "row": 1}],
+        "event_is_shared": True,
+        "event_votes": [{"player_index": 0, "net_id": 1, "option_index": 1}],
+        "treasure_votes": [{"player_index": 0, "net_id": 1, "vote_received": True, "relic_index": 0}],
+        "act_change_waiting": False,
+        "combat_ready_to_end_turn": [
+            {"player_index": 0, "net_id": 1, "ended_turn": False},
+            {"player_index": 1, "net_id": 2, "ended_turn": True},
+        ],
+        "waiting_for_teammates_end_turn": False,
+    }
+    mp_md = render_compact_state(mp_s1, state_version=10)
+    assert "Multiplayer: net=Host" in mp_md
+    assert "map_votes=[P0->(2,1)]" in mp_md
+    assert "shared_event_votes=[P0->1]" in mp_md
+    assert "treasure_votes=[P0->relic#0]" in mp_md
+    assert "ready_end_turn=[P0:PLAY, P1:END]" in mp_md
+
+    mp_s2 = json.loads(json.dumps(mp_s1))
+    mp_s2["run"]["players"][0]["ended_turn"] = True
+    mp_s2["run"]["multiplayer"]["map_votes"].append({"player_index": 1, "net_id": 2, "col": 2, "row": 1})
+    mp_s2["run"]["multiplayer"]["combat_ready_to_end_turn"][0]["ended_turn"] = True
+    mp_s2["run"]["multiplayer"]["waiting_for_teammates_end_turn"] = True
+
+    mp_md2 = render_compact_state(mp_s2, state_version=11)
+    assert "waiting=waiting_for_teammates_end_turn" in mp_md2
+
+    mp_diff = compute_state_diff(mp_s1, mp_s2, from_version=10, to_version=11)
+    assert mp_diff["full_refresh"] is False
+    assert mp_diff["multiplayer_changed"] is True
+    assert len(mp_diff["multiplayer_delta"]["map_votes"]) == 2
+    assert mp_diff["multiplayer_delta"]["waiting_for_teammates_end_turn"] is True
+    assert mp_diff["multiplayer_delta"]["players_ended_turn_changed"][0]["index"] == 0
+    assert mp_diff["multiplayer_delta"]["players_ended_turn_changed"][0]["ended_turn"] is True

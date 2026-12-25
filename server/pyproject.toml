@@ -4,20 +4,56 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sts2-mcp"
-version = "0.3.0"
-description = "Model Context Protocol (MCP) server for Slay the Spire 2 mod testing and gameplay automation"
+version = "0.4.0"
+description = "Model Context Protocol (MCP) server for Slay the Spire 2 mod testing, declarative scenarios, offline assembly/PCK inspection, and gameplay automation"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
+keywords = [
+    "slay-the-spire-2",
+    "sts2",
+    "mcp",
+    "model-context-protocol",
+    "modding",
+    "godot",
+    "automation",
+    "testing",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Games/Entertainment",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "mcp>=2.0.0",
     "httpx>=0.28.0",
     "pydantic>=2.10.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/just1cez/sts2_mcp"
+Repository = "https://github.com/just1cez/sts2_mcp"
+Issues = "https://github.com/just1cez/sts2_mcp/issues"
+Changelog = "https://github.com/just1cez/sts2_mcp/releases"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
+]
+yaml = [
+    "pyyaml>=6.0",
+]
+release = [
+    "build>=1.2",
 ]
 
 [project.scripts]

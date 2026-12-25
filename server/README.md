@@ -1,8 +1,8 @@
-# sts2-mcp Python Server (v0.3.0 / Protocol v1.2)
+# sts2-mcp Python Server (v0.4.0 / Protocol v1.3)
 
-FastMCP server exposing **13 cohesive tools** (with MCP SDK v2 `ToolAnnotations`, `structuredContent`, and `Context` progress streaming), **8 MCP resources**, and **4 MCP prompts** for Slay the Spire 2 mod testing, offline assembly & `.pck` inspection, visual UI/Spine debugging, and full-run gameplay automation.
+FastMCP server exposing **13 cohesive tools** (with MCP SDK v2 `ToolAnnotations`, `structuredContent`, and `Context` progress streaming), **8 MCP resources**, and **4 MCP prompts** for Slay the Spire 2 mod testing, declarative scenario assertions, offline assembly diff & `.pck` integrity audits, visual UI/Spine debugging, co-op multiplayer automation, and full-run gameplay.
 
-Compact state rendering (`sts2_state(format="compact")`) reduces payload size by **65–80% typical, up to 94% on full combat states**, paired with incremental session state diffs (`diff=True` / `return_diff=True`).
+Compact state rendering (`sts2_state(format="compact")`) reduces payload size by **65–80% typical, up to 94% on full combat states**, paired with incremental session state diffs (`diff=True` / `return_diff=True`) including Co-op lobby & multiplayer vote/ready deltas.
 
 For the full tool reference, architecture overview, and HTTP wire contract, see [../README.md](../README.md) and [../docs/protocol.md](../docs/protocol.md).
 
@@ -14,11 +14,23 @@ Requires **Python 3.10+** (matches `pyproject.toml`). Run the following commands
 cd <PATH_TO_REPO>\server
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+# Optional extras:
+# .\.venv\Scripts\python.exe -m pip install -e ".[dev,yaml,release]"
 ```
 
 ## CLI Commands
 
 Run from `<PATH_TO_REPO>\server`:
+
+### Bridge Setup & Installer (`setup` / `install-bridge`)
+```powershell
+# Auto-detect (builds from repo checkout if dotnet + bridge/.csproj exist, otherwise fetches release)
+.\.venv\Scripts\sts2-mcp.exe setup --dry-run
+.\.venv\Scripts\sts2-mcp.exe setup --build
+.\.venv\Scripts\sts2-mcp.exe setup --from-zip <PATH_TO_ZIP>
+.\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.0 --json
+.\.venv\Scripts\sts2-mcp.exe install-bridge --from-url <RELEASE_ZIP_URL> --no-enable-mod
+```
 
 ### Preflight Diagnostics & Client Config Generator
 ```powershell
@@ -42,6 +54,15 @@ Run from `<PATH_TO_REPO>\server`:
 
 All logging goes exclusively to `stderr`; `stdout` is strictly reserved for MCP JSON-RPC frames when serving.
 
+## Declarative Scenario Testing (`sts2_test_flow(flow="run_scenarios")`)
+
+Run repeatable, unsaved (`should_save: false`) mod or card behavior suites from `.json` (built-in) or `.yaml`/`.yml` (with `pip install 'sts2-mcp[yaml]'`) or inline dicts:
+
+- Starter vanilla fixtures:
+  - `examples/scenarios/vanilla_ironclad_basics.json` (`CARD.BASH`, `CARD.DEFEND_IRONCLAD`, `CARD.STRIKE_IRONCLAD` + `POWER.STRENGTH`)
+  - `examples/scenarios/vanilla_defect_orbs.json` (`CARD.ZAP`, `CARD.DUALCAST`, `ORB.LIGHTNING`)
+- Supports smart `card_id` / `potion_id` resolution in `steps[]`, before/after state deltas, power stacks, `events_contain`, ordered subsequence `events_order`, `zero_errors`, and `max_orphan_delta`, plus Markdown reports (`render_scenario_markdown`).
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
@@ -57,7 +78,7 @@ All logging goes exclusively to `stderr`; `stdout` is strictly reserved for MCP 
 | `STS2_PCK` | `<STS2_GAME_DIR>\SlayTheSpire2.pck` | Explicit base `.pck` archive override for offline asset inspection |
 | `STS2_APPDATA_DIR` | `%APPDATA%\SlayTheSpire2` | STS2 AppData directory (`logs/`, `steam/*/settings.save`) |
 | `STS2_SETTINGS_PATH` | *(newest profile)* | Explicit `settings.save` path override |
-| `STS2_BRIDGE_PROJECT` | `<PATH_TO_REPO>\bridge\Sts2McpBridge.csproj` | Explicit bridge `.csproj` path override for `build_and_deploy` |
+| `STS2_BRIDGE_PROJECT` | `<PATH_TO_REPO>\bridge\Sts2McpBridge.csproj` | Explicit bridge `.csproj` path override for `build_and_deploy` / `setup --build` |
 | `STS2_INSPECTOR_EXE` | `<PATH_TO_REPO>\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe` | Explicit `Sts2Inspector.exe` override |
 | `STS2_MCP_SCREENSHOT_DIR` | `<PATH_TO_REPO>\screenshots` (repo) or `<temp>\sts2_mcp_screenshots` | Default screenshot output directory |
 | `STS2_MCP_SNAPSHOT_DIR` | `<temp>\sts2_mcp_snapshots` | Isolated run checkpoint directory (never overwrites real saves) |
@@ -65,7 +86,7 @@ All logging goes exclusively to `stderr`; `stdout` is strictly reserved for MCP 
 
 ## MCP Surface Summary
 
-- **13 Tools:** `sts2_process`, `sts2_logs`, `sts2_state`, `sts2_act`, `sts2_debug`, `sts2_catalog`, `sts2_scene`, `sts2_screenshot`, `sts2_test_flow`, `sts2_snapshot`, `sts2_inspect_code`, `sts2_events`, `sts2_assets` — see [../README.md](../README.md) for parameters and workflows.
+- **13 Tools:** `sts2_process`, `sts2_logs`, `sts2_state`, `sts2_act`, `sts2_debug`, `sts2_catalog`, `sts2_scene`, `sts2_screenshot`, `sts2_test_flow`, `sts2_snapshot`, `sts2_inspect_code` (incl. `mode="diff"`), `sts2_events`, `sts2_assets` (incl. `mode="audit"`).
 - **8 Resources:** `sts2://health`, `sts2://state`, `sts2://logs/errors`, `sts2://events`, `sts2://perf`, `sts2://catalog/{kind}`, `sts2://docs/protocol`, `sts2://docs/api-notes`.
 - **4 Prompts:** `test_character_mod`, `diagnose_mod_crash`, `play_sts2_run`, `migrate_mod_after_game_update`.
 

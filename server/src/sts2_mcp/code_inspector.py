@@ -11,8 +11,8 @@ from typing import Any
 
 from .config import ServerConfig
 
-VALID_CODE_MODES = frozenset({"find", "subclasses", "members", "decompile", "strings", "refs", "callgraph", "api_check"})
-VALID_ASSET_MODES = frozenset({"list", "search", "read_text", "localization", "check_loc"})
+VALID_CODE_MODES = frozenset({"find", "subclasses", "members", "decompile", "strings", "refs", "callgraph", "api_check", "diff"})
+VALID_ASSET_MODES = frozenset({"list", "search", "read_text", "localization", "check_loc", "audit"})
 
 
 def _check_balanced_braces(text: str) -> str | None:
@@ -135,6 +135,240 @@ class CodeInspector:
             elapsed_ms,
         )
 
+    async def diff(
+        self,
+        old_dll: str | Path,
+        new_dll: str | Path = "sts2",
+        *,
+        namespace: str | None = None,
+        pattern: str | None = None,
+        mod_target: str | None = None,
+        include_private: bool = False,
+        as_json: bool = True,
+        max_items: int = 200,
+        max_chars: int = 40000,
+        timeout_s: float = 60.0,
+    ) -> dict[str, Any]:
+        """Compare two .NET assemblies offline via `Sts2Inspector.exe diff`."""
+        exe = self.config.inspector_exe_path
+        if not exe.is_file():
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_NOT_FOUND",
+                "message": (
+                    f"Sts2Inspector.exe not found at: {exe}. "
+                    "Build it with `dotnet build tools/Sts2Inspector/Sts2Inspector.csproj -c Release`."
+                ),
+            }
+
+        old_ref = str(old_dll or "").strip()
+        new_ref = str(new_dll or "sts2").strip()
+        if not old_ref:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": "diff requires a non-empty 'old_dll' (or 'compare_to') path or target name.",
+            }
+
+        resolved_old = self.resolve_target_dll(old_ref)
+        if resolved_old is None or not resolved_old.is_file():
+            return {
+                "ok": False,
+                "error_code": "TARGET_DLL_NOT_FOUND",
+                "message": f"Could not resolve baseline/old DLL '{old_ref}'.",
+            }
+
+        resolved_new = self.resolve_target_dll(new_ref)
+        if resolved_new is None or not resolved_new.is_file():
+            return {
+                "ok": False,
+                "error_code": "TARGET_DLL_NOT_FOUND",
+                "message": f"Could not resolve target/new DLL '{new_ref}'.",
+            }
+
+        resolved_mod: Path | None = None
+        if mod_target and mod_target.strip():
+            resolved_mod = self.resolve_target_dll(mod_target.strip())
+            if resolved_mod is None or not resolved_mod.is_file():
+                return {
+                    "ok": False,
+                    "error_code": "TARGET_DLL_NOT_FOUND",
+                    "message": f"Could not resolve mod DLL '{mod_target}'.",
+                }
+
+        cmd = [str(exe), "diff", str(resolved_old), str(resolved_new)]
+        if namespace and namespace.strip():
+            cmd.extend(["--namespace", namespace.strip()])
+        if pattern and pattern.strip():
+            cmd.extend(["--filter", pattern.strip()])
+        if resolved_mod is not None:
+            cmd.extend(["--mod", str(resolved_mod)])
+        if include_private:
+            cmd.append("--include-private")
+        if as_json:
+            cmd.append("--json")
+        cmd.extend(["--max", str(max(1, min(int(max_items), 5000)))])
+
+        try:
+            rc, stdout_text, stderr_text, elapsed_ms = await self._run_exe(cmd, timeout_s=timeout_s)
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_TIMEOUT",
+                "message": f"Sts2Inspector diff timed out after {timeout_s:.1f}s.",
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_EXEC_ERROR",
+                "message": f"Failed to execute Sts2Inspector: {exc}",
+            }
+
+        parsed_report: dict[str, Any] | None = None
+        if as_json:
+            try:
+                candidate = json.loads(stdout_text)
+                if isinstance(candidate, dict):
+                    parsed_report = candidate
+            except ValueError:
+                parsed_report = None
+
+        cap = max(1000, min(int(max_chars), 200000))
+        total_chars = len(stdout_text)
+        truncated = total_chars > cap
+        output = stdout_text[:cap] + ("\n... [truncated]" if truncated else "")
+
+        return {
+            "ok": rc == 0 or parsed_report is not None,
+            "exit_code": rc,
+            "mode": "diff",
+            "old_dll_path": str(resolved_old),
+            "new_dll_path": str(resolved_new),
+            "mod_dll_path": str(resolved_mod) if resolved_mod else None,
+            "namespace": namespace.strip() if namespace and namespace.strip() else None,
+            "pattern": pattern.strip() if pattern and pattern.strip() else None,
+            "include_private": include_private,
+            "elapsed_ms": elapsed_ms,
+            "report": parsed_report,
+            "total_chars": total_chars,
+            "truncated": truncated,
+            "output": output,
+            "stderr": stderr_text or None,
+        }
+
+    async def pck_audit(
+        self,
+        target: str = "sts2",
+        *,
+        base_pck: str | None = None,
+        dll_target: str | None = None,
+        lang: str | None = None,
+        as_json: bool = True,
+        max_items: int = 100,
+        max_chars: int = 40000,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Run comprehensive offline Godot .pck integrity & asset audit via `Sts2Inspector.exe pck-audit`."""
+        exe = self.config.inspector_exe_path
+        if not exe.is_file():
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_NOT_FOUND",
+                "message": (
+                    f"Sts2Inspector.exe not found at: {exe}. "
+                    "Build it with `dotnet build tools/Sts2Inspector/Sts2Inspector.csproj -c Release`."
+                ),
+            }
+
+        pck_path = self.resolve_target_pck(target)
+        if pck_path is None or not pck_path.is_file():
+            return {
+                "ok": False,
+                "error_code": "TARGET_PCK_NOT_FOUND",
+                "message": f"Could not resolve Godot .pck archive for target '{target}'.",
+                "details": {"target": target, "expected_base_pck": str(self.config.base_pck_path)},
+            }
+
+        resolved_base_pck: Path | None = None
+        if base_pck and base_pck.strip():
+            resolved_base_pck = self.resolve_target_pck(base_pck.strip())
+            if resolved_base_pck is None or not resolved_base_pck.is_file():
+                return {
+                    "ok": False,
+                    "error_code": "TARGET_PCK_NOT_FOUND",
+                    "message": f"Could not resolve base .pck archive '{base_pck}'.",
+                }
+        elif self.config.base_pck_path.is_file() and pck_path.resolve() != self.config.base_pck_path.resolve():
+            resolved_base_pck = self.config.base_pck_path
+
+        resolved_dll: Path | None = None
+        if dll_target and dll_target.strip():
+            resolved_dll = self.resolve_target_dll(dll_target.strip())
+            if resolved_dll is None or not resolved_dll.is_file():
+                return {
+                    "ok": False,
+                    "error_code": "TARGET_DLL_NOT_FOUND",
+                    "message": f"Could not resolve mod DLL '{dll_target}' for pck-audit.",
+                }
+
+        cmd = [str(exe), "pck-audit", "--pck", str(pck_path)]
+        if resolved_base_pck is not None:
+            cmd.extend(["--base-pck", str(resolved_base_pck)])
+        if resolved_dll is not None:
+            cmd.extend(["--dll", str(resolved_dll)])
+        if lang and lang.strip() and lang.strip().lower() not in {"*", "all"}:
+            cmd.extend(["--lang", lang.strip()])
+        if as_json:
+            cmd.append("--json")
+        cmd.extend(["--max", str(max(1, min(int(max_items), 5000)))])
+
+        try:
+            rc, stdout_text, stderr_text, elapsed_ms = await self._run_exe(cmd, timeout_s=timeout_s)
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_TIMEOUT",
+                "message": f"Sts2Inspector pck-audit timed out after {timeout_s:.1f}s.",
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error_code": "INSPECTOR_EXEC_ERROR",
+                "message": f"Failed to execute Sts2Inspector: {exc}",
+            }
+
+        parsed_report: dict[str, Any] | None = None
+        if as_json:
+            try:
+                candidate = json.loads(stdout_text)
+                if isinstance(candidate, dict):
+                    parsed_report = candidate
+            except ValueError:
+                parsed_report = None
+
+        cap = max(1000, min(int(max_chars), 200000))
+        total_chars = len(stdout_text)
+        truncated = total_chars > cap
+        output = stdout_text[:cap] + ("\n... [truncated]" if truncated else "")
+
+        return {
+            "ok": rc == 0 or parsed_report is not None,
+            "exit_code": rc,
+            "mode": "audit",
+            "target": target,
+            "pck_path": str(pck_path),
+            "base_pck_path": str(resolved_base_pck) if resolved_base_pck else None,
+            "dll_path": str(resolved_dll) if resolved_dll else None,
+            "lang": lang.strip() if lang and lang.strip() else None,
+            "healthy": parsed_report.get("healthy") if parsed_report is not None else None,
+            "elapsed_ms": elapsed_ms,
+            "report": parsed_report,
+            "total_chars": total_chars,
+            "truncated": truncated,
+            "output": output,
+            "stderr": stderr_text or None,
+        }
+
     async def inspect(
         self,
         *,
@@ -142,6 +376,10 @@ class CodeInspector:
         query: str = "",
         queries: list[str] | None = None,
         target: str = "sts2",
+        compare_to: str | None = None,
+        namespace: str | None = None,
+        mod_target: str | None = None,
+        include_private: bool = False,
         include_all: bool = False,
         direction: str = "both",
         depth: int = 2,
@@ -157,6 +395,26 @@ class CodeInspector:
                 "error_code": "INVALID_ARGUMENT",
                 "message": f"Invalid mode '{mode}'. Choose one of: {', '.join(sorted(VALID_CODE_MODES))}.",
             }
+
+        if norm_mode == "diff":
+            if not compare_to or not str(compare_to).strip():
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": "mode='diff' requires 'compare_to' (path or target name of the baseline/old DLL).",
+                }
+            return await self.diff(
+                old_dll=compare_to,
+                new_dll=target,
+                namespace=namespace,
+                pattern=query.strip() or None,
+                mod_target=mod_target,
+                include_private=include_private,
+                as_json=True,
+                max_items=max_results,
+                max_chars=max_chars,
+                timeout_s=max(timeout_s, 60.0),
+            )
 
         exe = self.config.inspector_exe_path
         if not exe.is_file():
@@ -355,6 +613,8 @@ class CodeInspector:
         target: str = "sts2",
         extensions: str = "",
         lang: str = "eng",
+        dll_target: str | None = None,
+        base_pck: str | None = None,
         max_results: int = 100,
         max_chars: int = 40000,
         timeout_s: float = 30.0,
@@ -367,6 +627,19 @@ class CodeInspector:
                 "error_code": "INVALID_ARGUMENT",
                 "message": f"Invalid asset mode '{mode}'. Choose one of: {', '.join(sorted(VALID_ASSET_MODES))}.",
             }
+
+        if norm_mode == "audit":
+            eff_lang = None if lang.strip().lower() in {"", "*", "all"} else lang.strip()
+            return await self.pck_audit(
+                target=target,
+                base_pck=base_pck,
+                dll_target=dll_target,
+                lang=eff_lang,
+                as_json=True,
+                max_items=max_results,
+                max_chars=max_chars,
+                timeout_s=max(timeout_s, 45.0),
+            )
 
         exe = self.config.inspector_exe_path
         if not exe.is_file():

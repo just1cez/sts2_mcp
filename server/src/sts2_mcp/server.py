@@ -1,4 +1,4 @@
-"""MCPServer implementation exposing 13 STS2 tools, 8 resources, and 4 prompts (v0.3.0 / protocol v1.2)."""
+"""MCPServer implementation exposing 13 STS2 tools, 8 resources, and 4 prompts (v0.4.0 / protocol v1.3)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,13 @@ from typing import Any, Literal
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
-from . import __version__
+from . import __protocol_version__, __version__
 from .bridge_client import BridgeClient
 from .code_inspector import CodeInspector
 from .config import ServerConfig
 from .models import make_error_envelope, make_ok_envelope, to_json
 from .process_manager import ProcessManager, is_pid_running
+from .scenario_runner import load_scenario_suite, render_scenario_markdown, run_scenario_suite
 from .state_formatter import compute_state_diff, render_compact_state
 
 logger = logging.getLogger("sts2_mcp")
@@ -148,15 +149,17 @@ def create_server(
         name="sts2-mcp",
         version=__version__,
         instructions=(
-            "Slay the Spire 2 MCP Server (v0.3.0 / protocol v1.2) for mod development, offline assembly & PCK "
-            "inspection, visual UI/Spine debugging, and gameplay automation. "
-            "Use sts2_process to build/enable/launch the game, sts2_state (supports format='compact' and diff=True) "
-            "and sts2_act (supports wait_for predicates) for native gameplay, sts2_events for CombatHistory timelines, "
-            "sts2_snapshot for isolated run checkpoints, sts2_debug (including pause_tree/step_frames) and "
-            "sts2_catalog for mod testing, sts2_scene (refs, click/invoke, perf telemetry) and sts2_screenshot "
-            "(crop & annotate_clickable) for focusless UI/Spine debugging, sts2_logs for bridge & godot.log diagnostics, "
-            "sts2_inspect_code (decompile, callgraph, api_check) and sts2_assets (offline .pck reader), and "
-            "sts2_test_flow (audit_mod_localization, card_play_matrix, rebuild_and_retest)."
+            f"Slay the Spire 2 MCP Server (v{__version__} / protocol v{__protocol_version__}) for mod development, "
+            "declarative scenario testing, offline assembly/diff & PCK audit inspection, visual UI/Spine debugging, "
+            "co-op multiplayer automation, and singleplayer gameplay. "
+            "Use sts2_process to build/enable/launch the game, sts2_state (supports format='compact', diff=True, "
+            "coop_lobby, and run.multiplayer) and sts2_act (supports undo_end_turn, vote_next_act, and co-op wait_for "
+            "predicates) for native gameplay, sts2_events for CombatHistory timelines, sts2_snapshot for isolated run "
+            "checkpoints, sts2_debug (including pause_tree/step_frames and coop_* helpers) and sts2_catalog for mod "
+            "testing, sts2_scene (refs, click/invoke, perf telemetry) and sts2_screenshot (crop & annotate_clickable) "
+            "for focusless UI/Spine debugging, sts2_logs for bridge & godot.log diagnostics, sts2_inspect_code "
+            "(decompile, callgraph, api_check, diff) and sts2_assets (offline .pck reader & audit), and "
+            "sts2_test_flow (audit_mod_localization, card_play_matrix, run_scenarios, rebuild_and_retest)."
         ),
         log_level=log_level,
         lifespan=_lifespan,
@@ -541,9 +544,13 @@ def create_server(
         description=(
             "Execute one native STS2 game action or a sequential batch of actions "
             "(start_run, abandon_run, continue_run, play_card, use_potion, discard_potion, "
-            "end_turn, choose_option, choose_cards, proceed, skip, map_move, open_map, close_map, "
-            "wait_idle, wait_for) with optional expected_state_version guard, wait_for_idle, "
-            "return_format='compact' / return_state='compact', and return_diff=True."
+            "end_turn, undo_end_turn, choose_option, choose_cards, proceed, skip, map_move, "
+            "open_map, close_map, vote_next_act, wait_idle, wait_for). "
+            "wait_for supports standard and Co-op predicates (screen, overlay_type, in_combat, "
+            "in_run, round_gte, state_version_gt, is_idle, log_contains, event_kind, node_path, "
+            "lobby_player_count_gte, all_players_ready_end_turn, teammate_ended_turn, map_votes_count_gte). "
+            "Supports expected_state_version guard, wait_for_idle, return_format='compact' / "
+            "return_state='compact', and return_diff=True."
         ),
         annotations=_annotations("STS2 Execute Game Action", read_only=False, destructive=False, idempotent=False),
         structured_output=True,
@@ -608,7 +615,8 @@ def create_server(
             "Execute raw STS2 DevConsole commands (mode='console', e.g. command='card STRIKE_IRONCLAD') "
             "or high-level mod-testing helpers (mode='helper', e.g. set_timescale, spawn_card, spawn_relic, "
             "spawn_potion, set_hp, set_gold, set_energy, set_block, apply_power, kill_all_enemies, "
-            "win_combat, start_encounter, open_room, draw_cards, heal_full, pause_tree, step_frames, list_helpers)."
+            "win_combat, start_encounter, open_room, draw_cards, heal_full, pause_tree, step_frames, "
+            "coop_host, coop_join, coop_ready, coop_set_character, coop_disconnect, coop_status, list_helpers)."
         ),
         annotations=_annotations("STS2 DevConsole & Test Helpers", read_only=False, destructive=True, idempotent=False),
         structured_output=True,
@@ -852,7 +860,9 @@ def create_server(
             "'launch_and_start_run', 'verify_mod_loaded', 'quick_combat_check', "
             "'audit_mod_localization' (runs /mod/diagnose incl. Harmony patch audit), "
             "'card_play_matrix' (spawns & plays cards in combat, resolves overlays, asserts 0 exceptions), "
-            "or 'rebuild_and_retest' (build -> offline api_check -> restart -> diagnose -> perf+card matrix)."
+            "'run_scenarios' (declarative JSON/YAML/dict behavior assertion engine with before/after state, "
+            "events, logs, and orphan-node assertions), or "
+            "'rebuild_and_retest' (build -> offline api_check + pck_audit -> restart -> diagnose -> perf+card matrix)."
         ),
         annotations=_annotations("STS2 Mod Testing Closed-Loop Workflow", read_only=False, destructive=True, idempotent=False),
         structured_output=True,
@@ -864,6 +874,7 @@ def create_server(
             "quick_combat_check",
             "audit_mod_localization",
             "card_play_matrix",
+            "run_scenarios",
             "rebuild_and_retest",
         ] = "launch_and_start_run",
         character_id: str | None = None,
@@ -883,6 +894,8 @@ def create_server(
         project_path: str | None = None,
         deploy_dir: str | None = None,
         snapshot_name: str | None = None,
+        scenario_path: str | None = None,
+        scenario_spec: dict[str, Any] | None = None,
         capture_screenshot: bool = False,
         screenshot_path: str | None = None,
         timeout_s: float = 45.0,
@@ -890,6 +903,23 @@ def create_server(
     ) -> dict[str, Any]:
         steps: list[dict[str, Any]] = []
         catalog_query = mod_id or (character_id.split(".")[-1] if character_id else None)
+
+        preloaded_scenario: dict[str, Any] | None = None
+        if flow == "run_scenarios":
+            if scenario_path is None and scenario_spec is None:
+                return make_error_envelope(
+                    "INVALID_ARGUMENT",
+                    "flow='run_scenarios' requires either 'scenario_path' or 'scenario_spec'.",
+                )
+            if scenario_path is not None and scenario_spec is not None:
+                return make_error_envelope(
+                    "INVALID_ARGUMENT",
+                    "Provide either 'scenario_path' or 'scenario_spec', not both.",
+                )
+            try:
+                preloaded_scenario = load_scenario_suite(scenario_spec if scenario_spec is not None else scenario_path)
+            except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+                return make_error_envelope("INVALID_SCENARIO", str(exc))
 
         async def _run_card_matrix(cards_to_test: list[str], *, baseline_seq: int) -> dict[str, Any]:
             matrix_results: list[dict[str, Any]] = []
@@ -1066,10 +1096,11 @@ def create_server(
                     details={"flow": flow, "steps": steps, "diagnostics": build_res.get("structured_diagnostics", [])},
                 )
 
-            # Step 2: Offline API-drift check (prefer freshly deployed DLL path when available)
-            await _ctx_progress(ctx, 2, 6, "Step 2/6: Running offline API-drift check...")
+            # Step 2: Offline API-drift & PCK audit (prefer freshly deployed DLL/PCK paths when available)
+            await _ctx_progress(ctx, 2, 6, "Step 2/6: Running offline API-drift and PCK audit checks...")
+            deployed_files = [str(p) for p in (build_res.get("deployed_files") or [])]
             deployed_dll = next(
-                (str(p) for p in (build_res.get("deployed_files") or []) if str(p).lower().endswith(".dll") and Path(p).is_file()),
+                (p for p in deployed_files if p.lower().endswith(".dll") and Path(p).is_file()),
                 None,
             )
             api_target = deployed_dll or mod_id or (Path(project_path).stem if project_path else "Sts2McpBridge")
@@ -1090,6 +1121,36 @@ def create_server(
                     )
             else:
                 steps.append({"step": "api_check", "ok": True, "result": {"skipped": True, "reason": "inspector_or_dll_not_found"}})
+
+            # Offline PCK audit if a .pck exists alongside the built mod DLL or via mod_id
+            pck_audit_res: dict[str, Any] | None = None
+            candidate_pck: Path | None = None
+            deployed_pck = next(
+                (Path(p) for p in deployed_files if p.lower().endswith(".pck") and Path(p).is_file()),
+                None,
+            )
+            if deployed_pck is not None:
+                candidate_pck = deployed_pck
+            elif deployed_dll is not None:
+                sibling_pck = Path(deployed_dll).with_suffix(".pck")
+                if sibling_pck.is_file():
+                    candidate_pck = sibling_pck
+            if candidate_pck is None and mod_id and mod_id.strip().lower() not in {"sts2", "base", "game", "sts2mcpbridge"}:
+                resolved_mod_pck = inspector.resolve_target_pck(mod_id)
+                if (
+                    resolved_mod_pck is not None
+                    and resolved_mod_pck.is_file()
+                    and resolved_mod_pck.resolve() != cfg.base_pck_path.resolve()
+                ):
+                    candidate_pck = resolved_mod_pck
+
+            if candidate_pck is not None and cfg.inspector_exe_path.is_file():
+                pck_audit_res = await inspector.pck_audit(
+                    target=str(candidate_pck),
+                    dll_target=api_target if inspector.resolve_target_dll(api_target) is not None else None,
+                )
+                pck_ok = bool(pck_audit_res.get("ok")) and (pck_audit_res.get("healthy") is not False)
+                steps.append({"step": "pck_audit", "ok": pck_ok, "result": pck_audit_res.get("report") or pck_audit_res})
 
             # Step 3: Restart game cleanly and wait for bridge readiness
             await _ctx_progress(ctx, 3, 6, "Step 3/6: Restarting game and waiting for bridge...")
@@ -1187,6 +1248,7 @@ def create_server(
                     "flow": flow,
                     "passed": all_ok,
                     "api_check": api_check_res.get("report") if api_check_res else None,
+                    "pck_audit": pck_audit_res.get("report") or pck_audit_res if pck_audit_res else None,
                     "diagnose": diag_data,
                     "harmony_conflict_count": (diag_data or {}).get("harmony_conflict_count", 0),
                     "card_matrix": matrix_summary,
@@ -1282,6 +1344,47 @@ def create_server(
                     "steps": steps,
                 },
                 state_version=diag_res.get("state_version", 0),
+            )
+
+        # Flow B2: run_scenarios (v0.4.0 declarative mod/card assertion suite)
+        if flow == "run_scenarios":
+            assert preloaded_scenario is not None
+            if timescale is not None and preloaded_scenario.get("timescale") is None:
+                preloaded_scenario["timescale"] = timescale
+            if character_id and not preloaded_scenario.get("character"):
+                preloaded_scenario["character"] = character_id
+            if snapshot_name and not preloaded_scenario.get("snapshot_name"):
+                preloaded_scenario["snapshot_name"] = snapshot_name
+
+            async def _scenario_progress(index: int, total: int, message: str) -> None:
+                await _ctx_progress(ctx, index, max(total, 1), message)
+
+            suite_res = await run_scenario_suite(
+                bridge,
+                preloaded_scenario,
+                progress_callback=_scenario_progress,
+            )
+            markdown_report = render_scenario_markdown(suite_res)
+            final_st = await bridge.state(detail="summary")
+            steps.append(
+                {
+                    "step": "run_scenarios",
+                    "ok": bool(suite_res.get("passed")),
+                    "result": {
+                        "suite_name": suite_res.get("suite_name"),
+                        "passed_cases": suite_res.get("passed_cases"),
+                        "total_cases": suite_res.get("total_cases"),
+                    },
+                }
+            )
+            return make_ok_envelope(
+                {
+                    "flow": flow,
+                    **suite_res,
+                    "markdown": markdown_report,
+                    "steps": steps,
+                },
+                state_version=final_st.get("state_version", 0),
             )
 
         baseline_logs = await bridge.logs(since_seq=0, limit=1)
@@ -1499,21 +1602,26 @@ def create_server(
     # ------------------------------------------------------------------
     @mcp.tool(
         name="sts2_inspect_code",
-        title="STS2 Offline Code & API-Drift Inspector",
+        title="STS2 Offline Code, Diff & API-Drift Inspector",
         description=(
             "Inspect and decompile Slay the Spire 2 (sts2.dll) or any mod DLL completely offline via Sts2Inspector.exe. "
             "Modes: 'find', 'subclasses', 'members', 'decompile' (`Type` or `Type::Method`), 'strings', 'refs', "
-            "'callgraph' (callers/callees), and 'api_check' (offline TypeRef/MemberRef + Harmony target drift check). "
-            "Supports batch queries[] for fewer round-trips."
+            "'callgraph' (callers/callees), 'api_check' (offline TypeRef/MemberRef + Harmony target drift check), "
+            "and 'diff' (compare baseline `compare_to` DLL against `target` DLL, optionally filtered by `namespace`, "
+            "`query`, `mod_target`, and `include_private`). Supports batch queries[] for fewer round-trips."
         ),
-        annotations=_annotations("STS2 Offline Code & API-Drift Inspector", read_only=True, destructive=False, idempotent=True),
+        annotations=_annotations("STS2 Offline Code, Diff & API-Drift Inspector", read_only=True, destructive=False, idempotent=True),
         structured_output=True,
     )
     async def sts2_inspect_code(
-        mode: Literal["find", "subclasses", "members", "decompile", "strings", "refs", "callgraph", "api_check"] = "find",
+        mode: Literal["find", "subclasses", "members", "decompile", "strings", "refs", "callgraph", "api_check", "diff"] = "find",
         query: str = "",
         queries: list[str] | None = None,
         target: str = "sts2",
+        compare_to: str | None = None,
+        namespace: str | None = None,
+        mod_target: str | None = None,
+        include_private: bool = False,
         include_all: bool = False,
         direction: Literal["callers", "callees", "both"] = "both",
         depth: int = 2,
@@ -1525,6 +1633,10 @@ def create_server(
             query=query,
             queries=queries,
             target=target,
+            compare_to=compare_to,
+            namespace=namespace,
+            mod_target=mod_target,
+            include_private=include_private,
             include_all=include_all,
             direction=direction,
             depth=depth,
@@ -1571,25 +1683,29 @@ def create_server(
         )
 
     # ------------------------------------------------------------------
-    # Tool 13: sts2_assets (v0.3.0, offline)
+    # Tool 13: sts2_assets (v0.3.0 / v0.4.0 audit, offline)
     # ------------------------------------------------------------------
     @mcp.tool(
         name="sts2_assets",
-        title="STS2 Offline Godot PCK & Localization Inspector",
+        title="STS2 Offline Godot PCK, Audit & Localization Inspector",
         description=(
             "Inspect Godot 4 .pck archives (base game SlayTheSpire2.pck or any mod .pck) completely offline "
-            "via Sts2Inspector.exe. Modes: 'list', 'search', 'read_text', 'localization', 'check_loc'."
+            "via Sts2Inspector.exe. Modes: 'list', 'search', 'read_text', 'localization', 'check_loc', and "
+            "'audit' (comprehensive offline .pck integrity, missing res:// reference, UID, and localization audit "
+            "with optional `dll_target` and `base_pck`)."
         ),
-        annotations=_annotations("STS2 Offline Godot PCK & Localization Inspector", read_only=True, destructive=False, idempotent=True),
+        annotations=_annotations("STS2 Offline Godot PCK, Audit & Localization Inspector", read_only=True, destructive=False, idempotent=True),
         structured_output=True,
     )
     async def sts2_assets(
-        mode: Literal["list", "search", "read_text", "localization", "check_loc"] = "list",
+        mode: Literal["list", "search", "read_text", "localization", "check_loc", "audit"] = "list",
         query: str = "",
         path: str = "",
         target: str = "sts2",
         extensions: str = "",
         lang: str = "eng",
+        dll_target: str | None = None,
+        base_pck: str | None = None,
         max_results: int = 100,
         max_chars: int = 40000,
     ) -> dict[str, Any]:
@@ -1600,6 +1716,8 @@ def create_server(
             target=target,
             extensions=extensions,
             lang=lang,
+            dll_target=dll_target,
+            base_pck=base_pck,
             max_results=max_results,
             max_chars=max_chars,
         )
@@ -1789,10 +1907,10 @@ def create_server(
         ver_note = f" to STS2 `{game_version}`" if game_version else " after a Slay the Spire 2 game update"
         return (
             f"Migrate mod `{mod_id}`{ver_note}:\n"
-            f"1. Run offline API-drift analysis: `sts2_inspect_code(mode='api_check', target='{mod_id}')` to list every broken `TypeRef`, `MemberRef`, and `[HarmonyPatch]` target in the updated `sts2.dll`.\n"
+            f"1. Run offline API-drift analysis: `sts2_inspect_code(mode='api_check', target='{mod_id}')` and (if you have a backup of the previous `sts2.dll`) `sts2_inspect_code(mode='diff', compare_to='<path/to/old_sts2.dll>', target='sts2', mod_target='{mod_id}')` to list every broken `TypeRef`, `MemberRef`, signature change, and `[HarmonyPatch]` target.\n"
             f"2. For each missing or changed symbol, search replacements with `sts2_inspect_code(mode='find', target='sts2', query='...')`, inspect signatures via `mode='members'` / `mode='callgraph'`, and `mode='decompile'` the updated vanilla methods.\n"
-            f"3. Check localization & asset schema drift offline using `sts2_assets(mode='localization', target='sts2', query='...')` and `sts2_assets(mode='check_loc', target='{mod_id}')`.\n"
-            f"4. Apply code fixes in the mod project, then run `sts2_test_flow(flow='rebuild_and_retest', mod_id='{mod_id}', project_path='<path/to/Mod.csproj>')` to verify clean build, zero API drift, zero load/localization errors, zero Harmony conflicts, and passing card tests."
+            f"3. Check localization & asset integrity offline using `sts2_assets(mode='audit', target='{mod_id}', dll_target='{mod_id}')`, `sts2_assets(mode='localization', target='sts2', query='...')`, and `sts2_assets(mode='check_loc', target='{mod_id}')`.\n"
+            f"4. Apply code fixes in the mod project, then run `sts2_test_flow(flow='rebuild_and_retest', mod_id='{mod_id}', project_path='<path/to/Mod.csproj>')` and `sts2_test_flow(flow='run_scenarios', scenario_path='<path/to/scenarios.json>')` to verify clean build, zero API drift, zero PCK/localization errors, zero Harmony conflicts, and passing scenario assertions."
         )
 
     return mcp
