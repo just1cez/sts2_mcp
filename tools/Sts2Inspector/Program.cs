@@ -5,12 +5,11 @@ using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
-using System.Text;
-using System.Text.RegularExpressions;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.TypeSystem;
+using Sts2Inspector;
 
 if (args.Length == 0 || args[0] is "-h" or "--help")
 {
@@ -18,22 +17,43 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
     return 0;
 }
 
-string? dllPath;
+string? dllPath = null;
+string? pckPath = null;
+string? sts2OverridePath = null;
 int argIndex = 0;
 
-if (args[0] == "--dll" && args.Length >= 3)
+// Parse leading global options: --dll <path>, --pck <path>, or positional <file.dll> / <file.pck>
+while (argIndex < args.Length)
 {
-    dllPath = args[1];
-    argIndex = 2;
-}
-else if (args[0].EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]))
-{
-    dllPath = args[0];
-    argIndex = 1;
-}
-else
-{
-    dllPath = DiscoverDefaultDllPath();
+    if (args[argIndex] == "--dll" && argIndex + 1 < args.Length)
+    {
+        dllPath = args[argIndex + 1];
+        argIndex += 2;
+    }
+    else if (args[argIndex] == "--pck" && argIndex + 1 < args.Length)
+    {
+        pckPath = args[argIndex + 1];
+        argIndex += 2;
+    }
+    else if (args[argIndex] == "--sts2" && argIndex + 1 < args.Length)
+    {
+        sts2OverridePath = args[argIndex + 1];
+        argIndex += 2;
+    }
+    else if (argIndex == 0 && args[0].EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]))
+    {
+        dllPath = args[0];
+        argIndex = 1;
+    }
+    else if (argIndex == 0 && args[0].EndsWith(".pck", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]))
+    {
+        pckPath = args[0];
+        argIndex = 1;
+    }
+    else
+    {
+        break;
+    }
 }
 
 if (argIndex >= args.Length)
@@ -42,6 +62,104 @@ if (argIndex >= args.Length)
     return 1;
 }
 
+string mode = args[argIndex].ToLowerInvariant();
+string[] rawRest = args.Skip(argIndex + 1).ToArray();
+
+// Also allow --pck / --sts2 after the mode for ergonomic invocation
+var restList = new List<string>(rawRest.Length);
+for (int i = 0; i < rawRest.Length; i++)
+{
+    if (rawRest[i] == "--pck" && i + 1 < rawRest.Length)
+    {
+        pckPath = rawRest[i + 1];
+        i++;
+    }
+    else if (rawRest[i] == "--sts2" && i + 1 < rawRest.Length)
+    {
+        sts2OverridePath = rawRest[i + 1];
+        i++;
+    }
+    else
+    {
+        restList.Add(rawRest[i]);
+    }
+}
+string[] rest = restList.ToArray();
+
+// 1. Godot PCK modes (do not require sts2.dll)
+if (mode is "pck-list" or "pck-search" or "pck-read" or "pck-loc")
+{
+    string? resolvedPck = pckPath ?? Discovery.DiscoverDefaultPckPath();
+    if (string.IsNullOrWhiteSpace(resolvedPck) || !File.Exists(resolvedPck))
+    {
+        Console.Error.WriteLine($"PCK archive not found: {resolvedPck ?? "(auto-discovery failed)"}");
+        Console.Error.WriteLine("Set STS2_PCK or STS2_GAME_DIR, or pass --pck <path-to-archive.pck>.");
+        return 1;
+    }
+
+    try
+    {
+        return mode switch
+        {
+            "pck-list" => PckCommands.RunList(resolvedPck, rest),
+            "pck-search" => PckCommands.RunSearch(resolvedPck, rest),
+            "pck-read" => PckCommands.RunRead(resolvedPck, rest),
+            "pck-loc" => PckCommands.RunLoc(resolvedPck, rest),
+            _ => 1
+        };
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"PCK error: {ex.Message}");
+        return 1;
+    }
+}
+
+// 2. Offline Mod API-drift & Harmony patch verifier
+if (mode is "api-check" or "api_check")
+{
+    string? modDll = rest.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal));
+    string? gameDll = sts2OverridePath;
+
+    if (string.IsNullOrWhiteSpace(modDll))
+    {
+        // Support `Sts2Inspector --dll <mod.dll> api-check [--sts2 <sts2.dll>]`
+        modDll = dllPath;
+        gameDll ??= Discovery.DiscoverDefaultDllPath();
+    }
+    else
+    {
+        // Support `Sts2Inspector api-check <mod.dll> [--sts2 <sts2.dll>]`
+        // and `Sts2Inspector --dll <sts2.dll> api-check <mod.dll>`
+        gameDll ??= !string.IsNullOrWhiteSpace(dllPath) && !string.Equals(dllPath, modDll, StringComparison.OrdinalIgnoreCase)
+            ? dllPath
+            : Discovery.DiscoverDefaultDllPath();
+    }
+
+    if (string.IsNullOrWhiteSpace(modDll))
+    {
+        Console.Error.WriteLine("Usage: Sts2Inspector api-check <mod.dll> [--sts2 <sts2.dll>]");
+        return 1;
+    }
+    if (string.IsNullOrWhiteSpace(gameDll))
+    {
+        Console.Error.WriteLine("Could not locate sts2.dll. Set STS2_DLL or STS2_GAME_DIR, or pass --sts2 <path>.");
+        return 1;
+    }
+
+    try
+    {
+        return ApiChecker.Run(modDll, gameDll);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"api-check error: {ex.Message}");
+        return 1;
+    }
+}
+
+// 3. .NET Assembly inspection modes
+dllPath ??= Discovery.DiscoverDefaultDllPath();
 if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
 {
     Console.Error.WriteLine($"DLL not found: {dllPath ?? "(auto-discovery failed)"}");
@@ -49,9 +167,7 @@ if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
     return 1;
 }
 
-string mode = args[argIndex].ToLowerInvariant();
-string[] rest = args.Skip(argIndex + 1).ToArray();
-string pattern = rest.Length > 0 ? rest[0] : "";
+string pattern = ExtractFirstPositional(rest);
 
 switch (mode)
 {
@@ -63,17 +179,19 @@ switch (mode)
         return 0;
     case "members":
     case "methods":
-        RunMembers(dllPath, rest);
+        RunMembers(dllPath, SplitTargets(rest));
         return 0;
     case "decompile":
-        RunDecompile(dllPath, rest);
+        RunDecompile(dllPath, SplitTargets(rest));
         return 0;
     case "strings":
-        RunSearchStrings(dllPath, pattern, rest.Length > 1 && int.TryParse(rest[1], out var smax) ? smax : 200);
+        RunSearchStrings(dllPath, pattern, ParseMaxArg(rest, 200));
         return 0;
     case "refs":
-        RunSearchRefs(dllPath, pattern, rest.Length > 1 && int.TryParse(rest[1], out var rmax) ? rmax : 200);
+        RunSearchRefsBatch(dllPath, rest);
         return 0;
+    case "callgraph":
+        return CallGraph.Run(dllPath, rest);
     default:
         Console.Error.WriteLine($"Unknown mode: {mode}");
         PrintUsage();
@@ -83,82 +201,72 @@ switch (mode)
 static void PrintUsage()
 {
     Console.WriteLine("""
-    Sts2Inspector - .NET assembly inspection & decompilation CLI for Slay the Spire 2
+    Sts2Inspector - Offline .NET assembly, Mod API-drift & Godot PCK inspection CLI for Slay the Spire 2
 
     Usage:
       Sts2Inspector [dllPath | --dll <path>] <mode> <args...>
+      Sts2Inspector [--pck <path>] <pck-mode> <args...>
 
-    Modes:
-      find <pattern> [--all]          List types whose FullName contains <pattern> (omit --all to hide compiler/Godot boilerplate)
-      subclasses <baseTypeName>       List types inheriting from or implementing <baseTypeName>
-      members <typeName...>           Dump base types, attrs, fields, props, events, ctors, methods (alias: methods)
-      decompile <typeOrMember...>     Decompile type(s) or specific member(s) (`Namespace.Type` or `Namespace.Type::MethodName`)
-      strings <pattern> [max=200]     Search IL ldstr string literals matching <pattern>
-      refs <pattern> [max=200]        Search IL member/method references matching <pattern>
+    Assembly Modes:
+      find <pattern> [--all]                     List types whose FullName contains <pattern>
+      subclasses <baseTypeName>                  List types inheriting from or implementing <baseTypeName>
+      members <typeName...>                      Dump base types, attrs, fields, props, events, ctors, methods (supports comma/space batch)
+      decompile <typeOrMember...>                Decompile type(s) or `Namespace.Type::Member` (supports comma/space batch)
+      strings <pattern> [max=200]                Search IL ldstr string literals matching <pattern>
+      refs <pattern...> [max=200]                Search IL member/method references (supports comma/space batch)
+      callgraph <Type::Method> [options]         Traverse IL call graph (--direction callers|callees|both --depth 2 --max 100 [--json])
+      api-check <mod.dll> [--sts2 <sts2.dll>]    Verify mod TypeRef/MemberRef & [HarmonyPatch] targets against sts2.dll (JSON)
 
-    Default DLL: STS2_DLL env var, STS2_GAME_DIR env var, or auto-detected Steam library installation.
+    Godot PCK Asset Modes (GDPC v1/v2/v3, standalone & embedded):
+      pck-list [pattern] [max=200]               List virtual res:// paths and byte sizes in a .pck archive
+      pck-search <pattern> [--ext ...] [max=100] Search text files inside .pck without extracting (--ext .json,.tscn,.gdshader)
+      pck-read <res_path> [max_chars=40000]      Read a text/JSON/scene asset directly from .pck
+      pck-loc <query> [--lang eng] [max=100]     Search localization/<lang>/*.json keys and SmartFormat values
+
+    Auto-discovery: STS2_DLL, STS2_PCK, STS2_GAME_DIR env vars, or Steam library installation.
     """);
 }
 
-static string? DiscoverDefaultDllPath()
+static string ExtractFirstPositional(string[] rawArgs)
 {
-    var envDll = Environment.GetEnvironmentVariable("STS2_DLL");
-    if (!string.IsNullOrWhiteSpace(envDll))
+    for (int i = 0; i < rawArgs.Length; i++)
     {
-        return envDll.Trim();
-    }
-
-    var envGameDir = Environment.GetEnvironmentVariable("STS2_GAME_DIR");
-    if (!string.IsNullOrWhiteSpace(envGameDir))
-    {
-        return Path.Combine(envGameDir.Trim(), "data_sts2_windows_x86_64", "sts2.dll");
-    }
-
-    var candidates = new List<string>();
-    var steamRoots = new[]
-    {
-        @"C:\Program Files (x86)\Steam",
-        @"C:\Program Files\Steam"
-    };
-
-    foreach (var steamRoot in steamRoots)
-    {
-        candidates.Add(Path.Combine(steamRoot, "steamapps", "common", "Slay the Spire 2", "data_sts2_windows_x86_64", "sts2.dll"));
-        var vdf = Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf");
-        if (File.Exists(vdf))
+        if (rawArgs[i] == "--max" && i + 1 < rawArgs.Length)
         {
-            try
-            {
-                var text = File.ReadAllText(vdf);
-                foreach (Match m in Regex.Matches(text, "\"path\"\\s+\"([^\"]+)\""))
-                {
-                    var libPath = m.Groups[1].Value.Replace(@"\\", @"\");
-                    candidates.Add(Path.Combine(libPath, "steamapps", "common", "Slay the Spire 2", "data_sts2_windows_x86_64", "sts2.dll"));
-                }
-            }
-            catch
-            {
-                // Ignore VDF read errors
-            }
+            i++;
+            continue;
+        }
+        if (rawArgs[i].StartsWith("--", StringComparison.Ordinal))
+            continue;
+        return rawArgs[i];
+    }
+    return "";
+}
+
+static string[] SplitTargets(string[] rawArgs)
+{
+    var result = new List<string>();
+    foreach (var arg in rawArgs)
+    {
+        if (arg.StartsWith("--", StringComparison.Ordinal)) continue;
+        foreach (var part in arg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            result.Add(part);
         }
     }
+    return result.ToArray();
+}
 
-    foreach (var drive in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady))
+static int ParseMaxArg(string[] rawArgs, int defaultMax)
+{
+    for (int i = 0; i < rawArgs.Length; i++)
     {
-        var root = drive.RootDirectory.FullName;
-        candidates.Add(Path.Combine(root, "SteamLibrary", "steamapps", "common", "Slay the Spire 2", "data_sts2_windows_x86_64", "sts2.dll"));
-        candidates.Add(Path.Combine(root, "Steam", "steamapps", "common", "Slay the Spire 2", "data_sts2_windows_x86_64", "sts2.dll"));
+        if (rawArgs[i] == "--max" && i + 1 < rawArgs.Length && int.TryParse(rawArgs[i + 1], out var m))
+            return Math.Clamp(m, 1, 10000);
     }
-
-    foreach (var candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
-    {
-        if (File.Exists(candidate))
-        {
-            return candidate;
-        }
-    }
-
-    return @"C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64\sts2.dll";
+    if (rawArgs.Length > 1 && int.TryParse(rawArgs[^1], out var trailing))
+        return Math.Clamp(trailing, 1, 10000);
+    return defaultMax;
 }
 
 static CSharpDecompiler CreateDecompiler(string dllPath)
@@ -403,7 +511,7 @@ static void RunSearchStrings(string dllPath, string pattern, int maxResults)
     foreach (var typeHandle in md.TypeDefinitions)
     {
         var typeDef = md.GetTypeDefinition(typeHandle);
-        string typeName = GetTypeName(md, typeDef);
+        string typeName = IlHelper.GetTypeName(md, typeDef);
 
         foreach (var methodHandle in typeDef.GetMethods())
         {
@@ -414,7 +522,7 @@ static void RunSearchStrings(string dllPath, string pattern, int maxResults)
             var il = body.GetILBytes();
             if (il == null) continue;
 
-            foreach (var token in ScanIlTokens(il, opcodeFilter: 0x72)) // ldstr
+            foreach (var token in IlHelper.ScanIlTokens(il, opcodeFilter: 0x72)) // ldstr
             {
                 try
                 {
@@ -438,18 +546,49 @@ static void RunSearchStrings(string dllPath, string pattern, int maxResults)
     Console.WriteLine($"--- Total hits: {hits} ---");
 }
 
-static void RunSearchRefs(string dllPath, string pattern, int maxResults)
+static void RunSearchRefsBatch(string dllPath, string[] rawArgs)
 {
+    int maxPerPattern = 200;
+    var patterns = new List<string>();
+    for (int i = 0; i < rawArgs.Length; i++)
+    {
+        if (rawArgs[i] == "--max" && i + 1 < rawArgs.Length && int.TryParse(rawArgs[i + 1], out var m))
+        {
+            maxPerPattern = Math.Clamp(m, 1, 10000);
+            i++;
+        }
+        else if (i == rawArgs.Length - 1 && patterns.Count > 0 && int.TryParse(rawArgs[i], out var trailingMax))
+        {
+            maxPerPattern = Math.Clamp(trailingMax, 1, 10000);
+        }
+        else if (!rawArgs[i].StartsWith("--", StringComparison.Ordinal))
+        {
+            foreach (var part in rawArgs[i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                patterns.Add(part);
+            }
+        }
+    }
+
+    if (patterns.Count == 0)
+    {
+        Console.Error.WriteLine("Please provide at least one reference search pattern.");
+        return;
+    }
+
     using var fs = File.OpenRead(dllPath);
     using var peReader = new PEReader(fs);
     var md = peReader.GetMetadataReader();
     var resolvedCache = new Dictionary<int, string>();
-    int hits = 0;
+
+    // Single pass over IL for all patterns!
+    var results = patterns.Select(_ => new List<string>()).ToArray();
+    var truncated = new bool[patterns.Count];
 
     foreach (var typeHandle in md.TypeDefinitions)
     {
         var typeDef = md.GetTypeDefinition(typeHandle);
-        string typeName = GetTypeName(md, typeDef);
+        string typeName = IlHelper.GetTypeName(md, typeDef);
 
         foreach (var methodHandle in typeDef.GetMethods())
         {
@@ -460,165 +599,52 @@ static void RunSearchRefs(string dllPath, string pattern, int maxResults)
             var il = body.GetILBytes();
             if (il == null) continue;
 
-            var matchedInMethod = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var token in ScanIlTokens(il, opcodeFilter: null))
+            string? methodName = null;
+            HashSet<string>?[] matchedPerPattern = new HashSet<string>?[patterns.Count];
+
+            foreach (var token in IlHelper.ScanIlTokens(il, opcodeFilter: null))
             {
                 if (!resolvedCache.TryGetValue(token, out var symbol))
                 {
-                    symbol = ResolveTokenName(md, token);
+                    symbol = IlHelper.ResolveTokenName(md, token);
                     resolvedCache[token] = symbol;
                 }
+                if (string.IsNullOrEmpty(symbol)) continue;
 
-                if (!string.IsNullOrEmpty(symbol) &&
-                    symbol.Contains(pattern, StringComparison.OrdinalIgnoreCase) &&
-                    matchedInMethod.Add(symbol))
+                for (int p = 0; p < patterns.Count; p++)
                 {
-                    string methodName = md.GetString(methodDef.Name);
-                    Console.WriteLine($"{typeName}::{methodName} -> {symbol}");
-                    if (++hits >= maxResults)
+                    if (truncated[p]) continue;
+                    if (!symbol.Contains(patterns[p], StringComparison.OrdinalIgnoreCase)) continue;
+
+                    matchedPerPattern[p] ??= new HashSet<string>(StringComparer.Ordinal);
+                    if (matchedPerPattern[p]!.Add(symbol))
                     {
-                        Console.WriteLine($"--- Truncated at {maxResults} hits ---");
-                        return;
+                        methodName ??= md.GetString(methodDef.Name);
+                        results[p].Add($"{typeName}::{methodName} -> {symbol}");
+                        if (results[p].Count >= maxPerPattern)
+                        {
+                            truncated[p] = true;
+                        }
                     }
                 }
             }
         }
-    }
-    Console.WriteLine($"--- Total hits: {hits} ---");
-}
 
-static string GetTypeName(MetadataReader md, TypeDefinition typeDef)
-{
-    string name = md.GetString(typeDef.Name);
-    if (typeDef.IsNested)
+        if (truncated.All(x => x)) break;
+    }
+
+    for (int p = 0; p < patterns.Count; p++)
     {
-        var declaring = md.GetTypeDefinition(typeDef.GetDeclaringType());
-        return $"{GetTypeName(md, declaring)}+{name}";
-    }
-    string ns = md.GetString(typeDef.Namespace);
-    return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
-}
-
-static string ResolveTokenName(MetadataReader md, int token)
-{
-    try
-    {
-        var handle = MetadataTokens.EntityHandle(token);
-        switch (handle.Kind)
+        if (patterns.Count > 1)
         {
-            case HandleKind.MethodDefinition:
-            {
-                var m = md.GetMethodDefinition((MethodDefinitionHandle)handle);
-                var t = md.GetTypeDefinition(m.GetDeclaringType());
-                return $"{GetTypeName(md, t)}::{md.GetString(m.Name)}";
-            }
-            case HandleKind.FieldDefinition:
-            {
-                var f = md.GetFieldDefinition((FieldDefinitionHandle)handle);
-                var t = md.GetTypeDefinition(f.GetDeclaringType());
-                return $"{GetTypeName(md, t)}::{md.GetString(f.Name)}";
-            }
-            case HandleKind.MemberReference:
-            {
-                var mr = md.GetMemberReference((MemberReferenceHandle)handle);
-                string parent = mr.Parent.Kind switch
-                {
-                    HandleKind.TypeReference => FormatTypeRef(md, (TypeReferenceHandle)mr.Parent),
-                    HandleKind.TypeDefinition => GetTypeName(md, md.GetTypeDefinition((TypeDefinitionHandle)mr.Parent)),
-                    HandleKind.TypeSpecification => "<TypeSpec>",
-                    _ => mr.Parent.Kind.ToString()
-                };
-                return $"{parent}::{md.GetString(mr.Name)}";
-            }
-            case HandleKind.MethodSpecification:
-            {
-                var ms = md.GetMethodSpecification((MethodSpecificationHandle)handle);
-                return ResolveTokenName(md, MetadataTokens.GetToken(ms.Method));
-            }
-            case HandleKind.TypeDefinition:
-                return GetTypeName(md, md.GetTypeDefinition((TypeDefinitionHandle)handle));
-            case HandleKind.TypeReference:
-                return FormatTypeRef(md, (TypeReferenceHandle)handle);
-            default:
-                return "";
+            Console.WriteLine($"=== Refs: {patterns[p]} ===");
         }
-    }
-    catch
-    {
-        return "";
+        foreach (var line in results[p])
+        {
+            Console.WriteLine(line);
+        }
+        Console.WriteLine(truncated[p]
+            ? $"--- Truncated at {maxPerPattern} hits ---"
+            : $"--- Total hits: {results[p].Count} ---");
     }
 }
-
-static string FormatTypeRef(MetadataReader md, TypeReferenceHandle handle)
-{
-    var tr = md.GetTypeReference(handle);
-    string ns = md.GetString(tr.Namespace);
-    string name = md.GetString(tr.Name);
-    return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
-}
-
-static IEnumerable<int> ScanIlTokens(byte[] il, byte? opcodeFilter)
-{
-    // Minimal accurate IL instruction walker to extract 32-bit metadata/user-string tokens.
-    int i = 0;
-    while (i < il.Length)
-    {
-        byte op = il[i++];
-        if (op == 0xFE)
-        {
-            if (i >= il.Length) yield break;
-            byte op2 = il[i++];
-            int size2 = op2 switch
-            {
-                0x06 or 0x07 or 0x15 or 0x16 or 0x1C => 4, // ldftn, ldvirtftn, initobj, constrained, sizeof
-                0x09 or 0x0A or 0x0B or 0x0C or 0x0D or 0x0E => 2, // ldarg, ldarga, starg, ldloc, ldloca, stloc
-                0x12 => 1, // unaligned.
-                _ => 0
-            };
-            if (size2 == 4 && i + 4 <= il.Length)
-            {
-                if (opcodeFilter == null)
-                    yield return BitConverter.ToInt32(il, i);
-            }
-            i += size2;
-            continue;
-        }
-
-        if (op == 0x45) // switch
-        {
-            if (i + 4 > il.Length) yield break;
-            int count = BitConverter.ToInt32(il, i);
-            i += 4 + (count * 4);
-            continue;
-        }
-
-        int operandSize = GetSingleByteOperandSize(op);
-        if (operandSize == 4 && IsTokenOpcode(op) && i + 4 <= il.Length)
-        {
-            if (opcodeFilter == null || opcodeFilter.Value == op)
-                yield return BitConverter.ToInt32(il, i);
-        }
-        i += operandSize;
-    }
-}
-
-static bool IsTokenOpcode(byte op) => op is
-    0x28 or 0x29 or 0x6F or 0x70 or 0x71 or 0x72 or 0x73 or 0x74 or 0x75 or
-    0x79 or 0x7B or 0x7C or 0x7D or 0x7E or 0x7F or 0x80 or 0x81 or 0x8C or
-    0x8D or 0xA3 or 0xA4 or 0xA5 or 0xC2 or 0xC6 or 0xD0;
-
-static int GetSingleByteOperandSize(byte op) => op switch
-{
-    0x0E or 0x0F or 0x10 or 0x11 or 0x12 or 0x13 or 0x1F or
-    0x2B or 0x2C or 0x2D or 0x2E or 0x2F or 0x30 or 0x31 or 0x32 or 0x33 or 0x34 or 0x35 or 0x36 or 0x37 or
-    0xDE => 1,
-
-    0x20 or 0x22 or 0x27 or 0x28 or 0x29 or
-    0x38 or 0x39 or 0x3A or 0x3B or 0x3C or 0x3D or 0x3E or 0x3F or 0x40 or 0x41 or 0x42 or 0x43 or 0x44 or
-    0x6F or 0x70 or 0x71 or 0x72 or 0x73 or 0x74 or 0x75 or 0x79 or 0x7B or 0x7C or 0x7D or 0x7E or 0x7F or 0x80 or 0x81 or
-    0x8C or 0x8D or 0xA3 or 0xA4 or 0xA5 or 0xC2 or 0xC6 or 0xD0 or 0xDD => 4,
-
-    0x21 or 0x23 => 8,
-
-    _ => 0
-};
