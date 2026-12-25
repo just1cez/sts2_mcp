@@ -49,6 +49,8 @@ public sealed class DevConsoleBridge
         "open_room",
         "draw_cards",
         "heal_full",
+        "pause_tree",
+        "step_frames",
         "list_helpers"
     ];
 
@@ -132,6 +134,8 @@ public sealed class DevConsoleBridge
                 ex);
         }
 
+        var success = cmdResult.success;
+        string? taskError = null;
         if (cmdResult.task is not null)
         {
             var remaining = Math.Max(100, timeoutMs - (int)sw.ElapsedMilliseconds);
@@ -144,6 +148,8 @@ public sealed class DevConsoleBridge
                 if (completed == cmdResult.task && cmdResult.task.IsFaulted && cmdResult.task.Exception is not null)
                 {
                     var inner = cmdResult.task.Exception.GetBaseException();
+                    success = false;
+                    taskError = $"{inner.GetType().Name}: {inner.Message}";
                     _logBuffer.Error($"DevConsole async task failed for '{trimmedCmd}'", inner, "DevConsoleBridge");
                 }
             }
@@ -171,6 +177,13 @@ public sealed class DevConsoleBridge
         sw.Stop();
 
         var cleanedMsg = GameHelpers.CleanBbCode(cmdResult.msg);
+        if (!string.IsNullOrWhiteSpace(taskError))
+        {
+            cleanedMsg = string.IsNullOrWhiteSpace(cleanedMsg)
+                ? taskError
+                : $"{cleanedMsg}\n{taskError}";
+        }
+
         var recentLogs = _logBuffer.Query(sinceSeq: beforeSeq, limit: 50);
         var logLines = new List<string>();
         if (!string.IsNullOrWhiteSpace(cleanedMsg))
@@ -194,7 +207,7 @@ public sealed class DevConsoleBridge
         return new Dictionary<string, object?>
         {
             ["command"] = trimmedCmd,
-            ["success"] = cmdResult.success,
+            ["success"] = success,
             ["output"] = cleanedMsg,
             ["log_lines"] = logLines,
             ["elapsed_ms"] = sw.ElapsedMilliseconds
@@ -574,6 +587,72 @@ public sealed class DevConsoleBridge
                     new Dictionary<string, object?> { ["room_type"] = roomType, ["normalized_room_type"] = normalizedRoom, ["event_id"] = eventId });
             }
 
+            case "pause_tree":
+            {
+                var paused = ParamHelpers.GetBool(p, "paused")
+                    ?? throw BridgeException.InvalidArgument("'params.paused' (bool) is required.");
+
+                var (oldPaused, frame) = await _dispatcher.RunAsync(() =>
+                {
+                    BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                    var tree = BridgeRuntimeNode.GetSceneTreeOnMainThread()
+                        ?? throw BridgeException.NotReady("Godot SceneTree is not initialized yet.");
+                    var prev = tree.Paused;
+                    tree.Paused = paused;
+                    return (prev, (long)Engine.GetProcessFrames());
+                }, timeoutMs, ct).ConfigureAwait(false);
+
+                return MakeHelperResult(
+                    name,
+                    paused ? "Paused Godot SceneTree." : "Resumed Godot SceneTree.",
+                    null, null,
+                    new Dictionary<string, object?>
+                    {
+                        ["previous_paused"] = oldPaused,
+                        ["paused"] = paused,
+                        ["frame"] = frame
+                    });
+            }
+
+            case "step_frames":
+            {
+                var frames = Math.Clamp(ParamHelpers.GetInt(p, "frames") ?? 1, 1, 120);
+
+                var stepTask = await _dispatcher.RunAsync<Task<long>>(() =>
+                {
+                    var runtimeNode = BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                    return runtimeNode.StartStepFramesOnMainThread(frames, rePauseAfter: true);
+                }, timeoutMs, ct).ConfigureAwait(false);
+
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(timeoutMs);
+                var completed = await Task.WhenAny(stepTask, Task.Delay(Timeout.Infinite, cts.Token))
+                    .ConfigureAwait(false);
+                if (completed != stepTask)
+                {
+                    await _dispatcher.RunAsync(() =>
+                    {
+                        var runtimeNode = BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                        runtimeNode.CancelPendingStep();
+                        var tree = BridgeRuntimeNode.GetSceneTreeOnMainThread();
+                        if (tree is not null) tree.Paused = true;
+                    }, 2000, CancellationToken.None).ConfigureAwait(false);
+                    throw BridgeException.Timeout($"step_frames ({frames}) timed out after {timeoutMs}ms.");
+                }
+
+                var finalFrame = await stepTask.ConfigureAwait(false);
+                return MakeHelperResult(
+                    name,
+                    $"Stepped {frames} frame(s) and re-paused SceneTree at frame {finalFrame}.",
+                    null, null,
+                    new Dictionary<string, object?>
+                    {
+                        ["frames_stepped"] = frames,
+                        ["paused"] = true,
+                        ["frame"] = finalFrame
+                    });
+            }
+
             default:
                 throw BridgeException.InvalidArgument(
                     $"Unknown debug helper '{helper}'. Supported helpers: {string.Join(", ", SupportedHelperNames)}.");
@@ -626,6 +705,12 @@ public sealed class DevConsoleBridge
 
     private static Creature ResolveTargetCreature(string target, int enemyIndex)
     {
+        if (target is not ("player" or "enemy"))
+        {
+            throw BridgeException.ValidationError(
+                $"Invalid target '{target}'. Expected 'player' or 'enemy'.");
+        }
+
         if (target == "enemy")
         {
             var (_, _, cs) = RequireActiveCombat();

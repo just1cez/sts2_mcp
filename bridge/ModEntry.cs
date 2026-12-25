@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
@@ -6,18 +7,22 @@ using MegaCrit.Sts2.Core.Modding;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// STS2 ModInitializer entry point (Protocol v1.1).
+/// STS2 ModInitializer entry point (v0.3.0 / Protocol v1.2 — 18 HTTP routes).
 /// Runs inside OneTimeInitialization.ExecuteVeryEarly() BEFORE ModelDb, LocManager, and NDevConsole exist.
-/// Safely initializes LogBuffer, MainThreadDispatcher, and HttpBridgeServer without ever crashing the game.
+/// Safely initializes LogBuffer, EventRecorder, PerfMonitor, MainThreadDispatcher, and HttpBridgeServer
+/// without ever crashing the game.
 /// </summary>
 [ModInitializer(nameof(Initialize))]
 public static class ModEntry
 {
     private static readonly object InitLock = new();
+    private static readonly SemaphoreSlim MutationGate = new(1, 1);
     private static bool _initialized;
 
     private static BridgeConfig? _config;
     private static LogBuffer? _logBuffer;
+    private static EventRecorder? _eventRecorder;
+    private static PerfMonitor? _perfMonitor;
     private static MainThreadDispatcher? _dispatcher;
     private static StateVersionTracker? _versionTracker;
     private static StateReader? _stateReader;
@@ -44,15 +49,18 @@ public static class ModEntry
             _logBuffer.InstallGlobalExceptionHooks();
             _logBuffer.InstallSts2LogHook();
 
+            _eventRecorder = new EventRecorder();
+            _perfMonitor = new PerfMonitor();
+
             _dispatcher = new MainThreadDispatcher(_config.MainThreadTimeoutMs);
             _dispatcher.CaptureMainThread();
 
             _versionTracker = new StateVersionTracker();
-            _stateReader = new StateReader(_versionTracker);
+            _stateReader = new StateReader(_versionTracker, _eventRecorder);
             _catalogReader = new CatalogReader();
             _sceneInspector = new SceneInspector(_config, _logBuffer);
             _devConsole = new DevConsoleBridge(_dispatcher, _logBuffer, _versionTracker);
-            _actionExecutor = new ActionExecutor(_dispatcher, _stateReader, _versionTracker, _logBuffer);
+            _actionExecutor = new ActionExecutor(_dispatcher, _stateReader, _versionTracker, _logBuffer, _eventRecorder, _sceneInspector);
             _snapshotManager = new SnapshotManager(_config, _dispatcher, _stateReader, _actionExecutor, _versionTracker, _logBuffer);
             _modDiagnostics = new ModDiagnostics(_logBuffer);
 
@@ -87,7 +95,7 @@ public static class ModEntry
 
     private static void RegisterRoutes(HttpBridgeServer server)
     {
-        // 4.1 GET /health — must stay fast even if main thread is busy loading/animating
+        // 4.1 GET /health — fast liveness & readiness (non-blocking fallback when busy)
         server.Map("GET", "/health", async ctx =>
         {
             try
@@ -134,42 +142,51 @@ public static class ModEntry
             return new RouteResult(data);
         });
 
-        // 4.4 POST /act
+        // 4.4 POST /act (16 actions incl. v1.2 wait_for)
         server.Map("POST", "/act", async ctx =>
         {
             var req = ctx.ParseJsonBody<ActRequest>(HttpBridgeServer.JsonOptions);
-            var result = await _actionExecutor!.ExecuteAsync(req, ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(result);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var result = await _actionExecutor!.ExecuteAsync(req, ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(result);
+            }).ConfigureAwait(false);
         });
 
         // 4.5 POST /debug/console
         server.Map("POST", "/debug/console", async ctx =>
         {
             var req = ctx.ParseJsonBody<DebugConsoleRequest>(HttpBridgeServer.JsonOptions);
-            var result = await _devConsole!.ExecuteRawAsync(
-                req.Command,
-                req.WaitForIdle,
-                req.TimeoutMs,
-                (ms, ct) => _actionExecutor!.WaitForIdleAsync(ms, ct),
-                ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(result);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var result = await _devConsole!.ExecuteRawAsync(
+                    req.Command,
+                    req.WaitForIdle,
+                    req.TimeoutMs,
+                    (ms, ct) => _actionExecutor!.WaitForIdleAsync(ms, ct),
+                    ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(result);
+            }).ConfigureAwait(false);
         });
 
-        // 4.6 POST /debug/helper
+        // 4.6 POST /debug/helper (18 helpers incl. v1.2 pause_tree, step_frames)
         server.Map("POST", "/debug/helper", async ctx =>
         {
             var req = ctx.ParseJsonBody<DebugHelperRequest>(HttpBridgeServer.JsonOptions);
-            var result = await _devConsole!.ExecuteHelperAsync(
-                req.Helper,
-                req.Params,
-                req.WaitForIdle,
-                req.TimeoutMs,
-                (ms, ct) => _actionExecutor!.WaitForIdleAsync(ms, ct),
-                ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(result);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var result = await _devConsole!.ExecuteHelperAsync(
+                    req.Helper,
+                    req.Params,
+                    req.WaitForIdle,
+                    req.TimeoutMs,
+                    (ms, ct) => _actionExecutor!.WaitForIdleAsync(ms, ct),
+                    ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(result);
+            }).ConfigureAwait(false);
         });
 
-        // 4.7 GET /catalog?kind=...&query=...&mod_only=false&character_id=...&limit=100&offset=0
+        // 4.7 GET /catalog
         server.Map("GET", "/catalog", async ctx =>
         {
             var kind = ctx.GetQuery("kind");
@@ -185,33 +202,49 @@ public static class ModEntry
             return new RouteResult(data);
         });
 
-        // 4.8 GET /scene?path=/root&max_depth=3&filter=...&visible_only=false&include_props=true&max_nodes=300
+        // 4.8 GET /scene (with v1.2 clickable_only, type_filter, refs, is_clickable, enabled)
         server.Map("GET", "/scene", async ctx =>
         {
             var path = ctx.GetQuery("path") ?? "/root";
             var maxDepth = ctx.GetQueryInt("max_depth", 3, min: 0, max: 12);
             var filter = ctx.GetQuery("filter");
+            var clickableOnly = ctx.GetQueryBool("clickable_only", false);
+            var typeFilter = ctx.GetQuery("type_filter");
             var visibleOnly = ctx.GetQueryBool("visible_only", false);
             var includeProps = ctx.GetQueryBool("include_props", true);
             var maxNodes = ctx.GetQueryInt("max_nodes", 300, min: 1, max: 2000);
 
             var data = await _dispatcher!.RunAsync(
-                () => _sceneInspector!.InspectTree(path, maxDepth, filter, visibleOnly, includeProps, maxNodes),
+                () => _sceneInspector!.InspectTree(path, maxDepth, filter, visibleOnly, includeProps, maxNodes, clickableOnly, typeFilter),
                 cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
             return new RouteResult(data);
         });
 
-        // 4.9 POST /scene/set
+        // 4.9 POST /scene/set (accepts path or ref)
         server.Map("POST", "/scene/set", async ctx =>
         {
             var req = ctx.ParseJsonBody<SceneSetRequest>(HttpBridgeServer.JsonOptions);
             var data = await _dispatcher!.RunAsync(
-                () => _sceneInspector!.SetNodeProperty(req.Path, req.Property, req.Value),
+                () => _sceneInspector!.SetNodeProperty(req.Path, req.Ref, req.Property, req.Value),
                 cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
             return new RouteResult(data);
         });
 
-        // 4.10 POST /screenshot (with v1.1 crop_node_path / crop_rect)
+        // 4.9b POST /scene/action (v1.2: click, focus, hover, set_text, safe invoke)
+        server.Map("POST", "/scene/action", async ctx =>
+        {
+            var req = ctx.ParseJsonBody<SceneActionRequest>(HttpBridgeServer.JsonOptions);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var data = await _dispatcher!.RunAsync(
+                    () => _sceneInspector!.ExecuteNodeAction(req),
+                    cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
+                _versionTracker!.Bump();
+                return new RouteResult(data);
+            }).ConfigureAwait(false);
+        });
+
+        // 4.10 POST /screenshot (with v1.1 crop_node_path/crop_rect + v1.2 annotate_clickable/highlight_paths)
         server.Map("POST", "/screenshot", async ctx =>
         {
             var req = ctx.TryParseJsonBody<ScreenshotRequest>(HttpBridgeServer.JsonOptions) ?? new ScreenshotRequest();
@@ -225,12 +258,14 @@ public static class ModEntry
                     req.CropNodePath,
                     req.CropRect,
                     req.IncludeBase64,
-                    screen);
+                    screen,
+                    req.AnnotateClickable,
+                    req.HighlightPaths);
             }, cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
             return new RouteResult(data);
         });
 
-        // 4.11 Isolated Run Snapshots (v1.1)
+        // 4.11 Isolated Run Snapshots
         server.Map("POST", "/snapshot/save", async ctx =>
         {
             var req = ctx.ParseJsonBody<SnapshotSaveRequest>(HttpBridgeServer.JsonOptions);
@@ -241,8 +276,11 @@ public static class ModEntry
         server.Map("POST", "/snapshot/load", async ctx =>
         {
             var req = ctx.ParseJsonBody<SnapshotLoadRequest>(HttpBridgeServer.JsonOptions);
-            var data = await _snapshotManager!.LoadAsync(req, ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(data);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var data = await _snapshotManager!.LoadAsync(req, ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(data);
+            }).ConfigureAwait(false);
         });
 
         server.Map("GET", "/snapshot/list", ctx =>
@@ -258,7 +296,7 @@ public static class ModEntry
             return Task.FromResult(new RouteResult(data));
         });
 
-        // 4.12 Mod Diagnostics (v1.1)
+        // 4.12 GET /mod/diagnose (with v1.2 Harmony patches & conflict audit)
         server.Map("GET", "/mod/diagnose", async ctx =>
         {
             var modId = ctx.GetQuery("mod_id");
@@ -268,12 +306,90 @@ public static class ModEntry
                 cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
             return new RouteResult(data);
         });
+
+        // 4.13 GET /events (v1.2 structured combat & run event timeline)
+        server.Map("GET", "/events", async ctx =>
+        {
+            var sinceSeq = ctx.GetQueryLong("since_seq", 0, min: 0);
+            var limit = ctx.GetQueryInt("limit", 100, min: 1, max: 1000);
+            var kind = ctx.GetQuery("kind");
+            var actor = ctx.GetQuery("actor");
+            var includeRunHistory = ctx.GetQueryBool("include_run_history", false);
+
+            int? roundFilter = null;
+            var rawRound = ctx.GetQuery("round");
+            if (!string.IsNullOrWhiteSpace(rawRound))
+            {
+                if (!int.TryParse(rawRound.Trim(), out var parsedRound))
+                {
+                    throw BridgeException.InvalidArgument($"Invalid 'round' query parameter '{rawRound}'. Expected integer.");
+                }
+
+                roundFilter = parsedRound;
+            }
+
+            object? runHistory = null;
+            if (includeRunHistory)
+            {
+                runHistory = await _dispatcher!.RunAsync(() =>
+                {
+                    _eventRecorder!.EnsureSubscribedOnMainThread();
+                    return _eventRecorder.ReadRunHistoryOnMainThread();
+                }, cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
+            }
+            else if (!_eventRecorder!.IsSubscribed)
+            {
+                try
+                {
+                    await _dispatcher!.RunAsync(
+                        () => _eventRecorder.EnsureSubscribedOnMainThread(),
+                        timeoutMs: 1000,
+                        cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Non-fatal: still return buffered events immediately
+                }
+            }
+
+            var data = _eventRecorder!.Query(sinceSeq, limit, kind, roundFilter, actor, runHistory);
+            return new RouteResult(data);
+        });
+
+        // 4.14 GET /perf (v1.2 Godot Performance.GetMonitor + .NET GC/memory + baseline delta)
+        server.Map("GET", "/perf", async ctx =>
+        {
+            var resetBaseline = ctx.GetQueryBool("reset_baseline", false);
+            var diffBaseline = ctx.GetQueryBool("diff_baseline", true);
+
+            var data = await _dispatcher!.RunAsync(
+                () => _perfMonitor!.ReadPerfOnMainThread(resetBaseline, diffBaseline),
+                cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
+            return new RouteResult(data);
+        });
+    }
+
+    private static async Task<RouteResult> RunMutatingAsync(
+        CancellationToken ct,
+        Func<Task<RouteResult>> operation)
+    {
+        await MutationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await operation().ConfigureAwait(false);
+        }
+        finally
+        {
+            MutationGate.Release();
+        }
     }
 
     private static void OnProcessExit(object? sender, EventArgs e)
     {
         try
         {
+            BridgeRuntimeNode.DetachGlobal();
+            _eventRecorder?.Unsubscribe();
             _dispatcher?.Shutdown();
             _httpServer?.Dispose();
             _logBuffer?.UninstallSts2LogHook();

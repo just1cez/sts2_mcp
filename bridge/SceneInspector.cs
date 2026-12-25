@@ -2,22 +2,71 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using Godot;
 using MegaCrit.Sts2.Core.Bindings.MegaSpine;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Inspects Godot SceneTree, reads/writes node properties safely on the main thread,
-/// inspects Spine / AnimationPlayer / AnimatedSprite2D state, and captures focusless Viewport PNG screenshots.
+/// Inspects Godot SceneTree (with short node refs, clickable_only/type_filter),
+/// performs safe UI actions/bounded invoke (POST /scene/action), updates node properties (POST /scene/set),
+/// inspects Spine / AnimationPlayer / AnimatedSprite2D state, and captures focusless GPU Viewport PNG
+/// screenshots with optional cropping and offscreen bounding-box annotations (protocol v1.2).
 /// MUST be invoked on Godot's main thread (via MainThreadDispatcher).
 /// </summary>
 public sealed class SceneInspector
 {
+    private static readonly HashSet<string> DeniedInvokeMethodNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "free", "queuefree", "queue_free", "dispose", "execute", "createprocess", "create_process",
+        "shellopen", "shell_open", "kill", "delete", "deletefile", "delete_file", "remove",
+        "removeabsolute", "remove_absolute", "removechild", "remove_child", "replaceby", "replace_by",
+        "quit", "crash", "exit", "set", "setdeferred", "set_deferred", "setindexed", "set_indexed",
+        "setscript", "set_script", "setprocess", "set_process", "setphysicsprocess", "set_physics_process",
+        "setprocessmode", "set_process_mode", "setowner", "set_owner", "setscenefilepath", "set_scene_file_path",
+        "call", "callv", "calldeferred", "call_deferred",
+        "calldeferredthreadgroup", "call_deferred_thread_group",
+        "callgroup", "call_group", "callgroupflags", "call_group_flags",
+        "callthreadsafe", "call_thread_safe", "propagatecall", "propagate_call",
+        "notification", "propagatenotification", "propagate_notification",
+        "emitsignal", "emit_signal",
+        "rpc", "rpcid", "rpc_id", "requestready", "request_ready",
+        "writealltext", "writeallbytes", "openwrite", "start"
+    };
+
+    private static readonly HashSet<string> DeniedSetPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "script", "process_mode", "processmode", "owner", "scene_file_path", "scenefilepath"
+    };
+
+    private static readonly string[] DeniedNamespacePrefixes =
+    [
+        "System.IO", "System.Diagnostics", "System.Reflection", "System.Net", "System.Runtime"
+    ];
+
+    private static readonly Color[] AnnotationPalette =
+    [
+        new Color("#ff4444"),
+        new Color("#00e5ff"),
+        new Color("#ffea00"),
+        new Color("#69f0ae"),
+        new Color("#ff6e40"),
+        new Color("#e040fb"),
+        new Color("#40c4ff"),
+        new Color("#b2ff59")
+    ];
+
     private readonly BridgeConfig _config;
     private readonly LogBuffer _logBuffer;
+    private readonly object _refLock = new();
+    private Dictionary<string, string> _refToPath = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, string> _pathToRef = new(StringComparer.Ordinal);
 
     public SceneInspector(BridgeConfig config, LogBuffer logBuffer)
     {
@@ -27,26 +76,30 @@ public sealed class SceneInspector
 
     public SceneTree? GetSceneTree()
     {
-        try
-        {
-            var ngame = NGame.Instance;
-            if (ngame is not null && GodotObject.IsInstanceValid(ngame))
-            {
-                var tree = ngame.GetTree();
-                if (tree is not null) return tree;
-            }
-        }
-        catch
-        {
-            // Fallback to Engine.GetMainLoop
-        }
-
-        return Engine.GetMainLoop() as SceneTree;
+        return BridgeRuntimeNode.GetSceneTreeOnMainThread();
     }
 
     public Node? GetRootNode()
     {
         return GetSceneTree()?.Root;
+    }
+
+    public string? TryResolveRefToPath(string? maybeRef)
+    {
+        if (string.IsNullOrWhiteSpace(maybeRef)) return null;
+        lock (_refLock)
+        {
+            return _refToPath.TryGetValue(maybeRef.Trim(), out var p) ? p : null;
+        }
+    }
+
+    public string? TryLookupRefForPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        lock (_refLock)
+        {
+            return _pathToRef.TryGetValue(path, out var r) ? r : null;
+        }
     }
 
     public Dictionary<string, object?> InspectTree(
@@ -55,7 +108,9 @@ public sealed class SceneInspector
         string? filter = null,
         bool visibleOnly = false,
         bool includeProps = true,
-        int maxNodes = 300)
+        int maxNodes = 300,
+        bool clickableOnly = false,
+        string? typeFilter = null)
     {
         var tree = GetSceneTree()
             ?? throw BridgeException.NotReady("Godot SceneTree is not initialized yet.");
@@ -66,41 +121,62 @@ public sealed class SceneInspector
         maxDepth = Math.Clamp(maxDepth, 0, 12);
         maxNodes = Math.Clamp(maxNodes, 1, 2000);
 
-        var startNode = ResolveNode(root, rootPath);
+        var startNode = ResolveNodeOrRef(root, rootPath, null);
         if (startNode is null)
         {
             throw BridgeException.NotFound($"Scene node not found at path '{rootPath}'.");
         }
 
         var trimmedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
+        var trimmedTypeFilter = string.IsNullOrWhiteSpace(typeFilter) ? null : typeFilter.Trim();
+        var hasAnyFilter = trimmedFilter is not null || trimmedTypeFilter is not null || clickableOnly;
+
         var visited = 0;
         var truncated = false;
+        var newRefToPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var newPathToRef = new Dictionary<string, string>(StringComparer.Ordinal);
 
         var rootDto = BuildNodeRecursive(
             startNode,
             depth: 0,
             maxDepth: maxDepth,
             filter: trimmedFilter,
+            typeFilter: trimmedTypeFilter,
+            clickableOnly: clickableOnly,
+            hasAnyFilter: hasAnyFilter,
             visibleOnly: visibleOnly,
             includeProps: includeProps,
             maxNodes: maxNodes,
             visited: ref visited,
             truncated: ref truncated);
 
+        var nodeCount = 0;
+        if (rootDto is not null)
+        {
+            var nextRefIndex = 0;
+            nodeCount = AssignRefsPreOrder(rootDto, ref nextRefIndex, newRefToPath, newPathToRef);
+        }
+
+        lock (_refLock)
+        {
+            _refToPath = newRefToPath;
+            _pathToRef = newPathToRef;
+        }
+
         return new Dictionary<string, object?>
         {
             ["root_path"] = startNode.GetPath().ToString(),
-            ["node_count"] = visited,
+            ["node_count"] = nodeCount,
             ["truncated"] = truncated,
             ["tree"] = rootDto
         };
     }
 
-    public Dictionary<string, object?> SetNodeProperty(string path, string property, JsonElement value)
+    public Dictionary<string, object?> SetNodeProperty(string? path, string? nodeRef, string property, JsonElement value)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) && string.IsNullOrWhiteSpace(nodeRef))
         {
-            throw BridgeException.InvalidArgument("'path' is required.");
+            throw BridgeException.InvalidArgument("Either 'path' or 'ref' is required.");
         }
 
         if (string.IsNullOrWhiteSpace(property))
@@ -108,21 +184,22 @@ public sealed class SceneInspector
             throw BridgeException.InvalidArgument("'property' is required.");
         }
 
+        var propTrimmed = property.Trim();
+        if (DeniedSetPropertyNames.Contains(propTrimmed))
+        {
+            throw BridgeException.Forbidden(
+                $"Property '{propTrimmed}' is denied by the bridge safety policy.",
+                new { property = propTrimmed });
+        }
+
         var root = GetRootNode()
             ?? throw BridgeException.NotReady("Godot SceneTree.Root is null.");
 
-        var node = ResolveNode(root, path);
-        if (node is null)
-        {
-            throw BridgeException.NotFound($"Scene node not found at path '{path}'.");
-        }
+        var (node, resolvedRef) = ResolveTargetNode(root, path, nodeRef);
 
-        var propTrimmed = property.Trim();
-
-        // Special animation helper per docs/protocol.md section 4.9
         if (string.Equals(propTrimmed, "current_animation", StringComparison.OrdinalIgnoreCase))
         {
-            var animResult = TrySetCurrentAnimation(node, value);
+            var animResult = TrySetCurrentAnimation(node, value, resolvedRef);
             if (animResult is not null)
             {
                 return animResult;
@@ -148,10 +225,145 @@ public sealed class SceneInspector
         return new Dictionary<string, object?>
         {
             ["path"] = node.GetPath().ToString(),
+            ["ref"] = resolvedRef,
             ["property"] = propTrimmed,
             ["old_value"] = VariantToJsonSafe(oldVariant),
             ["new_value"] = VariantToJsonSafe(verifyVariant)
         };
+    }
+
+    public Dictionary<string, object?> ExecuteNodeAction(SceneActionRequest req)
+    {
+        if (req is null)
+        {
+            throw BridgeException.InvalidArgument("Request body is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.Path) && string.IsNullOrWhiteSpace(req.Ref))
+        {
+            throw BridgeException.InvalidArgument("Either 'path' or 'ref' is required.");
+        }
+
+        if (string.IsNullOrWhiteSpace(req.Action))
+        {
+            throw BridgeException.InvalidArgument("'action' is required (click|focus|hover|set_text|invoke).");
+        }
+
+        var root = GetRootNode()
+            ?? throw BridgeException.NotReady("Godot SceneTree.Root is null.");
+
+        var (node, resolvedRef) = ResolveTargetNode(root, req.Path, req.Ref);
+        var nodePath = node.GetPath().ToString();
+        var action = req.Action.Trim().ToLowerInvariant();
+
+        switch (action)
+        {
+            case "click":
+            {
+                string msg;
+                if (node is NClickableControl clickable)
+                {
+                    clickable.ForceClick();
+                    msg = $"Clicked {node.Name} via NClickableControl.ForceClick().";
+                }
+                else if (node is NCardHolder holder)
+                {
+                    holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
+                    msg = $"Clicked {node.Name} via NCardHolder.Pressed signal.";
+                }
+                else if (node is BaseButton btn)
+                {
+                    if (btn.Disabled)
+                    {
+                        throw BridgeException.IllegalAction($"Button '{nodePath}' is disabled.");
+                    }
+
+                    btn.EmitSignal(BaseButton.SignalName.Pressed);
+                    msg = $"Clicked {node.Name} via BaseButton.Pressed signal.";
+                }
+                else if (GameHelpers.FindFirst<NClickableControl>(node) is { IsEnabled: true } childClickable)
+                {
+                    childClickable.ForceClick();
+                    msg = $"Clicked child NClickableControl '{childClickable.Name}' under {node.Name}.";
+                }
+                else
+                {
+                    throw BridgeException.IllegalAction(
+                        $"Node '{nodePath}' ({node.GetType().Name} / {node.GetClass()}) is not clickable.");
+                }
+
+                return MakeSceneActionResult(nodePath, resolvedRef, "click", null, null, msg);
+            }
+
+            case "focus":
+            {
+                if (node is not Control ctrl)
+                {
+                    throw BridgeException.IllegalAction($"Node '{nodePath}' is not a Control and cannot grab focus.");
+                }
+
+                ctrl.GrabFocus();
+                return MakeSceneActionResult(nodePath, resolvedRef, "focus", null, null, $"Focused Control '{node.Name}'.");
+            }
+
+            case "hover":
+            {
+                if (node is not Control ctrl)
+                {
+                    throw BridgeException.IllegalAction($"Node '{nodePath}' is not a Control and cannot be hovered.");
+                }
+
+                ctrl.EmitSignal(Control.SignalName.MouseEntered);
+                return MakeSceneActionResult(nodePath, resolvedRef, "hover", null, null, $"Emitted mouse_entered on '{node.Name}'.");
+            }
+
+            case "set_text":
+            {
+                var text = req.Text ?? throw BridgeException.InvalidArgument("'text' is required for set_text.");
+                if (node is LineEdit lineEdit)
+                {
+                    lineEdit.Text = text;
+                    lineEdit.EmitSignal(LineEdit.SignalName.TextChanged, text);
+                    return MakeSceneActionResult(nodePath, resolvedRef, "set_text", null, text,
+                        $"Set LineEdit '{node.Name}' text.");
+                }
+
+                if (node is TextEdit textEdit)
+                {
+                    textEdit.Text = text;
+                    textEdit.EmitSignal(TextEdit.SignalName.TextChanged);
+                    return MakeSceneActionResult(nodePath, resolvedRef, "set_text", null, text,
+                        $"Set TextEdit '{node.Name}' text.");
+                }
+
+                throw BridgeException.IllegalAction($"Node '{nodePath}' ({node.GetClass()}) is neither a LineEdit nor a TextEdit.");
+            }
+
+            case "invoke":
+            {
+                var methodName = req.Method?.Trim();
+                if (string.IsNullOrWhiteSpace(methodName))
+                {
+                    throw BridgeException.InvalidArgument("'method' is required for invoke.");
+                }
+
+                ValidateSafeInvokeMethodName(methodName);
+                var rawArgs = req.Args ?? [];
+                var invokeResult = InvokeSafeNodeMethod(node, methodName, rawArgs);
+
+                return MakeSceneActionResult(
+                    nodePath,
+                    resolvedRef,
+                    "invoke",
+                    methodName,
+                    invokeResult,
+                    $"Invoked '{methodName}' on {node.Name}.");
+            }
+
+            default:
+                throw BridgeException.InvalidArgument(
+                    $"Unknown scene action '{req.Action}'. Expected click, focus, hover, set_text, or invoke.");
+        }
     }
 
     public Dictionary<string, object?> CaptureScreenshot(
@@ -161,7 +373,9 @@ public sealed class SceneInspector
         string? cropNodePath = null,
         CropRectRequest? cropRect = null,
         bool includeBase64 = false,
-        string currentScreen = "unknown")
+        string currentScreen = "unknown",
+        bool annotateClickable = false,
+        List<string>? highlightPaths = null)
     {
         if (!string.IsNullOrWhiteSpace(cropNodePath) && cropRect is not null)
         {
@@ -174,7 +388,7 @@ public sealed class SceneInspector
         Viewport? viewport;
         if (!string.IsNullOrWhiteSpace(viewportNodePath))
         {
-            var node = ResolveNode(tree.Root, viewportNodePath);
+            var node = ResolveNodeOrRef(tree.Root, viewportNodePath, null);
             viewport = node as Viewport
                 ?? throw BridgeException.InvalidArgument(
                     $"Node '{viewportNodePath}' was not found or is not a Godot Viewport.");
@@ -205,18 +419,19 @@ public sealed class SceneInspector
         var fullHeight = rawImage.GetHeight();
         var cropped = false;
         Dictionary<string, int>? appliedCropRect = null;
+        Rect2I? appliedRegion = null;
+        var annotations = new List<Dictionary<string, object?>>();
+
         Image workingImage = rawImage;
         Image? croppedOwned = null;
 
         try
         {
-            Rect2I? targetRegion = null;
-
             if (!string.IsNullOrWhiteSpace(cropNodePath))
             {
-                var targetNode = ResolveNode(tree.Root, cropNodePath)
+                var targetNode = ResolveNodeOrRef(tree.Root, cropNodePath, null)
                     ?? throw BridgeException.NotFound($"Crop target node not found at path '{cropNodePath}'.");
-                targetRegion = ComputeNodePixelCropRect(targetNode, viewport, fullWidth, fullHeight);
+                appliedRegion = ComputeNodePixelCropRect(targetNode, viewport, fullWidth, fullHeight);
             }
             else if (cropRect is not null)
             {
@@ -225,12 +440,12 @@ public sealed class SceneInspector
                     throw BridgeException.ValidationError("crop_rect width and height must be positive integers.");
                 }
 
-                targetRegion = ClampRegion(cropRect.X, cropRect.Y, cropRect.Width, cropRect.Height, fullWidth, fullHeight);
+                appliedRegion = ClampRegion(cropRect.X, cropRect.Y, cropRect.Width, cropRect.Height, fullWidth, fullHeight);
             }
 
-            if (targetRegion.HasValue)
+            if (appliedRegion.HasValue)
             {
-                var reg = targetRegion.Value;
+                var reg = appliedRegion.Value;
                 if (reg.Size.X <= 0 || reg.Size.Y <= 0)
                 {
                     throw BridgeException.ValidationError(
@@ -254,12 +469,106 @@ public sealed class SceneInspector
                 };
             }
 
+            var preResizeW = workingImage.GetWidth();
+            var preResizeH = workingImage.GetHeight();
+
+            // Resize FIRST when max_width downscales the image so annotation outlines are drawn
+            // crisply at output resolution and recorded annotation rects match output PNG dimensions.
             if (maxWidth.HasValue && maxWidth.Value > 0 && workingImage.GetWidth() > maxWidth.Value)
             {
+                if (workingImage.IsCompressed())
+                {
+                    workingImage.Decompress();
+                }
+
                 var targetWidth = Math.Max(16, maxWidth.Value);
                 var ratio = (double)targetWidth / workingImage.GetWidth();
                 var targetHeight = Math.Max(16, (int)Math.Round(workingImage.GetHeight() * ratio));
                 workingImage.Resize(targetWidth, targetHeight, Image.Interpolation.Lanczos);
+            }
+
+            // Draw offscreen bounding-box annotations (v1.2) — NEVER modifies the live scene!
+            if (annotateClickable || (highlightPaths is { Count: > 0 }))
+            {
+                var nodesToAnnotate = CollectAnnotationTargets(tree.Root, annotateClickable, highlightPaths);
+                if (nodesToAnnotate.Count > 0)
+                {
+                    // Ensure pixel-writable uncompressed format before SetPixel
+                    if (workingImage.IsCompressed())
+                    {
+                        workingImage.Decompress();
+                    }
+
+                    if (workingImage.GetFormat() is not (Image.Format.Rgba8 or Image.Format.Rgb8))
+                    {
+                        workingImage.Convert(Image.Format.Rgba8);
+                    }
+
+                    var offsetX = appliedRegion?.Position.X ?? 0;
+                    var offsetY = appliedRegion?.Position.Y ?? 0;
+                    var imgW = workingImage.GetWidth();
+                    var imgH = workingImage.GetHeight();
+                    var scaleX = preResizeW > 0 ? (double)imgW / preResizeW : 1.0;
+                    var scaleY = preResizeH > 0 ? (double)imgH / preResizeH : 1.0;
+
+                    for (var i = 0; i < nodesToAnnotate.Count; i++)
+                    {
+                        var (n, nodeRef) = nodesToAnnotate[i];
+                        Rect2I fullRect;
+                        try
+                        {
+                            fullRect = ComputeNodePixelCropRect(n, viewport, fullWidth, fullHeight);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        var cropLocal = ClampRegion(
+                            fullRect.Position.X - offsetX,
+                            fullRect.Position.Y - offsetY,
+                            fullRect.Size.X,
+                            fullRect.Size.Y,
+                            preResizeW,
+                            preResizeH);
+
+                        if (cropLocal.Size.X <= 0 || cropLocal.Size.Y <= 0) continue;
+
+                        var scaledX = (int)Math.Floor(cropLocal.Position.X * scaleX);
+                        var scaledY = (int)Math.Floor(cropLocal.Position.Y * scaleY);
+                        var scaledRight = (int)Math.Ceiling((cropLocal.Position.X + cropLocal.Size.X) * scaleX);
+                        var scaledBottom = (int)Math.Ceiling((cropLocal.Position.Y + cropLocal.Size.Y) * scaleY);
+
+                        var localRect = ClampRegion(
+                            scaledX,
+                            scaledY,
+                            Math.Max(1, scaledRight - scaledX),
+                            Math.Max(1, scaledBottom - scaledY),
+                            imgW,
+                            imgH);
+
+                        if (localRect.Size.X < 4 || localRect.Size.Y < 4) continue;
+
+                        var color = AnnotationPalette[i % AnnotationPalette.Length];
+                        DrawRectOutline(workingImage, localRect, color, thickness: 2);
+
+                        annotations.Add(new Dictionary<string, object?>
+                        {
+                            ["ref"] = nodeRef,
+                            ["path"] = n.GetPath().ToString(),
+                            ["name"] = n.Name.ToString(),
+                            ["godot_class"] = n.GetClass(),
+                            ["rect"] = new Dictionary<string, int>
+                            {
+                                ["x"] = localRect.Position.X,
+                                ["y"] = localRect.Position.Y,
+                                ["width"] = localRect.Size.X,
+                                ["height"] = localRect.Size.Y
+                            },
+                            ["color"] = "#" + color.ToHtml(false)
+                        });
+                    }
+                }
             }
 
             var outputPath = ResolveScreenshotOutputPath(requestedPath);
@@ -309,6 +618,7 @@ public sealed class SceneInspector
                 ["full_height"] = fullHeight,
                 ["cropped"] = cropped,
                 ["crop_rect"] = appliedCropRect,
+                ["annotations"] = annotations,
                 ["bytes"] = fileSize,
                 ["timestamp_utc"] = timestamp,
                 ["screen"] = currentScreen,
@@ -319,6 +629,311 @@ public sealed class SceneInspector
         {
             croppedOwned?.Dispose();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Annotation & safe invoke helpers
+    // -----------------------------------------------------------------------
+
+    private List<(Node Node, string? Ref)> CollectAnnotationTargets(
+        Node root,
+        bool annotateClickable,
+        List<string>? highlightPaths)
+    {
+        var results = new List<(Node, string?)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        if (highlightPaths is not null)
+        {
+            foreach (var raw in highlightPaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var resolvedRef = TryResolveRefToPath(raw) is not null ? raw.Trim() : null;
+                var node = ResolveNodeOrRef(root, resolvedRef is null ? raw : null, resolvedRef);
+                if (node is null || !GodotObject.IsInstanceValid(node)) continue;
+                var p = node.GetPath().ToString();
+                if (!seen.Add(p)) continue;
+                results.Add((node, resolvedRef ?? TryLookupRefForPath(p)));
+            }
+        }
+
+        if (annotateClickable)
+        {
+            CollectVisibleClickableNodes(root, results, seen, maxCount: 60);
+        }
+
+        return results;
+    }
+
+    private void CollectVisibleClickableNodes(
+        Node node,
+        List<(Node, string?)> output,
+        HashSet<string> seen,
+        int maxCount)
+    {
+        if (output.Count >= maxCount || !GodotObject.IsInstanceValid(node)) return;
+        if (!IsNodeVisible(node)) return;
+
+        if (IsClickableNode(node) && IsNodeEnabled(node) && node is Control ctrl && ctrl.Size.X >= 8 && ctrl.Size.Y >= 8)
+        {
+            var p = node.GetPath().ToString();
+            if (seen.Add(p))
+            {
+                output.Add((node, TryLookupRefForPath(p)));
+            }
+        }
+
+        var count = node.GetChildCount();
+        for (var i = 0; i < count; i++)
+        {
+            if (output.Count >= maxCount) break;
+            var child = node.GetChild(i);
+            if (child is not null)
+            {
+                CollectVisibleClickableNodes(child, output, seen, maxCount);
+            }
+        }
+    }
+
+    private static void DrawRectOutline(Image img, Rect2I rect, Color color, int thickness = 2)
+    {
+        var w = img.GetWidth();
+        var h = img.GetHeight();
+        var x0 = Math.Clamp(rect.Position.X, 0, w - 1);
+        var y0 = Math.Clamp(rect.Position.Y, 0, h - 1);
+        var x1 = Math.Clamp(rect.Position.X + rect.Size.X - 1, 0, w - 1);
+        var y1 = Math.Clamp(rect.Position.Y + rect.Size.Y - 1, 0, h - 1);
+
+        for (var t = 0; t < thickness; t++)
+        {
+            var top = Math.Clamp(y0 + t, 0, h - 1);
+            var bottom = Math.Clamp(y1 - t, 0, h - 1);
+            var left = Math.Clamp(x0 + t, 0, w - 1);
+            var right = Math.Clamp(x1 - t, 0, w - 1);
+
+            for (var x = x0; x <= x1; x++)
+            {
+                img.SetPixel(x, top, color);
+                img.SetPixel(x, bottom, color);
+            }
+
+            for (var y = y0; y <= y1; y++)
+            {
+                img.SetPixel(left, y, color);
+                img.SetPixel(right, y, color);
+            }
+        }
+    }
+
+    private static void ValidateSafeInvokeMethodName(string methodName)
+    {
+        var normalized = methodName.Trim();
+        if (DeniedInvokeMethodNames.Contains(normalized))
+        {
+            throw BridgeException.Forbidden(
+                $"Method '{normalized}' is denied by the bridge safety policy.",
+                new { method = normalized });
+        }
+
+        var lower = normalized.ToLowerInvariant();
+        if (lower.StartsWith("call_", StringComparison.Ordinal) ||
+            lower.StartsWith("calldeferred", StringComparison.Ordinal) ||
+            lower.StartsWith("callgroup", StringComparison.Ordinal) ||
+            lower.StartsWith("callthread", StringComparison.Ordinal) ||
+            lower.StartsWith("abandon", StringComparison.Ordinal) ||
+            lower.StartsWith("free", StringComparison.Ordinal) ||
+            lower.StartsWith("dispose", StringComparison.Ordinal) ||
+            lower.Contains("shell") || lower.Contains("process") || lower.Contains("delete") ||
+            lower.Contains("remove_dir") || lower.Contains("queue_free") || lower.Contains("queuefree"))
+        {
+            throw BridgeException.Forbidden(
+                $"Method '{normalized}' is denied by the bridge safety policy.",
+                new { method = normalized });
+        }
+    }
+
+    private static object? InvokeSafeNodeMethod(Node node, string methodName, List<JsonElement> rawArgs)
+    {
+        // 1. Try public C# instance method on node matching name and arity with primitive args
+        var candidates = node.GetType()
+            .GetMethods(BindingFlags.Instance | BindingFlags.Public)
+            .Where(m => string.Equals(m.Name, methodName, StringComparison.OrdinalIgnoreCase) &&
+                        !m.IsSpecialName &&
+                        m.GetParameters().Length == rawArgs.Count)
+            .ToList();
+
+        foreach (var mi in candidates)
+        {
+            var declaringNs = mi.DeclaringType?.Namespace ?? string.Empty;
+            if (DeniedNamespacePrefixes.Any(p => declaringNs.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw BridgeException.Forbidden(
+                    $"Method '{mi.DeclaringType?.FullName}.{mi.Name}' is in a restricted namespace.",
+                    new { method = methodName });
+            }
+
+            if (TryBindPrimitiveArgs(mi.GetParameters(), rawArgs, out var boundArgs))
+            {
+                var ret = mi.Invoke(node, boundArgs);
+                return ConvertClrReturnToJsonSafe(ret);
+            }
+        }
+
+        // 2. Fallback to Godot dynamic method call (e.g. snake_case built-in Godot methods)
+        if (node.HasMethod(methodName))
+        {
+            var variants = new Variant[rawArgs.Count];
+            for (var i = 0; i < rawArgs.Count; i++)
+            {
+                variants[i] = ConvertJsonToVariant(rawArgs[i], Variant.Type.Nil);
+            }
+
+            var res = node.Call(methodName, variants);
+            return VariantToJsonSafe(res);
+        }
+
+        throw BridgeException.NotFound(
+            $"Safe invocable method '{methodName}' (with {rawArgs.Count} arg(s)) not found on node '{node.GetPath()}' ({node.GetType().Name}).");
+    }
+
+    private static bool TryBindPrimitiveArgs(ParameterInfo[] parameters, List<JsonElement> rawArgs, out object?[] bound)
+    {
+        bound = new object?[parameters.Length];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var pt = Nullable.GetUnderlyingType(parameters[i].ParameterType) ?? parameters[i].ParameterType;
+            var el = rawArgs[i];
+            try
+            {
+                if (el.ValueKind == JsonValueKind.Null)
+                {
+                    if (parameters[i].ParameterType.IsValueType && Nullable.GetUnderlyingType(parameters[i].ParameterType) is null)
+                        return false;
+                    bound[i] = null;
+                }
+                else if (pt == typeof(string))
+                    bound[i] = el.ValueKind == JsonValueKind.String ? el.GetString() : el.GetRawText();
+                else if (pt == typeof(bool))
+                {
+                    if (el.ValueKind == JsonValueKind.True)
+                        bound[i] = true;
+                    else if (el.ValueKind == JsonValueKind.False)
+                        bound[i] = false;
+                    else
+                        return false;
+                }
+                else if (pt == typeof(int))
+                    bound[i] = el.GetInt32();
+                else if (pt == typeof(long))
+                    bound[i] = el.GetInt64();
+                else if (pt == typeof(float))
+                    bound[i] = (float)el.GetDouble();
+                else if (pt == typeof(double))
+                    bound[i] = el.GetDouble();
+                else if (pt == typeof(StringName))
+                    bound[i] = new StringName(el.GetString() ?? string.Empty);
+                else
+                    return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static object? ConvertClrReturnToJsonSafe(object? val)
+    {
+        return val switch
+        {
+            null => null,
+            bool or int or long or float or double or decimal or string => val,
+            Variant v => VariantToJsonSafe(v),
+            Vector2 v2 => Vec2ToDict(v2),
+            Rect2 r2 => new Dictionary<string, float>
+            {
+                ["x"] = r2.Position.X,
+                ["y"] = r2.Position.Y,
+                ["width"] = r2.Size.X,
+                ["height"] = r2.Size.Y
+            },
+            Color c => "#" + c.ToHtml(true),
+            StringName sn => sn.ToString(),
+            NodePath np => np.ToString(),
+            _ => val.ToString()
+        };
+    }
+
+    private static Dictionary<string, object?> MakeSceneActionResult(
+        string path,
+        string? nodeRef,
+        string action,
+        string? method,
+        object? result,
+        string message) =>
+        new()
+        {
+            ["path"] = path,
+            ["ref"] = nodeRef,
+            ["action"] = action,
+            ["method"] = method,
+            ["result"] = result,
+            ["message"] = message
+        };
+
+    // -----------------------------------------------------------------------
+    // Geometry & node resolution
+    // -----------------------------------------------------------------------
+
+    private (Node Node, string? ResolvedRef) ResolveTargetNode(Node root, string? path, string? nodeRef)
+    {
+        var resolvedPath = path;
+        string? effectiveRef = null;
+
+        if (!string.IsNullOrWhiteSpace(nodeRef))
+        {
+            effectiveRef = nodeRef.Trim();
+            resolvedPath = TryResolveRefToPath(effectiveRef)
+                ?? throw BridgeException.NotFound(
+                    $"Scene node ref '{effectiveRef}' not found in latest GET /scene snapshot.");
+        }
+        else if (!string.IsNullOrWhiteSpace(path))
+        {
+            var maybePath = TryResolveRefToPath(path);
+            if (maybePath is not null)
+            {
+                effectiveRef = path.Trim();
+                resolvedPath = maybePath;
+            }
+        }
+
+        var node = ResolveNode(root, resolvedPath)
+            ?? throw BridgeException.NotFound($"Scene node not found at path '{resolvedPath}'.");
+
+        effectiveRef ??= TryLookupRefForPath(node.GetPath().ToString());
+        return (node, effectiveRef);
+    }
+
+    private Node? ResolveNodeOrRef(Node root, string? path, string? nodeRef)
+    {
+        if (!string.IsNullOrWhiteSpace(nodeRef))
+        {
+            var mapped = TryResolveRefToPath(nodeRef);
+            return mapped is not null ? ResolveNode(root, mapped) : null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            var mapped = TryResolveRefToPath(path);
+            if (mapped is not null)
+            {
+                return ResolveNode(root, mapped);
+            }
+        }
+
+        return ResolveNode(root, path);
     }
 
     private static Rect2I ComputeNodePixelCropRect(Node targetNode, Viewport viewport, int fullWidth, int fullHeight)
@@ -350,7 +965,6 @@ public sealed class SceneInspector
 
         if (targetNode is Node2D node2D)
         {
-            // For SpineSprite, use MegaSkeleton.GetBounds() if non-empty
             if (string.Equals(targetNode.GetClass(), "SpineSprite", StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -413,7 +1027,7 @@ public sealed class SceneInspector
         return new Rect2I(x1, y1, Math.Max(0, x2 - x1), Math.Max(0, y2 - y1));
     }
 
-    private Dictionary<string, object?>? TrySetCurrentAnimation(Node node, JsonElement value)
+    private Dictionary<string, object?>? TrySetCurrentAnimation(Node node, JsonElement value, string? resolvedRef)
     {
         var animName = value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString();
         if (string.IsNullOrWhiteSpace(animName))
@@ -433,6 +1047,7 @@ public sealed class SceneInspector
             return new Dictionary<string, object?>
             {
                 ["path"] = node.GetPath().ToString(),
+                ["ref"] = resolvedRef,
                 ["property"] = "current_animation",
                 ["old_value"] = oldAnim,
                 ["new_value"] = animPlayer.CurrentAnimation.ToString()
@@ -441,11 +1056,19 @@ public sealed class SceneInspector
 
         if (node is AnimatedSprite2D animatedSprite)
         {
+            if (animatedSprite.SpriteFrames is null || !animatedSprite.SpriteFrames.HasAnimation(animName))
+            {
+                throw BridgeException.NotFound(
+                    $"Animation '{animName}' not found on AnimatedSprite2D '{node.GetPath()}'.",
+                    new { available_animations = animatedSprite.SpriteFrames?.GetAnimationNames() ?? Array.Empty<string>() });
+            }
+
             var oldAnim = animatedSprite.Animation.ToString();
             animatedSprite.Play(animName);
             return new Dictionary<string, object?>
             {
                 ["path"] = node.GetPath().ToString(),
+                ["ref"] = resolvedRef,
                 ["property"] = "current_animation",
                 ["old_value"] = oldAnim,
                 ["new_value"] = animatedSprite.Animation.ToString()
@@ -473,40 +1096,12 @@ public sealed class SceneInspector
                     return new Dictionary<string, object?>
                     {
                         ["path"] = node.GetPath().ToString(),
+                        ["ref"] = resolvedRef,
                         ["property"] = "current_animation",
                         ["old_value"] = string.IsNullOrEmpty(oldAnim) ? null : oldAnim,
                         ["new_value"] = animName
                     };
                 }
-            }
-        }
-
-        if (node.HasMethod("get_animation_state"))
-        {
-            var animStateObj = node.Call("get_animation_state").AsGodotObject();
-            if (animStateObj is not null && animStateObj.HasMethod("set_animation"))
-            {
-                object? oldAnim = null;
-                if (animStateObj.HasMethod("get_current"))
-                {
-                    var track0 = animStateObj.Call("get_current", 0).AsGodotObject();
-                    var animObj = track0 is not null && track0.HasMethod("get_animation")
-                        ? track0.Call("get_animation").AsGodotObject()
-                        : null;
-                    if (animObj is not null)
-                    {
-                        oldAnim = SafeCallVariant(animObj, "get_name");
-                    }
-                }
-
-                animStateObj.Call("set_animation", animName, true, 0);
-                return new Dictionary<string, object?>
-                {
-                    ["path"] = node.GetPath().ToString(),
-                    ["property"] = "current_animation",
-                    ["old_value"] = oldAnim,
-                    ["new_value"] = animName
-                };
             }
         }
 
@@ -517,7 +1112,68 @@ public sealed class SceneInspector
     {
         if (!string.IsNullOrWhiteSpace(requestedPath))
         {
-            var expanded = Path.GetFullPath(requestedPath.Trim());
+            var trimmed = requestedPath.Trim();
+            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+                trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\/", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"/\", StringComparison.Ordinal))
+            {
+                throw BridgeException.InvalidArgument(
+                    $"Screenshot path '{trimmed}' cannot be a UNC or Windows device path.");
+            }
+
+            string expanded;
+            try
+            {
+                if (Path.IsPathFullyQualified(trimmed))
+                {
+                    expanded = Path.GetFullPath(trimmed);
+                }
+                else if (Path.IsPathRooted(trimmed))
+                {
+                    throw BridgeException.InvalidArgument(
+                        $"Screenshot path '{trimmed}' must be either a fully qualified local path or a relative path within the default screenshot directory.");
+                }
+                else
+                {
+                    var baseDir = Path.GetFullPath(_config.DefaultScreenshotDir);
+                    var baseDirWithSep =
+                        baseDir.EndsWith(Path.DirectorySeparatorChar) || baseDir.EndsWith(Path.AltDirectorySeparatorChar)
+                            ? baseDir
+                            : baseDir + Path.DirectorySeparatorChar;
+                    expanded = Path.GetFullPath(Path.Combine(baseDir, trimmed));
+                    var comparison = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    if (!expanded.StartsWith(baseDirWithSep, comparison))
+                    {
+                        throw BridgeException.InvalidArgument(
+                            $"Relative screenshot path '{trimmed}' escapes the default screenshot directory.");
+                    }
+                }
+            }
+            catch (BridgeException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw BridgeException.InvalidArgument($"Invalid screenshot path '{trimmed}': {ex.Message}");
+            }
+
+            if (expanded.StartsWith(@"\\", StringComparison.Ordinal) ||
+                expanded.StartsWith("//", StringComparison.Ordinal))
+            {
+                throw BridgeException.InvalidArgument(
+                    $"Screenshot path '{trimmed}' cannot resolve to a UNC or device path.");
+            }
+
+            if (string.IsNullOrWhiteSpace(Path.GetFileName(expanded)))
+            {
+                throw BridgeException.InvalidArgument(
+                    $"Screenshot path '{trimmed}' must specify a file name.");
+            }
+
             if (!expanded.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
             {
                 expanded += ".png";
@@ -555,14 +1211,77 @@ public sealed class SceneInspector
         return true;
     }
 
-    private static bool MatchesFilter(Node node, string filter)
+    public static bool IsClickableNode(Node node)
     {
-        var name = node.Name.ToString();
-        var godotClass = node.GetClass();
-        var csType = node.GetType().FullName ?? node.GetType().Name;
-        return name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-               godotClass.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-               csType.Contains(filter, StringComparison.OrdinalIgnoreCase);
+        return node is NClickableControl
+            or BaseButton
+            or NCardHolder
+            or LineEdit
+            or TextEdit
+            or OptionButton
+            or Godot.Range;
+    }
+
+    public static bool IsNodeEnabled(Node node)
+    {
+        return node switch
+        {
+            NClickableControl nc => nc.IsEnabled,
+            BaseButton bb => !bb.Disabled,
+            LineEdit le => le.Editable,
+            TextEdit te => te.Editable,
+            _ => true
+        };
+    }
+
+    private static bool MatchesFilters(Node node, string? filter, string? typeFilter, bool clickableOnly)
+    {
+        if (clickableOnly && !IsClickableNode(node))
+        {
+            return false;
+        }
+
+        if (filter is not null)
+        {
+            var name = node.Name.ToString();
+            var godotClass = node.GetClass();
+            var csType = node.GetType().FullName ?? node.GetType().Name;
+            if (!name.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                !godotClass.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                !csType.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        if (typeFilter is not null)
+        {
+            if (!MatchesTypeHierarchy(node, typeFilter))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MatchesTypeHierarchy(Node node, string typeFilter)
+    {
+        if (node.GetClass().Contains(typeFilter, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        for (var t = node.GetType(); t is not null && t != typeof(object); t = t.BaseType)
+        {
+            if (t.Name.Contains(typeFilter, StringComparison.OrdinalIgnoreCase) ||
+                (t.FullName?.Contains(typeFilter, StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private Dictionary<string, object?>? BuildNodeRecursive(
@@ -570,6 +1289,9 @@ public sealed class SceneInspector
         int depth,
         int maxDepth,
         string? filter,
+        string? typeFilter,
+        bool clickableOnly,
+        bool hasAnyFilter,
         bool visibleOnly,
         bool includeProps,
         int maxNodes,
@@ -581,18 +1303,17 @@ public sealed class SceneInspector
             return null;
         }
 
-        if (visited >= maxNodes)
+        if (depth > 0 && visited >= maxNodes)
         {
             truncated = true;
             return null;
         }
 
-        var selfMatches = filter is null || MatchesFilter(node, filter);
+        var selfMatches = !hasAnyFilter || MatchesFilters(node, filter, typeFilter, clickableOnly);
         var childCount = node.GetChildCount();
         var childDtos = new List<Dictionary<string, object?>>();
 
-        // When no filter is set, count this node before descending so breadth/depth stay bounded cleanly
-        if (filter is null)
+        if (!hasAnyFilter || selfMatches)
         {
             visited++;
         }
@@ -615,6 +1336,9 @@ public sealed class SceneInspector
                     depth + 1,
                     maxDepth,
                     filter,
+                    typeFilter,
+                    clickableOnly,
+                    hasAnyFilter,
                     visibleOnly,
                     includeProps,
                     maxNodes,
@@ -628,30 +1352,54 @@ public sealed class SceneInspector
             }
         }
 
-        // Retain node if no filter, it matches directly, or it is an ancestor of matching nodes (or root)
-        if (filter is not null)
+        if (hasAnyFilter)
         {
             if (!selfMatches && childDtos.Count == 0 && depth > 0)
             {
                 return null;
             }
 
-            if (visited >= maxNodes)
+            // Never discard depth == 0 or ancestors that already have non-empty childDtos.
+            if (!selfMatches)
             {
-                truncated = true;
-                return null;
+                visited++;
             }
-
-            visited++;
         }
 
-        var dto = BuildSingleNodeDict(node, includeProps);
+        var nodePath = node.GetPath().ToString();
+        var dto = BuildSingleNodeDict(node, nodePath, string.Empty, includeProps);
         dto["child_count"] = childCount;
         dto["children"] = childDtos;
         return dto;
     }
 
-    private Dictionary<string, object?> BuildSingleNodeDict(Node node, bool includeProps)
+    private static int AssignRefsPreOrder(
+        Dictionary<string, object?> dto,
+        ref int nextRefIndex,
+        Dictionary<string, string> refToPath,
+        Dictionary<string, string> pathToRef)
+    {
+        var nodeRef = $"n{nextRefIndex++}";
+        dto["ref"] = nodeRef;
+        if (dto.TryGetValue("path", out var pathObj) && pathObj is string nodePath)
+        {
+            refToPath[nodeRef] = nodePath;
+            pathToRef[nodePath] = nodeRef;
+        }
+
+        var count = 1;
+        if (dto.TryGetValue("children", out var childrenObj) && childrenObj is List<Dictionary<string, object?>> children)
+        {
+            foreach (var child in children)
+            {
+                count += AssignRefsPreOrder(child, ref nextRefIndex, refToPath, pathToRef);
+            }
+        }
+
+        return count;
+    }
+
+    private Dictionary<string, object?> BuildSingleNodeDict(Node node, string nodePath, string nodeRef, bool includeProps)
     {
         bool? visible = node switch
         {
@@ -662,8 +1410,9 @@ public sealed class SceneInspector
 
         var dict = new Dictionary<string, object?>
         {
+            ["ref"] = nodeRef,
             ["name"] = node.Name.ToString(),
-            ["path"] = node.GetPath().ToString(),
+            ["path"] = nodePath,
             ["godot_class"] = node.GetClass(),
             ["csharp_type"] = node.GetType().FullName ?? node.GetType().Name,
             ["visible"] = visible
@@ -680,7 +1429,11 @@ public sealed class SceneInspector
 
     private static Dictionary<string, object?> BuildPropsDict(Node node)
     {
-        var props = new Dictionary<string, object?>();
+        var props = new Dictionary<string, object?>
+        {
+            ["is_clickable"] = IsClickableNode(node),
+            ["enabled"] = IsNodeEnabled(node)
+        };
 
         if (node is Control control)
         {
@@ -733,6 +1486,14 @@ public sealed class SceneInspector
         else if (node is RichTextLabel rtl)
         {
             props["text"] = rtl.Text;
+        }
+        else if (node is LineEdit le)
+        {
+            props["text"] = le.Text;
+        }
+        else if (node is TextEdit te)
+        {
+            props["text"] = te.Text;
         }
         else if (node is Button button)
         {
@@ -800,7 +1561,6 @@ public sealed class SceneInspector
 
         try
         {
-            // Use MegaSprite / MegaSkeleton / MegaSkeletonDataResource (do NOT dispose scene-owned wrappers!)
             if (string.Equals(godotClass, "SpineSprite", StringComparison.OrdinalIgnoreCase))
             {
                 var megaSprite = new MegaSprite(Variant.From(node));
@@ -849,19 +1609,6 @@ public sealed class SceneInspector
         return info;
     }
 
-    private static object? SafeCallVariant(GodotObject obj, string method)
-    {
-        try
-        {
-            if (!obj.HasMethod(method)) return null;
-            return VariantToJsonSafe(obj.Call(method));
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private sealed record PropMeta(string Name, Variant.Type Type);
 
     private static PropMeta? FindPropertyMeta(Node node, string propertyName)
@@ -877,10 +1624,7 @@ public sealed class SceneInspector
                 return new PropMeta(propertyName, (Variant.Type)typeInt);
             }
         }
-        catch
-        {
-            // Fallback
-        }
+        catch { }
 
         return null;
     }
@@ -895,8 +1639,11 @@ public sealed class SceneInspector
         switch (targetType)
         {
             case Variant.Type.Bool:
-                return Variant.From(value.ValueKind == JsonValueKind.True ||
-                    (value.ValueKind == JsonValueKind.String && bool.TryParse(value.GetString(), out var b) && b));
+                if (value.ValueKind == JsonValueKind.True)
+                    return Variant.From(true);
+                if (value.ValueKind == JsonValueKind.False)
+                    return Variant.From(false);
+                throw BridgeException.InvalidArgument("Expected boolean value (true/false) for property type Bool.");
 
             case Variant.Type.Int:
                 if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var i64))
@@ -945,16 +1692,23 @@ public sealed class SceneInspector
 
     private static Vector2 ParseVector2(JsonElement el)
     {
-        if (el.ValueKind == JsonValueKind.Object)
+        try
         {
-            var x = el.TryGetProperty("x", out var xe) ? (float)xe.GetDouble() : 0f;
-            var y = el.TryGetProperty("y", out var ye) ? (float)ye.GetDouble() : 0f;
-            return new Vector2(x, y);
-        }
+            if (el.ValueKind == JsonValueKind.Object)
+            {
+                var x = el.TryGetProperty("x", out var xe) ? (float)xe.GetDouble() : 0f;
+                var y = el.TryGetProperty("y", out var ye) ? (float)ye.GetDouble() : 0f;
+                return new Vector2(x, y);
+            }
 
-        if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 2)
+            if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 2)
+            {
+                return new Vector2((float)el[0].GetDouble(), (float)el[1].GetDouble());
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException or ArgumentException)
         {
-            return new Vector2((float)el[0].GetDouble(), (float)el[1].GetDouble());
+            throw BridgeException.InvalidArgument($"Invalid Vector2 value: {ex.Message}");
         }
 
         throw BridgeException.InvalidArgument("Expected Vector2 as {x, y} or [x, y].");
@@ -962,18 +1716,35 @@ public sealed class SceneInspector
 
     private static Color ParseColor(JsonElement el)
     {
-        if (el.ValueKind == JsonValueKind.String)
+        try
         {
-            return new Color(el.GetString() ?? "#ffffffff");
-        }
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                var raw = el.GetString();
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    throw BridgeException.InvalidArgument("Color string cannot be empty.");
+                }
 
-        if (el.ValueKind == JsonValueKind.Object)
+                return new Color(raw);
+            }
+
+            if (el.ValueKind == JsonValueKind.Object)
+            {
+                var r = el.TryGetProperty("r", out var re) ? (float)re.GetDouble() : 1f;
+                var g = el.TryGetProperty("g", out var ge) ? (float)ge.GetDouble() : 1f;
+                var b = el.TryGetProperty("b", out var be) ? (float)be.GetDouble() : 1f;
+                var a = el.TryGetProperty("a", out var ae) ? (float)ae.GetDouble() : 1f;
+                return new Color(r, g, b, a);
+            }
+        }
+        catch (BridgeException)
         {
-            var r = el.TryGetProperty("r", out var re) ? (float)re.GetDouble() : 1f;
-            var g = el.TryGetProperty("g", out var ge) ? (float)ge.GetDouble() : 1f;
-            var b = el.TryGetProperty("b", out var be) ? (float)be.GetDouble() : 1f;
-            var a = el.TryGetProperty("a", out var ae) ? (float)ae.GetDouble() : 1f;
-            return new Color(r, g, b, a);
+            throw;
+        }
+        catch (Exception ex) when (ex is ArgumentException or ArgumentOutOfRangeException or InvalidOperationException or FormatException or OverflowException)
+        {
+            throw BridgeException.InvalidArgument($"Invalid Color value: {ex.Message}");
         }
 
         throw BridgeException.InvalidArgument("Expected Color as hex string or {r, g, b, a}.");

@@ -141,6 +141,7 @@ public sealed class HttpBridgeServer : IDisposable
     };
 
     private const int MaxBodyBytes = 4 * 1024 * 1024; // 4 MiB
+    private const int BodyReadTimeoutMs = 10_000;
 
     private readonly BridgeConfig _config;
     private readonly LogBuffer _logBuffer;
@@ -319,6 +320,22 @@ public sealed class HttpBridgeServer : IDisposable
             var method = (req.HttpMethod ?? "GET").ToUpperInvariant();
             var path = NormalizePath(req.Url?.AbsolutePath ?? "/");
 
+            // Browser CSRF / cross-origin defense: local-only bridge never serves browser origins.
+            var origin = req.Headers["Origin"];
+            if (!string.IsNullOrWhiteSpace(origin))
+            {
+                throw BridgeException.Forbidden(
+                    "Requests carrying an Origin header are forbidden on the local bridge.");
+            }
+
+            var secFetchSite = req.Headers["Sec-Fetch-Site"];
+            if (!string.IsNullOrWhiteSpace(secFetchSite) &&
+                string.Equals(secFetchSite.Trim(), "cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                throw BridgeException.Forbidden(
+                    "Cross-site browser requests (Sec-Fetch-Site: cross-site) are forbidden on the local bridge.");
+            }
+
             if (method == "OPTIONS")
             {
                 httpContext.Response.StatusCode = 204;
@@ -341,7 +358,19 @@ public sealed class HttpBridgeServer : IDisposable
                 return;
             }
 
+            if (method == "POST" && req.ContentLength64 > 0 && !IsJsonContentType(req.ContentType))
+            {
+                throw BridgeException.InvalidArgument(
+                    "POST requests with a non-empty body must specify Content-Type: application/json.");
+            }
+
             var rawBody = await ReadBodyAsync(req, serverCt).ConfigureAwait(false);
+            if (method == "POST" && !string.IsNullOrEmpty(rawBody) && !IsJsonContentType(req.ContentType))
+            {
+                throw BridgeException.InvalidArgument(
+                    "POST requests with a non-empty body must specify Content-Type: application/json.");
+            }
+
             var ctx = new BridgeRequestContext(method, path, req.QueryString, rawBody, serverCt);
 
             var result = await handler(ctx).ConfigureAwait(false);
@@ -406,24 +435,41 @@ public sealed class HttpBridgeServer : IDisposable
             throw BridgeException.InvalidArgument($"Request body exceeds {MaxBodyBytes} byte limit.");
         }
 
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(BodyReadTimeoutMs);
+
         using var ms = new MemoryStream();
         var buffer = new byte[8192];
         int read;
         long total = 0;
 
-        while ((read = await req.InputStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        try
         {
-            total += read;
-            if (total > MaxBodyBytes)
+            while ((read = await req.InputStream.ReadAsync(buffer, readCts.Token).ConfigureAwait(false)) > 0)
             {
-                throw BridgeException.InvalidArgument($"Request body exceeds {MaxBodyBytes} byte limit.");
-            }
+                total += read;
+                if (total > MaxBodyBytes)
+                {
+                    throw BridgeException.InvalidArgument($"Request body exceeds {MaxBodyBytes} byte limit.");
+                }
 
-            ms.Write(buffer, 0, read);
+                ms.Write(buffer, 0, read);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw BridgeException.Timeout($"Reading request body timed out after {BodyReadTimeoutMs}ms.");
         }
 
         var encoding = req.ContentEncoding ?? Encoding.UTF8;
         return encoding.GetString(ms.ToArray());
+    }
+
+    private static bool IsJsonContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)) return false;
+        var mediaType = contentType.Split(';', 2)[0].Trim();
+        return string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task SafeWriteErrorAsync(

@@ -30,6 +30,9 @@ public sealed class BridgeException : Exception
     public static BridgeException InvalidArgument(string message, object? details = null) =>
         new(400, "INVALID_ARGUMENT", message, details);
 
+    public static BridgeException Forbidden(string message, object? details = null) =>
+        new(403, "FORBIDDEN", message, details);
+
     public static BridgeException NotFound(string message, object? details = null) =>
         new(404, "NOT_FOUND", message, details);
 

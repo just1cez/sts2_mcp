@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace Sts2McpBridge;
 
 // ---------------------------------------------------------------------------
-// Request DTOs matching docs/protocol.md v1.0
+// Request DTOs matching docs/protocol.md v1.2
 // ---------------------------------------------------------------------------
 
 public sealed class ActionItemRequest
@@ -74,13 +74,37 @@ public sealed class DebugHelperRequest
 public sealed class SceneSetRequest
 {
     [JsonPropertyName("path")]
-    public string Path { get; set; } = string.Empty;
+    public string? Path { get; set; }
+
+    [JsonPropertyName("ref")]
+    public string? Ref { get; set; }
 
     [JsonPropertyName("property")]
     public string Property { get; set; } = string.Empty;
 
     [JsonPropertyName("value")]
     public JsonElement Value { get; set; }
+}
+
+public sealed class SceneActionRequest
+{
+    [JsonPropertyName("path")]
+    public string? Path { get; set; }
+
+    [JsonPropertyName("ref")]
+    public string? Ref { get; set; }
+
+    [JsonPropertyName("action")]
+    public string Action { get; set; } = string.Empty;
+
+    [JsonPropertyName("text")]
+    public string? Text { get; set; }
+
+    [JsonPropertyName("method")]
+    public string? Method { get; set; }
+
+    [JsonPropertyName("args")]
+    public List<JsonElement>? Args { get; set; }
 }
 
 public sealed class CropRectRequest
@@ -115,6 +139,12 @@ public sealed class ScreenshotRequest
     [JsonPropertyName("crop_rect")]
     public CropRectRequest? CropRect { get; set; }
 
+    [JsonPropertyName("annotate_clickable")]
+    public bool AnnotateClickable { get; set; }
+
+    [JsonPropertyName("highlight_paths")]
+    public List<string>? HighlightPaths { get; set; }
+
     [JsonPropertyName("include_base64")]
     public bool IncludeBase64 { get; set; }
 }
@@ -144,7 +174,7 @@ public sealed class SnapshotLoadRequest
 }
 
 // ---------------------------------------------------------------------------
-// Response DTOs matching docs/protocol.md v1.0
+// Response DTOs matching docs/protocol.md v1.2
 // ---------------------------------------------------------------------------
 
 public sealed record ActionExecutionItemResult(
@@ -181,6 +211,14 @@ public static class ParamHelpers
         if (p is null || !p.TryGetValue(key, out var el)) return null;
         if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var n)) return n;
         if (el.ValueKind == JsonValueKind.String && int.TryParse(el.GetString(), out var sn)) return sn;
+        return null;
+    }
+
+    public static long? GetLong(Dictionary<string, JsonElement>? p, string key)
+    {
+        if (p is null || !p.TryGetValue(key, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var n)) return n;
+        if (el.ValueKind == JsonValueKind.String && long.TryParse(el.GetString(), out var sn)) return sn;
         return null;
     }
 

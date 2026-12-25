@@ -73,7 +73,7 @@ public sealed class SnapshotManager
                 new { name, path });
         }
 
-        var result = await _dispatcher.RunAsync(() =>
+        var snapshot = await _dispatcher.RunAsync(() =>
         {
             GameHelpers.EnsureGameStartupComplete();
             if (!RunManager.Instance.IsInProgress)
@@ -89,45 +89,80 @@ public sealed class SnapshotManager
             // Snapshot at room-entry boundary using STS2's own SerializableRun format
             var save = RunManager.Instance.ToSave(preFinishedRoom: null);
             var json = JsonSerializationUtility.ToJson(save);
-
-            var tmpPath = path + ".tmp";
-            File.WriteAllText(tmpPath, json);
-            File.Move(tmpPath, path, overwrite: true);
-
-            var createdUtc = DateTimeOffset.UtcNow.ToString("O");
-            var bytes = new FileInfo(path).Length;
             var inCombat = CombatManager.Instance.IsInProgress;
 
-            var metadata = new Dictionary<string, object?>
-            {
-                ["name"] = name,
-                ["path"] = path,
-                ["bytes"] = bytes,
-                ["created_utc"] = createdUtc,
-                ["character_id"] = me.Character.Id.ToString(),
-                ["act_index"] = rs.CurrentActIndex,
-                ["floor"] = rs.TotalFloor,
-                ["hp"] = me.Creature.CurrentHp,
-                ["max_hp"] = me.Creature.MaxHp,
-                ["gold"] = me.Gold,
-                ["seed"] = rs.Rng?.StringSeed ?? string.Empty,
-                ["in_combat"] = inCombat
-            };
-
-            try
-            {
-                var metaJson = JsonSerializer.Serialize(metadata, HttpBridgeServer.JsonOptions);
-                File.WriteAllText(metaPath, metaJson);
-            }
-            catch (Exception ex)
-            {
-                _logBuffer.Warn($"Failed writing snapshot sidecar metadata for '{name}': {ex.Message}", "SnapshotManager");
-            }
-
-            return metadata;
+            return (
+                Json: json,
+                CharacterId: me.Character.Id.ToString(),
+                ActIndex: rs.CurrentActIndex,
+                Floor: rs.TotalFloor,
+                Hp: me.Creature.CurrentHp,
+                MaxHp: me.Creature.MaxHp,
+                Gold: me.Gold,
+                Seed: rs.Rng?.StringSeed ?? string.Empty,
+                InCombat: inCombat
+            );
         }, cancellationToken: ct).ConfigureAwait(false);
 
-        return result;
+        var tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tmpPath, snapshot.Json, ct).ConfigureAwait(false);
+            File.Move(tmpPath, path, overwrite: req.Overwrite);
+        }
+        catch (IOException) when (!req.Overwrite && File.Exists(path))
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw BridgeException.AlreadyExists(
+                $"Snapshot '{name}' already exists and overwrite is false.",
+                new { name, path });
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+
+        var createdUtc = DateTimeOffset.UtcNow.ToString("O");
+        var bytes = new FileInfo(path).Length;
+
+        var metadata = new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["path"] = path,
+            ["bytes"] = bytes,
+            ["created_utc"] = createdUtc,
+            ["character_id"] = snapshot.CharacterId,
+            ["act_index"] = snapshot.ActIndex,
+            ["floor"] = snapshot.Floor,
+            ["hp"] = snapshot.Hp,
+            ["max_hp"] = snapshot.MaxHp,
+            ["gold"] = snapshot.Gold,
+            ["seed"] = snapshot.Seed,
+            ["in_combat"] = snapshot.InCombat
+        };
+
+        try
+        {
+            var metaJson = JsonSerializer.Serialize(metadata, HttpBridgeServer.JsonOptions);
+            var metaTmpPath = $"{metaPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllTextAsync(metaTmpPath, metaJson, ct).ConfigureAwait(false);
+                File.Move(metaTmpPath, metaPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(metaTmpPath)) File.Delete(metaTmpPath); } catch { }
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logBuffer.Warn($"Failed writing snapshot sidecar metadata for '{name}': {ex.Message}", "SnapshotManager");
+        }
+
+        return metadata;
     }
 
     public async Task<Dictionary<string, object?>> LoadAsync(SnapshotLoadRequest req, CancellationToken ct)
@@ -171,21 +206,28 @@ public sealed class SnapshotManager
             var runState = RunState.FromSerializable(save);
             var rm = RunManager.Instance;
 
+            // Validate all 4 required RunManager reflection members BEFORE cleaning up any active run
+            // so a missing member never leaves the active run destroyed before throwing.
+            var rmType = typeof(RunManager);
+            var stateProp = rmType.GetProperty("State", NonPublicInstance | BindingFlags.Public)
+                ?? throw new InvalidOperationException("RunManager.State property not found.");
+            var initShared = rmType.GetMethod("InitializeShared", NonPublicInstance)
+                ?? throw new InvalidOperationException("RunManager.InitializeShared method not found.");
+            var initLobby = rmType.GetMethod("InitializeRunLobby", NonPublicInstance)
+                ?? throw new InvalidOperationException("RunManager.InitializeRunLobby method not found.");
+            var initSaved = rmType.GetMethod("InitializeSavedRun", NonPublicInstance)
+                ?? throw new InvalidOperationException("RunManager.InitializeSavedRun method not found.");
+
             // Clean up any currently active run first
             rm.CleanUp();
 
             // CRITICAL: Replicate SetUpSavedSingleplayer WITHOUT SaveManager.IncrementNumReloads
             // and WITH shouldSave = false so the user's real current_run.save is NEVER touched!
-            var rmType = typeof(RunManager);
-            var stateProp = rmType.GetProperty("State", NonPublicInstance | BindingFlags.Public)
-                ?? throw new InvalidOperationException("RunManager.State property not found.");
             stateProp.SetValue(rm, runState);
 
             INetGameService net = new NetSingleplayerGameService();
             var sync = new PeerInputSynchronizer(net);
 
-            var initShared = rmType.GetMethod("InitializeShared", NonPublicInstance)
-                ?? throw new InvalidOperationException("RunManager.InitializeShared method not found.");
             initShared.Invoke(rm, new object?[]
             {
                 net,
@@ -207,12 +249,7 @@ public sealed class SnapshotManager
                 }
             };
 
-            var initLobby = rmType.GetMethod("InitializeRunLobby", NonPublicInstance)
-                ?? throw new InvalidOperationException("RunManager.InitializeRunLobby method not found.");
             initLobby.Invoke(rm, new object?[] { net, runState, lobbyPlayers });
-
-            var initSaved = rmType.GetMethod("InitializeSavedRun", NonPublicInstance)
-                ?? throw new InvalidOperationException("RunManager.InitializeSavedRun method not found.");
             initSaved.Invoke(rm, new object?[] { save });
 
             ngame.ReactionContainer.InitializeNetworking(new NetSingleplayerGameService());

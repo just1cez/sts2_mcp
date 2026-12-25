@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -43,7 +44,7 @@ using MegaCrit.Sts2.Core.Saves;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Reads complete STS2 runtime game state (protocol v1.1: screen, run, combat richness incl.
+/// Reads complete STS2 runtime game state (protocol v1.2: screen, run, combat richness incl.
 /// orbs/allies/incoming_damage/card extras, map, accurate overlays & CardSelectorPrefs,
 /// legal_actions, and is_idle) and updates StateVersionTracker on observed transitions.
 /// </summary>
@@ -86,17 +87,22 @@ public sealed class StateReader
         typeof(NTreasureRoomRelicCollection).GetField("_holdersInUse", PrivateInstance);
 
     private readonly StateVersionTracker _versionTracker;
+    private readonly EventRecorder? _eventRecorder;
     private readonly DateTimeOffset _startTimeUtc = DateTimeOffset.UtcNow;
 
     private volatile string _cachedScreen = "booting";
     private volatile bool _cachedReady;
     private volatile bool _cachedIsIdle;
+    private volatile bool _cachedIsPaused;
     private volatile bool _cachedInRun;
     private volatile bool _cachedInCombat;
+    private volatile string _cachedGameVersion = "unknown";
+    private volatile IReadOnlyList<string> _cachedLoadedMods = Array.Empty<string>();
 
-    public StateReader(StateVersionTracker versionTracker)
+    public StateReader(StateVersionTracker versionTracker, EventRecorder? eventRecorder = null)
     {
         _versionTracker = versionTracker;
+        _eventRecorder = eventRecorder;
     }
 
     public long CurrentStateVersion => _versionTracker.Current;
@@ -107,15 +113,16 @@ public sealed class StateReader
         {
             ["bridge_version"] = BridgeConfig.BridgeVersion,
             ["protocol_version"] = BridgeConfig.ProtocolVersion,
-            ["game_version"] = GameHelpers.SafeGetGameVersion(),
+            ["game_version"] = _cachedGameVersion,
             ["pid"] = System.Environment.ProcessId,
             ["uptime_ms"] = (long)(DateTimeOffset.UtcNow - _startTimeUtc).TotalMilliseconds,
             ["screen"] = _cachedScreen,
             ["ready"] = _cachedReady,
             ["is_idle"] = _cachedIsIdle,
+            ["is_paused"] = _cachedIsPaused,
             ["in_run"] = _cachedInRun,
             ["in_combat"] = _cachedInCombat,
-            ["loaded_mods"] = GameHelpers.SafeGetLoadedModIds(),
+            ["loaded_mods"] = _cachedLoadedMods,
             ["state_version"] = _versionTracker.Current
         };
     }
@@ -123,32 +130,56 @@ public sealed class StateReader
     public Dictionary<string, object?> ReadHealthOnMainThread()
     {
         var ready = GameHelpers.IsGameStartupComplete();
+        if (ready)
+        {
+            _eventRecorder?.EnsureSubscribedOnMainThread();
+        }
+
         var (screen, _) = DetectScreenOnMainThread();
+        _eventRecorder?.RecordScreenTransition(screen);
+
         var isIdle = IsIdleOnMainThread();
+        var isPaused = SafeIsTreePaused();
         var inRun = ready && SafeRunInProgress();
         var inCombat = inRun && SafeCombatInProgress();
+        var gameVersion = GameHelpers.SafeGetGameVersion();
+        var loadedMods = GameHelpers.SafeGetLoadedModIds().ToArray();
 
         _cachedScreen = screen;
         _cachedReady = ready;
         _cachedIsIdle = isIdle;
+        _cachedIsPaused = isPaused;
         _cachedInRun = inRun;
         _cachedInCombat = inCombat;
+        _cachedGameVersion = gameVersion;
+        _cachedLoadedMods = loadedMods;
 
         return new Dictionary<string, object?>
         {
             ["bridge_version"] = BridgeConfig.BridgeVersion,
             ["protocol_version"] = BridgeConfig.ProtocolVersion,
-            ["game_version"] = GameHelpers.SafeGetGameVersion(),
+            ["game_version"] = gameVersion,
             ["pid"] = System.Environment.ProcessId,
             ["uptime_ms"] = (long)(DateTimeOffset.UtcNow - _startTimeUtc).TotalMilliseconds,
             ["screen"] = screen,
             ["ready"] = ready,
             ["is_idle"] = isIdle,
+            ["is_paused"] = isPaused,
             ["in_run"] = inRun,
             ["in_combat"] = inCombat,
-            ["loaded_mods"] = GameHelpers.SafeGetLoadedModIds(),
+            ["loaded_mods"] = loadedMods,
             ["state_version"] = _versionTracker.Current
         };
+    }
+
+    public string? ReadActiveOverlayTypeOnMainThread()
+    {
+        var (screen, _) = DetectScreenOnMainThread();
+        var inRun = GameHelpers.IsGameStartupComplete() && SafeRunInProgress();
+        var rs = inRun ? RunManager.Instance.DebugOnlyGetState() : null;
+        var me = rs is not null ? LocalContext.GetMe(rs) : null;
+        var ov = BuildOverlayDto(screen, rs, me, "summary");
+        return ov?["type"]?.ToString();
     }
 
     public bool IsIdleOnMainThread()
@@ -156,26 +187,34 @@ public sealed class StateReader
         try
         {
             if (!GameHelpers.IsGameStartupComplete()) return false;
-            var ngame = NGame.Instance!;
-            if (ngame.LogoAnimation is not null) return false;
-            if (ngame.Transition?.InTransition == true) return false;
+            var ngame = NGame.Instance;
+            if (!IsValid(ngame)) return false;
+            if (IsValid(ngame.LogoAnimation)) return false;
+            if (IsValid(ngame.Transition) && ngame.Transition.InTransition) return false;
 
             if (!RunManager.Instance.IsInProgress)
             {
                 return true;
             }
 
-            if (NMapScreen.Instance?.IsTraveling == true) return false;
+            var mapScreen = NMapScreen.Instance;
+            if (IsValid(mapScreen) && mapScreen.IsTraveling) return false;
 
             var executor = RunManager.Instance.ActionExecutor;
             var queueSet = RunManager.Instance.ActionQueueSet;
 
+            var overlayStack = NOverlayStack.Instance;
+            var overlayCount = IsValid(overlayStack) ? overlayStack.ScreenCount : 0;
+            var modalContainer = NModalContainer.Instance;
+            var openModal = IsValid(modalContainer) ? modalContainer.OpenModal as GodotObject : null;
+            var playerHand = NPlayerHand.Instance;
+
             // When a card/potion pauses for player choice (GatheringPlayerChoice), ActionQueueSet.IsEmpty
             // stays false while ActionExecutor.IsRunning becomes false and an overlay/modal/hand-selection is active.
             var hasInteractivePrompt =
-                (NOverlayStack.Instance?.ScreenCount ?? 0) > 0 ||
-                NModalContainer.Instance?.OpenModal is not null ||
-                (NPlayerHand.Instance?.IsInCardSelection ?? false);
+                overlayCount > 0 ||
+                IsValid(openModal) ||
+                (IsValid(playerHand) && playerHand.IsInCardSelection);
 
             if (hasInteractivePrompt)
             {
@@ -199,7 +238,7 @@ public sealed class StateReader
                 var cs = cm.DebugOnlyGetState();
                 if (cs is not null && cs.CurrentSide != CombatSide.Player) return false;
                 if (me?.PlayerCombatState is not null && me.PlayerCombatState.Phase != PlayerTurnPhase.Play) return false;
-                if (NPlayerHand.Instance?.InCardPlay == true) return false;
+                if (IsValid(playerHand) && playerHand.InCardPlay) return false;
             }
             else
             {
@@ -208,9 +247,9 @@ public sealed class StateReader
                 // enables map travel). Keep is_idle = false so wait_for_idle cleanly awaits NRewardsScreen!
                 var currentRunState = RunManager.Instance.DebugOnlyGetState();
                 if (currentRunState?.CurrentRoom is CombatRoom &&
-                    (NOverlayStack.Instance?.ScreenCount ?? 0) == 0 &&
-                    NMapScreen.Instance?.IsOpen != true &&
-                    !(NMapScreen.Instance?.IsTravelEnabled ?? false))
+                    overlayCount == 0 &&
+                    !(IsValid(mapScreen) && mapScreen.IsOpen) &&
+                    !(IsValid(mapScreen) && mapScreen.IsTravelEnabled))
                 {
                     return false;
                 }
@@ -229,19 +268,19 @@ public sealed class StateReader
         try
         {
             var ngame = NGame.Instance;
-            if (ngame is null || !GodotObject.IsInstanceValid(ngame) ||
+            if (!IsValid(ngame) ||
                 ngame.GameStartupComplete is not { IsCompleted: true } ||
-                ngame.LogoAnimation is not null)
+                IsValid(ngame.LogoAnimation))
             {
-                return ("booting", SafeNodePath(ngame?.RootSceneContainer?.CurrentScene));
+                return ("booting", SafeNodePath(IsValid(ngame) ? ngame.RootSceneContainer?.CurrentScene : null));
             }
 
             var currentScenePath = SafeNodePath(ngame.RootSceneContainer?.CurrentScene);
 
-            if (ngame.MainMenu is not null && GodotObject.IsInstanceValid(ngame.MainMenu))
+            if (IsValid(ngame.MainMenu))
             {
                 var charSelect = ngame.MainMenu.GetNodeOrNull<Control>("Submenus/CharacterSelectScreen");
-                if (charSelect is not null && GodotObject.IsInstanceValid(charSelect) && charSelect.Visible)
+                if (IsValid(charSelect) && charSelect.Visible)
                 {
                     return ("character_select", SafeNodePath(charSelect));
                 }
@@ -249,26 +288,38 @@ public sealed class StateReader
                 return ("main_menu", SafeNodePath(ngame.MainMenu));
             }
 
-            if (NModalContainer.Instance?.OpenModal is Node modalNode && GodotObject.IsInstanceValid(modalNode))
+            var modalContainer = NModalContainer.Instance;
+            if (IsValid(modalContainer) && modalContainer.OpenModal is Node modalNode && IsValid(modalNode))
             {
                 return ("overlay", SafeNodePath(modalNode));
             }
 
-            if (NCapstoneContainer.Instance?.InUse == true)
+            var capstone = NCapstoneContainer.Instance;
+            if (IsValid(capstone) && capstone.InUse)
             {
-                var capNode = NCapstoneContainer.Instance.CurrentCapstoneScreen as Node;
-                return ("overlay", SafeNodePath(capNode) is { Length: > 0 } cp ? cp : currentScenePath);
+                var capScreen = capstone.CurrentCapstoneScreen;
+                if (capScreen is Node capNode && IsValid(capNode))
+                {
+                    return ("overlay", SafeNodePath(capNode) is { Length: > 0 } cp ? cp : currentScenePath);
+                }
+
+                if (capScreen is not null && capScreen is not GodotObject)
+                {
+                    return ("overlay", currentScenePath);
+                }
             }
 
             // STS2's NOverlayStack sets StackIsCovered = true whenever NMapScreen.IsOpen == true
             // (hiding any pushed overlay behind the map), so NMapScreen MUST precede NOverlayStack!
-            if (NMapScreen.Instance is { IsOpen: true } mapScreen && GodotObject.IsInstanceValid(mapScreen))
+            var mapScreen = NMapScreen.Instance;
+            if (IsValid(mapScreen) && mapScreen.IsOpen)
             {
                 return ("map", SafeNodePath(mapScreen));
             }
 
-            var topOverlay = NOverlayStack.Instance?.Peek();
-            if (topOverlay is not null)
+            var overlayStack = NOverlayStack.Instance;
+            var topOverlay = IsValid(overlayStack) ? overlayStack.Peek() : null;
+            if (topOverlay is not null && (topOverlay is not GodotObject topObj || IsValid(topObj)))
             {
                 var overlayPath = SafeNodePath(topOverlay as Node);
                 switch (topOverlay)
@@ -289,48 +340,51 @@ public sealed class StateReader
                 }
             }
 
-            if (NPlayerHand.Instance?.IsInCardSelection == true)
+            var playerHand = NPlayerHand.Instance;
+            if (IsValid(playerHand) && playerHand.IsInCardSelection)
             {
-                return ("overlay", SafeNodePath(NPlayerHand.Instance));
+                return ("overlay", SafeNodePath(playerHand));
             }
 
             if (RunManager.Instance.IsInProgress)
             {
+                var nrun = NRun.Instance;
+                var validRun = IsValid(nrun) ? nrun : null;
                 var rs = RunManager.Instance.DebugOnlyGetState();
                 if (CombatManager.Instance.IsInProgress)
                 {
-                    return ("combat", SafeNodePath(NRun.Instance?.CombatRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("combat", SafeNodePath(validRun?.CombatRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
                 var roomType = rs?.CurrentRoom?.RoomType;
                 if (roomType is RoomType.Monster or RoomType.Elite or RoomType.Boss)
                 {
-                    return ("combat", SafeNodePath(NRun.Instance?.CombatRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("combat", SafeNodePath(validRun?.CombatRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
-                if (roomType == RoomType.Event || NRun.Instance?.EventRoom is not null)
+                if (roomType == RoomType.Event || IsValid(validRun?.EventRoom))
                 {
-                    return ("event", SafeNodePath(NRun.Instance?.EventRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("event", SafeNodePath(validRun?.EventRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
-                if (roomType == RoomType.Shop || NRun.Instance?.MerchantRoom is not null)
+                if (roomType == RoomType.Shop || IsValid(validRun?.MerchantRoom))
                 {
-                    return ("shop", SafeNodePath(NRun.Instance?.MerchantRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("shop", SafeNodePath(validRun?.MerchantRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
-                if (roomType == RoomType.RestSite || NRun.Instance?.RestSiteRoom is not null)
+                if (roomType == RoomType.RestSite || IsValid(validRun?.RestSiteRoom))
                 {
-                    return ("rest_site", SafeNodePath(NRun.Instance?.RestSiteRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("rest_site", SafeNodePath(validRun?.RestSiteRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
-                if (roomType == RoomType.Treasure || NRun.Instance?.TreasureRoom is not null)
+                if (roomType == RoomType.Treasure || IsValid(validRun?.TreasureRoom))
                 {
-                    return ("treasure", SafeNodePath(NRun.Instance?.TreasureRoom) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("treasure", SafeNodePath(validRun?.TreasureRoom) is { Length: > 0 } p ? p : currentScenePath);
                 }
 
                 if (roomType == RoomType.Map)
                 {
-                    return ("map", SafeNodePath(NMapScreen.Instance) is { Length: > 0 } p ? p : currentScenePath);
+                    return ("map", SafeNodePath(mapScreen) is { Length: > 0 } p ? p : currentScenePath);
                 }
             }
 
@@ -346,14 +400,22 @@ public sealed class StateReader
     {
         var normalizedDetail = NormalizeDetail(detail);
         var ready = GameHelpers.IsGameStartupComplete();
+        if (ready)
+        {
+            _eventRecorder?.EnsureSubscribedOnMainThread();
+        }
+
         var (screen, scenePath) = DetectScreenOnMainThread();
+        _eventRecorder?.RecordScreenTransition(screen);
         var isIdle = IsIdleOnMainThread();
+        var isPaused = SafeIsTreePaused();
         var inRun = ready && SafeRunInProgress();
         var inCombat = inRun && SafeCombatInProgress();
 
         _cachedScreen = screen;
         _cachedReady = ready;
         _cachedIsIdle = isIdle;
+        _cachedIsPaused = isPaused;
         _cachedInRun = inRun;
         _cachedInCombat = inCombat;
 
@@ -456,6 +518,45 @@ public sealed class StateReader
             }
         }
 
+        var playersDto = new List<Dictionary<string, object?>>();
+        var localPlayerIndex = 0;
+        try
+        {
+            localPlayerIndex = rs.GetPlayerSlotIndex(me);
+        }
+        catch { }
+
+        if (rs.Players is not null)
+        {
+            for (var pi = 0; pi < rs.Players.Count; pi++)
+            {
+                var p = rs.Players[pi];
+                var isLocal = LocalContext.IsMe(p);
+                if (isLocal) localPlayerIndex = pi;
+
+                var endedTurn = false;
+                try
+                {
+                    endedTurn = inCombat && CombatManager.Instance.IsPlayerReadyToEndTurn(p);
+                }
+                catch { }
+
+                playersDto.Add(new Dictionary<string, object?>
+                {
+                    ["index"] = pi,
+                    ["character_id"] = p.Character.Id.ToString(),
+                    ["character_name"] = GameHelpers.SafeLoc(p.Character.Title, p.Character.Id.Entry),
+                    ["hp"] = p.Creature.CurrentHp,
+                    ["max_hp"] = p.Creature.MaxHp,
+                    ["block"] = p.Creature.Block,
+                    ["gold"] = p.Gold,
+                    ["is_local"] = isLocal,
+                    ["is_alive"] = p.Creature.IsAlive,
+                    ["ended_turn"] = endedTurn
+                });
+            }
+        }
+
         return new Dictionary<string, object?>
         {
             ["character_id"] = me.Character.Id.ToString(),
@@ -472,6 +573,9 @@ public sealed class StateReader
             ["room_type"] = rs.CurrentRoom is not null ? GameHelpers.ToSnakeCase(rs.CurrentRoom.RoomType.ToString()) : "unassigned",
             ["deck_count"] = me.Deck.Cards.Count,
             ["max_potion_slots"] = me.PotionSlots.Count,
+            ["is_multiplayer"] = (rs.Players?.Count ?? 1) > 1,
+            ["local_player_index"] = localPlayerIndex,
+            ["players"] = playersDto,
             ["relics"] = relics,
             ["potions"] = potions,
             ["deck"] = deck
@@ -944,10 +1048,11 @@ public sealed class StateReader
             ? new Dictionary<string, int> { ["col"] = cc.col, ["row"] = cc.row }
             : null;
 
+        var mapScreen = NMapScreen.Instance;
         return new Dictionary<string, object?>
         {
             ["current_coord"] = currentCoord,
-            ["is_open"] = NMapScreen.Instance?.IsOpen ?? false,
+            ["is_open"] = IsValid(mapScreen) && mapScreen.IsOpen,
             ["available_nodes"] = availableDtos,
             ["nodes"] = allNodes
         };
@@ -958,13 +1063,14 @@ public sealed class StateReader
         var points = new List<MapPoint>();
         if (rs.Map is null) return points;
 
-        if (NMapScreen.Instance?.IsDebugTravelEnabled == true)
+        var mapScreen = NMapScreen.Instance;
+        if (IsValid(mapScreen) && mapScreen.IsDebugTravelEnabled)
         {
             points.AddRange(rs.Map.GetAllMapPoints());
             return points.OrderBy(p => p.coord.row).ThenBy(p => p.coord.col).ToList();
         }
 
-        if (NMapScreen.Instance is { IsOpen: true } mapScreen && GodotObject.IsInstanceValid(mapScreen))
+        if (IsValid(mapScreen) && mapScreen.IsOpen)
         {
             var enabledUiPoints = GameHelpers.FindAll<NMapPoint>(mapScreen)
                 .Where(mp => mp.IsEnabled && mp.Point is not null)
@@ -997,7 +1103,7 @@ public sealed class StateReader
     }
 
     // -----------------------------------------------------------------------
-    // Overlay / Interactive Screen builder (v1.1)
+    // Overlay / Interactive Screen builder (v1.2)
     // -----------------------------------------------------------------------
 
     private static Dictionary<string, object?>? BuildOverlayDto(
@@ -1007,7 +1113,8 @@ public sealed class StateReader
         string detail)
     {
         // 1. Modal popup
-        if (NModalContainer.Instance?.OpenModal is Node modalNode && GodotObject.IsInstanceValid(modalNode))
+        var modalContainer = NModalContainer.Instance;
+        if (IsValid(modalContainer) && modalContainer.OpenModal is Node modalNode && IsValid(modalNode))
         {
             var buttons = GameHelpers.FindAll<NClickableControl>(modalNode)
                 .Where(b => b.IsVisibleInTree() && b.IsEnabled)
@@ -1024,7 +1131,8 @@ public sealed class StateReader
         }
 
         // 2. Capstone screen (e.g. pause menu)
-        if (NCapstoneContainer.Instance?.InUse == true && NCapstoneContainer.Instance.CurrentCapstoneScreen is Node capNode)
+        var capstone = NCapstoneContainer.Instance;
+        if (IsValid(capstone) && capstone.InUse && capstone.CurrentCapstoneScreen is Node capNode && IsValid(capNode))
         {
             var buttons = GameHelpers.FindAll<NClickableControl>(capNode)
                 .Where(b => b.IsVisibleInTree() && b.IsEnabled)
@@ -1037,27 +1145,31 @@ public sealed class StateReader
                 opts.Add(MakeOption(i, buttons[i].Name.ToString(), label, string.Empty, "capstone_button", null, true));
             }
 
-            var hasBack = GameHelpers.FindFirst<NBackButton>(capNode) is { IsEnabled: true };
+            var backBtn = GameHelpers.FindFirst<NBackButton>(capNode);
+            var hasBack = IsValid(backBtn) && backBtn.IsEnabled;
             return MakeOverlay("capstone", capNode.GetType().Name, string.Empty, 0, 1, hasBack, false, opts, canCancel: hasBack);
         }
 
         // 2b. Map screen covers NOverlayStack (StackIsCovered == true when IsOpen)
-        if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
+        var openMap = NMapScreen.Instance;
+        if (IsValid(openMap) && openMap.IsOpen)
         {
             return null;
         }
 
         // 3. Overlay stack screens
-        var topOverlay = NOverlayStack.Instance?.Peek();
-        if (topOverlay is not null)
+        var overlayStack = NOverlayStack.Instance;
+        var topOverlay = IsValid(overlayStack) ? overlayStack.Peek() : null;
+        if (topOverlay is not null && (topOverlay is not GodotObject topObj || IsValid(topObj)))
         {
             return BuildOverlayFromStackScreen(topOverlay, detail);
         }
 
         // 4. In-combat hand card selection (not on NOverlayStack!)
-        if (NPlayerHand.Instance?.IsInCardSelection == true)
+        var playerHand = NPlayerHand.Instance;
+        if (IsValid(playerHand) && playerHand.IsInCardSelection)
         {
-            return BuildHandSelectOverlay(NPlayerHand.Instance, detail);
+            return BuildHandSelectOverlay(playerHand, detail);
         }
 
         // 5. Room-level interactive choices (Event, RestSite, Shop, Treasure)
@@ -1077,6 +1189,7 @@ public sealed class StateReader
         var opts = new List<Dictionary<string, object?>>();
         for (var i = 0; i < holders.Count; i++)
         {
+            if (!IsValid(holders[i])) continue;
             var card = holders[i].CardModel;
             if (card is null) continue;
             opts.Add(MakeOption(
@@ -1105,18 +1218,28 @@ public sealed class StateReader
         var selectedCount = (HandSelectedCardsField?.GetValue(hand) as ICollection<CardModel>)?.Count ?? 0;
         var confirmBtn = HandSelectConfirmButtonField?.GetValue(hand) as NConfirmButton;
 
-        return MakeOverlay(
+        var effectivePrompt = selectedCount > 0
+            ? (string.IsNullOrWhiteSpace(prompt)
+                ? $"Selected {selectedCount} card(s)."
+                : $"{prompt} (selected: {selectedCount})")
+            : prompt;
+
+        // NPlayerHand removes selected cards from ActiveHolders, so remaining options are unselected.
+        // Return selected_indices: [] to avoid pointing at unselected or out-of-bounds options, and report selected_count separately.
+        var overlay = MakeOverlay(
             "hand_select",
             "Select Card(s) from Hand",
-            prompt,
+            effectivePrompt,
             minSelect: minSelect,
             maxSelect: maxSelect,
             canSkip: canCancel || minSelect == 0,
-            canProceed: confirmBtn?.IsEnabled ?? false,
+            canProceed: IsValid(confirmBtn) && confirmBtn.IsEnabled,
             options: opts,
-            selectedIndices: Enumerable.Range(0, selectedCount).ToList(),
+            selectedIndices: [],
             requireConfirmation: true, // NPlayerHand NEVER auto-completes; confirm button is always required
             canCancel: canCancel);
+        overlay["selected_count"] = selectedCount;
+        return overlay;
     }
 
     private static Dictionary<string, object?> BuildOverlayFromStackScreen(IOverlayScreen screen, string detail)
@@ -1153,14 +1276,14 @@ public sealed class StateReader
                     "Claim rewards or proceed.",
                     0, 1,
                     canSkip: false,
-                    canProceed: proceedBtn is { IsEnabled: true },
+                    canProceed: IsValid(proceedBtn) && proceedBtn.IsEnabled,
                     options: opts);
             }
 
             case NCardRewardSelectionScreen cardRewardScreen:
             {
                 var cardRow = CardRewardCardRowField?.GetValue(cardRewardScreen) as Node;
-                var holders = (cardRow is not null
+                var holders = (IsValid(cardRow)
                         ? GameHelpers.FindAll<NCardHolder>(cardRow)
                         : GameHelpers.FindAll<NCardHolder>(cardRewardScreen))
                     .Where(h => h.CardModel is not null && h.IsVisibleInTree())
@@ -1189,10 +1312,10 @@ public sealed class StateReader
 
                 var extraOptions = CardRewardExtraOptionsField?.GetValue(cardRewardScreen) as IReadOnlyList<CardRewardAlternative>;
                 var altContainer = CardRewardAltContainerField?.GetValue(cardRewardScreen) as Node;
-                var altButtons = (altContainer is not null
+                var altButtons = (IsValid(altContainer)
                         ? altContainer.GetChildren().OfType<NCardRewardAlternativeButton>()
                         : GameHelpers.FindAll<NCardRewardAlternativeButton>(cardRewardScreen))
-                    .Where(b => b.IsVisibleInTree())
+                    .Where(b => IsValid(b) && b.IsVisibleInTree())
                     .ToList();
 
                 var alternatives = new List<Dictionary<string, object?>>();
@@ -1274,7 +1397,7 @@ public sealed class StateReader
                     "Choose a Card",
                     string.Empty,
                     1, 1,
-                    canSkip: canSkipField || (skipBtn?.IsEnabled ?? false),
+                    canSkip: canSkipField || (IsValid(skipBtn) && skipBtn.IsEnabled),
                     canProceed: false,
                     options: opts);
             }
@@ -1303,7 +1426,7 @@ public sealed class StateReader
                 }
 
                 var skipBtn = GameHelpers.FindFirst<NChoiceSelectionSkipButton>(relicScreen);
-                return MakeOverlay("overlay", "Choose a Relic", string.Empty, 1, 1, skipBtn?.IsEnabled ?? false, false, opts);
+                return MakeOverlay("overlay", "Choose a Relic", string.Empty, 1, 1, IsValid(skipBtn) && skipBtn.IsEnabled, false, opts);
             }
 
             case NChooseABundleSelectionScreen bundleScreen:
@@ -1318,7 +1441,7 @@ public sealed class StateReader
                 }
 
                 var confirmBtn = GameHelpers.FindFirst<NConfirmButton>(bundleScreen);
-                return MakeOverlay("overlay", "Choose a Card Bundle", string.Empty, 1, 1, false, confirmBtn?.IsEnabled ?? false, opts);
+                return MakeOverlay("overlay", "Choose a Card Bundle", string.Empty, 1, 1, false, IsValid(confirmBtn) && confirmBtn.IsEnabled, opts);
             }
 
             case NGameOverScreen gameOverScreen:
@@ -1340,7 +1463,7 @@ public sealed class StateReader
             {
                 var node = screen as Node;
                 var opts = new List<Dictionary<string, object?>>();
-                if (node is not null)
+                if (IsValid(node))
                 {
                     var btns = GameHelpers.FindAll<NClickableControl>(node)
                         .Where(b => b.IsVisibleInTree() && b.IsEnabled)
@@ -1442,8 +1565,9 @@ public sealed class StateReader
 
     private static Dictionary<string, object?>? BuildEventRoomOverlay(string detail)
     {
-        var eventRoom = NRun.Instance?.EventRoom;
-        if (eventRoom is null || !GodotObject.IsInstanceValid(eventRoom)) return null;
+        var nrun = NRun.Instance;
+        var eventRoom = IsValid(nrun) ? nrun.EventRoom : null;
+        if (!IsValid(eventRoom)) return null;
 
         var includeDesc = detail != "summary";
         var optionButtons = GameHelpers.FindAll<NEventOptionButton>(eventRoom)
@@ -1479,8 +1603,8 @@ public sealed class StateReader
         else
         {
             var ancientLayout = GameHelpers.FindFirst<NAncientEventLayout>(eventRoom);
-            var dialogueHitbox = ancientLayout?.GetNodeOrNull<NButton>("%DialogueHitbox");
-            if (dialogueHitbox is not null && dialogueHitbox.IsVisibleInTree())
+            var dialogueHitbox = IsValid(ancientLayout) ? ancientLayout.GetNodeOrNull<NButton>("%DialogueHitbox") : null;
+            if (IsValid(dialogueHitbox) && dialogueHitbox.IsVisibleInTree())
             {
                 overlayType = "dialogue";
                 canProceed = true;
@@ -1488,7 +1612,7 @@ public sealed class StateReader
             }
 
             var proceedBtn = GameHelpers.FindFirst<NProceedButton>(eventRoom);
-            if (proceedBtn is { IsEnabled: true } && proceedBtn.IsVisibleInTree())
+            if (IsValid(proceedBtn) && proceedBtn.IsEnabled && proceedBtn.IsVisibleInTree())
             {
                 canProceed = true;
             }
@@ -1510,8 +1634,9 @@ public sealed class StateReader
 
     private static Dictionary<string, object?>? BuildRestSiteOverlay(string detail)
     {
-        var room = NRun.Instance?.RestSiteRoom;
-        if (room is null || !GodotObject.IsInstanceValid(room)) return null;
+        var nrun = NRun.Instance;
+        var room = IsValid(nrun) ? nrun.RestSiteRoom : null;
+        if (!IsValid(room)) return null;
 
         var includeDesc = detail != "summary";
         var buttons = GameHelpers.FindAll<NRestSiteButton>(room)
@@ -1529,21 +1654,23 @@ public sealed class StateReader
             opts.Add(MakeOption(i, id, label, desc, "rest_option", null, enabled));
         }
 
-        var canProceed = room.ProceedButton is { IsEnabled: true } && room.ProceedButton.IsVisibleInTree();
+        var canProceed = IsValid(room.ProceedButton) && room.ProceedButton.IsEnabled && room.ProceedButton.IsVisibleInTree();
         return MakeOverlay("rest_site", "Rest Site", "Choose a rest site option or proceed.", 0, 1, false, canProceed, opts);
     }
 
     private static Dictionary<string, object?>? BuildShopOverlay(string detail)
     {
-        var room = NRun.Instance?.MerchantRoom;
-        if (room is null || !GodotObject.IsInstanceValid(room)) return null;
+        var nrun = NRun.Instance;
+        var room = IsValid(nrun) ? nrun.MerchantRoom : null;
+        if (!IsValid(room)) return null;
 
         var includeDesc = detail != "summary";
         var opts = new List<Dictionary<string, object?>>();
+        var inventoryValid = IsValid(room.Inventory);
 
-        if (room.Inventory is not null)
+        if (inventoryValid)
         {
-            var slots = room.Inventory.GetAllSlots().Where(s => s.Entry is { IsStocked: true }).ToList();
+            var slots = room.Inventory!.GetAllSlots().Where(s => IsValid(s) && s.Entry is { IsStocked: true }).ToList();
             for (var i = 0; i < slots.Count; i++)
             {
                 var entry = slots[i].Entry!;
@@ -1594,14 +1721,16 @@ public sealed class StateReader
             }
         }
 
-        var canProceed = room.ProceedButton is { IsEnabled: true } || (room.Inventory?.IsOpen ?? false);
+        var canProceed = (IsValid(room.ProceedButton) && room.ProceedButton.IsEnabled) ||
+                         (inventoryValid && room.Inventory!.IsOpen);
         return MakeOverlay("shop", "Merchant", "Purchase items or proceed to leave.", 0, 1, false, canProceed, opts);
     }
 
     private static Dictionary<string, object?>? BuildTreasureOverlay()
     {
-        var room = NRun.Instance?.TreasureRoom;
-        if (room is null || !GodotObject.IsInstanceValid(room)) return null;
+        var nrun = NRun.Instance;
+        var room = IsValid(nrun) ? nrun.TreasureRoom : null;
+        if (!IsValid(room)) return null;
 
         var opts = new List<Dictionary<string, object?>>();
         var relicHolders = GetActiveTreasureRelicHolders(room);
@@ -1625,13 +1754,13 @@ public sealed class StateReader
         {
             var hasOpened = TreasureHasOpenedField?.GetValue(room) is bool b && b;
             var chest = GetTreasureChestButton(room);
-            if (!hasOpened && chest is not null && chest.IsVisibleInTree() && chest.IsEnabled)
+            if (!hasOpened && IsValid(chest) && chest.IsVisibleInTree() && chest.IsEnabled)
             {
                 opts.Add(MakeOption(0, "open_chest", "Open Chest", "Open the treasure chest.", "treasure_chest", null, true));
             }
         }
 
-        var canProceed = room.ProceedButton is { IsEnabled: true } && room.ProceedButton.IsVisibleInTree();
+        var canProceed = IsValid(room.ProceedButton) && room.ProceedButton.IsEnabled && room.ProceedButton.IsVisibleInTree();
         return MakeOverlay("treasure", "Treasure Room", string.Empty, 0, 1, false, canProceed, opts);
     }
 
@@ -1776,7 +1905,8 @@ public sealed class StateReader
                 }
             }
 
-            if (NMapScreen.Instance?.IsOpen == true)
+            var mapScreen = NMapScreen.Instance;
+            if (IsValid(mapScreen) && mapScreen.IsOpen)
             {
                 actions.Add(MakeLegalAction("close_map", "Close Map", new Dictionary<string, object?>()));
             }
@@ -1866,7 +1996,8 @@ public sealed class StateReader
             }
         }
 
-        if (inRun && screen != "map" && !(screen == "combat" && cs is null) && NMapScreen.Instance is { IsOpen: false })
+        var mapForOpen = NMapScreen.Instance;
+        if (inRun && screen != "map" && !(screen == "combat" && cs is null) && IsValid(mapForOpen) && !mapForOpen.IsOpen)
         {
             actions.Add(MakeLegalAction("open_map", "Open Map", new Dictionary<string, object?>()));
         }
@@ -2030,11 +2161,19 @@ public sealed class StateReader
         try { return CombatManager.Instance.IsInProgress; } catch { return false; }
     }
 
+    private static bool SafeIsTreePaused()
+    {
+        try { return BridgeRuntimeNode.GetSceneTreeOnMainThread()?.Paused ?? false; } catch { return false; }
+    }
+
+    private static bool IsValid([NotNullWhen(true)] GodotObject? obj) =>
+        obj is not null && GodotObject.IsInstanceValid(obj);
+
     private static string SafeNodePath(Node? node)
     {
         try
         {
-            return (node is not null && GodotObject.IsInstanceValid(node))
+            return IsValid(node)
                 ? node.GetPath().ToString()
                 : string.Empty;
         }
@@ -2062,18 +2201,19 @@ public sealed class StateReader
         catch { return -1; }
     }
 
-    private static string? ExtractNodeText(Node node)
+    internal static string? ExtractNodeText(Node node)
     {
+        if (!IsValid(node)) return null;
         if (node is Label l && !string.IsNullOrWhiteSpace(l.Text)) return GameHelpers.CleanBbCode(l.Text);
         if (node is RichTextLabel rtl && !string.IsNullOrWhiteSpace(rtl.Text)) return GameHelpers.CleanBbCode(rtl.Text);
         if (node is Button b && !string.IsNullOrWhiteSpace(b.Text)) return GameHelpers.CleanBbCode(b.Text);
 
         var childLabel = GameHelpers.FindFirst<Label>(node);
-        if (childLabel is not null && !string.IsNullOrWhiteSpace(childLabel.Text))
+        if (IsValid(childLabel) && !string.IsNullOrWhiteSpace(childLabel.Text))
             return GameHelpers.CleanBbCode(childLabel.Text);
 
         var childRtl = GameHelpers.FindFirst<RichTextLabel>(node);
-        if (childRtl is not null && !string.IsNullOrWhiteSpace(childRtl.Text))
+        if (IsValid(childRtl) && !string.IsNullOrWhiteSpace(childRtl.Text))
             return GameHelpers.CleanBbCode(childRtl.Text);
 
         if (node is NCardRewardAlternativeButton altBtn)

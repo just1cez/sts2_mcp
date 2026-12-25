@@ -46,7 +46,7 @@ using MegaCrit.Sts2.Core.Saves;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Executes native STS2 game actions on Godot's main thread (protocol v1.1: 15 actions),
+/// Executes native STS2 game actions on Godot's main thread (protocol v1.2: 16 actions),
 /// enforces expected_state_version, handles all 5 grid card-select screens + hand_select +
 /// rooms + overlays cleanly, and waits for ActionQueue / animations to settle.
 /// </summary>
@@ -88,17 +88,23 @@ public sealed class ActionExecutor
     private readonly StateReader _stateReader;
     private readonly StateVersionTracker _versionTracker;
     private readonly LogBuffer _logBuffer;
+    private readonly EventRecorder? _eventRecorder;
+    private readonly SceneInspector? _sceneInspector;
 
     public ActionExecutor(
         MainThreadDispatcher dispatcher,
         StateReader stateReader,
         StateVersionTracker versionTracker,
-        LogBuffer logBuffer)
+        LogBuffer logBuffer,
+        EventRecorder? eventRecorder = null,
+        SceneInspector? sceneInspector = null)
     {
         _dispatcher = dispatcher;
         _stateReader = stateReader;
         _versionTracker = versionTracker;
         _logBuffer = logBuffer;
+        _eventRecorder = eventRecorder;
+        _sceneInspector = sceneInspector;
     }
 
     public async Task<ActResponseDto> ExecuteAsync(ActRequest request, CancellationToken ct)
@@ -156,7 +162,10 @@ public sealed class ActionExecutor
                 var (msg, shouldWaitIdle) = await ExecuteSingleActionAsync(actionName, item.Params, remainingBudget, ct)
                     .ConfigureAwait(false);
 
-                _versionTracker.Bump();
+                if (shouldWaitIdle)
+                {
+                    _versionTracker.Bump();
+                }
 
                 if (request.WaitForIdle && shouldWaitIdle)
                 {
@@ -185,12 +194,32 @@ public sealed class ActionExecutor
                 if (request.StopOnError)
                 {
                     var currentIdle = await SafeCheckIdleAsync(ct).ConfigureAwait(false);
-                    object? errState = returnState == "none"
-                        ? null
-                        : await _dispatcher.RunAsync(() => _stateReader.ReadStateOnMainThread(returnState), 5000, ct)
-                            .ConfigureAwait(false);
+                    var errState = await SafeReadReturnStateAsync(returnState, ct).ConfigureAwait(false);
                     var partial = new ActResponseDto(results, false, currentIdle, errState);
                     throw new BridgeException(bex.StatusCode, bex.ErrorCode, bex.Message, bex.Details, partial, bex);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (TimeoutException tex)
+            {
+                itemSw.Stop();
+                var errDto = new BridgeErrorDto("TIMEOUT", tex.Message);
+                results.Add(new ActionExecutionItemResult(i, actionName, false, tex.Message, itemSw.ElapsedMilliseconds, errDto));
+
+                if (items.Count == 1)
+                {
+                    throw BridgeException.Timeout(tex.Message, new { action = actionName });
+                }
+
+                if (request.StopOnError)
+                {
+                    var currentIdle = await SafeCheckIdleAsync(ct).ConfigureAwait(false);
+                    var errState = await SafeReadReturnStateAsync(returnState, ct).ConfigureAwait(false);
+                    var partial = new ActResponseDto(results, false, currentIdle, errState);
+                    throw new BridgeException(504, "TIMEOUT", tex.Message, new { index = i, action = actionName }, partial, tex);
                 }
             }
             catch (Exception ex)
@@ -209,7 +238,8 @@ public sealed class ActionExecutor
                 if (request.StopOnError)
                 {
                     var currentIdle = await SafeCheckIdleAsync(ct).ConfigureAwait(false);
-                    var partial = new ActResponseDto(results, false, currentIdle, null);
+                    var errState = await SafeReadReturnStateAsync(returnState, ct).ConfigureAwait(false);
+                    var partial = new ActResponseDto(results, false, currentIdle, errState);
                     throw BridgeException.ActionFailed($"Batch stopped at action #{i} ('{actionName}'): {ex.Message}",
                         new { index = i, action = actionName }, partial, ex);
                 }
@@ -272,6 +302,20 @@ public sealed class ActionExecutor
         }
     }
 
+    private async Task<object?> SafeReadReturnStateAsync(string returnState, CancellationToken ct)
+    {
+        if (returnState == "none") return null;
+        try
+        {
+            return await _dispatcher.RunAsync(() => _stateReader.ReadStateOnMainThread(returnState), 5000, ct)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task<(string Message, bool ShouldWaitIdle)> ExecuteSingleActionAsync(
         string action,
         Dictionary<string, JsonElement>? p,
@@ -287,11 +331,14 @@ public sealed class ActionExecutor
                 return (settled ? "Game is idle." : $"Timed out waiting for idle after {waitTimeout}ms.", false);
             }
 
+            case "wait_for":
+                return (await ExecuteWaitForAsync(p, timeoutMs, ct).ConfigureAwait(false), false);
+
             case "start_run":
                 return (await ExecuteStartRunAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
 
             case "abandon_run":
-                return (await ExecuteAbandonRunAsync(timeoutMs, ct).ConfigureAwait(false), true);
+                return (await ExecuteAbandonRunAsync(p, timeoutMs, ct).ConfigureAwait(false), true);
 
             case "continue_run":
                 return (await ExecuteContinueRunAsync(timeoutMs, ct).ConfigureAwait(false), true);
@@ -331,8 +378,216 @@ public sealed class ActionExecutor
 
             default:
                 throw BridgeException.InvalidArgument(
-                    $"Unknown action '{action}'. Supported: start_run, abandon_run, continue_run, play_card, use_potion, discard_potion, end_turn, choose_option, choose_cards, proceed, skip, map_move, open_map, close_map, wait_idle.");
+                    $"Unknown action '{action}'. Supported: start_run, abandon_run, continue_run, play_card, use_potion, discard_potion, end_turn, choose_option, choose_cards, proceed, skip, map_move, open_map, close_map, wait_idle, wait_for.");
         }
+    }
+
+    private async Task<string> ExecuteWaitForAsync(Dictionary<string, JsonElement>? p, int defaultTimeoutMs, CancellationToken ct)
+    {
+        var wantScreen = ParamHelpers.GetString(p, "screen")?.Trim();
+        var wantOverlayType = ParamHelpers.GetString(p, "overlay_type")?.Trim();
+        var wantInCombat = ParamHelpers.GetBool(p, "in_combat");
+        var wantRoundGte = ParamHelpers.GetInt(p, "round_gte");
+        var wantStateVersionGt = ParamHelpers.GetLong(p, "state_version_gt");
+        var wantIsIdle = ParamHelpers.GetBool(p, "is_idle");
+        var wantLogContains = ParamHelpers.GetString(p, "log_contains");
+        var wantEventKind = ParamHelpers.GetString(p, "event_kind")?.Trim();
+        var wantNodePath = ParamHelpers.GetString(p, "node_path")?.Trim();
+        var explicitSinceSeq = ParamHelpers.GetLong(p, "since_seq");
+        var fresh = ParamHelpers.GetBool(p, "fresh") ?? false;
+
+        var hasPredicate =
+            !string.IsNullOrWhiteSpace(wantScreen) ||
+            !string.IsNullOrWhiteSpace(wantOverlayType) ||
+            wantInCombat.HasValue ||
+            wantRoundGte.HasValue ||
+            wantStateVersionGt.HasValue ||
+            wantIsIdle.HasValue ||
+            !string.IsNullOrWhiteSpace(wantLogContains) ||
+            !string.IsNullOrWhiteSpace(wantEventKind) ||
+            !string.IsNullOrWhiteSpace(wantNodePath);
+
+        if (!hasPredicate)
+        {
+            throw BridgeException.InvalidArgument(
+                "wait_for requires at least one predicate (screen, overlay_type, in_combat, round_gte, state_version_gt, is_idle, log_contains, event_kind, node_path).");
+        }
+
+        var pollMs = Math.Clamp(ParamHelpers.GetInt(p, "poll_interval_ms") ?? 50, 20, 1000);
+        var waitTimeoutMs = Math.Clamp(ParamHelpers.GetInt(p, "timeout_ms") ?? defaultTimeoutMs, 100, 60000);
+        var sw = Stopwatch.StartNew();
+
+        if (!string.IsNullOrWhiteSpace(wantEventKind) && _eventRecorder is { IsSubscribed: false })
+        {
+            try
+            {
+                await _dispatcher.RunAsync(
+                    () => _eventRecorder.EnsureSubscribedOnMainThread(),
+                    Math.Min(2000, waitTimeoutMs),
+                    ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Will retry inside the poll loop once startup finishes
+            }
+        }
+
+        long eventSinceSeq;
+        long logSinceSeq;
+        if (explicitSinceSeq.HasValue)
+        {
+            eventSinceSeq = Math.Max(0, explicitSinceSeq.Value);
+            logSinceSeq = Math.Max(0, explicitSinceSeq.Value);
+        }
+        else if (fresh)
+        {
+            eventSinceSeq = _eventRecorder?.LatestSeq ?? 0;
+            logSinceSeq = _logBuffer.LatestSeq;
+        }
+        else
+        {
+            eventSinceSeq = 0;
+            logSinceSeq = 0;
+        }
+
+        List<string> lastFailed = [];
+        Dictionary<string, object?> lastObserved = new();
+
+        while (!ct.IsCancellationRequested)
+        {
+            var snapshot = await _dispatcher.RunAsync(() =>
+            {
+                if (!string.IsNullOrWhiteSpace(wantEventKind))
+                {
+                    _eventRecorder?.EnsureSubscribedOnMainThread();
+                }
+
+                var (screen, _) = _stateReader.DetectScreenOnMainThread();
+                var inCombat = GameHelpers.IsGameStartupComplete() && CombatManager.Instance.IsInProgress;
+                var round = inCombat ? CombatManager.Instance.DebugOnlyGetState()?.RoundNumber : null;
+                var isIdle = _stateReader.IsIdleOnMainThread();
+                var overlayType = !string.IsNullOrWhiteSpace(wantOverlayType)
+                    ? _stateReader.ReadActiveOverlayTypeOnMainThread()
+                    : null;
+
+                bool? nodeExists = null;
+                if (!string.IsNullOrWhiteSpace(wantNodePath))
+                {
+                    var root = _sceneInspector?.GetRootNode() ?? BridgeRuntimeNode.GetSceneTreeOnMainThread()?.Root;
+                    if (root is not null)
+                    {
+                        var rel = wantNodePath.StartsWith("/root/", StringComparison.Ordinal)
+                            ? wantNodePath.Substring("/root/".Length)
+                            : wantNodePath;
+                        var found = wantNodePath is "/root" or "/" ? root : root.GetNodeOrNull(rel);
+                        nodeExists = found is not null && GodotObject.IsInstanceValid(found);
+                    }
+                    else
+                    {
+                        nodeExists = false;
+                    }
+                }
+
+                return (screen, overlayType, inCombat, round, isIdle, nodeExists);
+            }, Math.Min(3000, waitTimeoutMs), ct).ConfigureAwait(false);
+
+            var currentVersion = _versionTracker.Current;
+            var failed = new List<string>();
+
+            if (!string.IsNullOrWhiteSpace(wantScreen) &&
+                !string.Equals(snapshot.screen, wantScreen, StringComparison.OrdinalIgnoreCase))
+            {
+                failed.Add($"screen (expected '{wantScreen}', got '{snapshot.screen}')");
+            }
+
+            if (!string.IsNullOrWhiteSpace(wantOverlayType) &&
+                !string.Equals(snapshot.overlayType ?? "none", wantOverlayType, StringComparison.OrdinalIgnoreCase))
+            {
+                failed.Add($"overlay_type (expected '{wantOverlayType}', got '{snapshot.overlayType ?? "none"}')");
+            }
+
+            if (wantInCombat.HasValue && snapshot.inCombat != wantInCombat.Value)
+            {
+                failed.Add($"in_combat (expected {wantInCombat.Value}, got {snapshot.inCombat})");
+            }
+
+            if (wantRoundGte.HasValue && (!snapshot.round.HasValue || snapshot.round.Value < wantRoundGte.Value))
+            {
+                failed.Add($"round_gte (expected >= {wantRoundGte.Value}, got {snapshot.round?.ToString() ?? "null"})");
+            }
+
+            if (wantStateVersionGt.HasValue && currentVersion <= wantStateVersionGt.Value)
+            {
+                failed.Add($"state_version_gt (expected > {wantStateVersionGt.Value}, got {currentVersion})");
+            }
+
+            if (wantIsIdle.HasValue && snapshot.isIdle != wantIsIdle.Value)
+            {
+                failed.Add($"is_idle (expected {wantIsIdle.Value}, got {snapshot.isIdle})");
+            }
+
+            bool? logMatched = null;
+            if (!string.IsNullOrWhiteSpace(wantLogContains))
+            {
+                var logHits = _logBuffer.Query(sinceSeq: logSinceSeq, limit: 1, containsText: wantLogContains);
+                logMatched = logHits.Entries.Count > 0;
+                if (!logMatched.Value)
+                {
+                    failed.Add($"log_contains ('{wantLogContains}' not found)");
+                }
+            }
+
+            bool? eventMatched = null;
+            if (!string.IsNullOrWhiteSpace(wantEventKind))
+            {
+                eventMatched = _eventRecorder?.HasEventMatching(sinceSeq: eventSinceSeq, wantEventKind) ?? false;
+                if (!eventMatched.Value)
+                {
+                    failed.Add($"event_kind ('{wantEventKind}' not observed)");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(wantNodePath) && snapshot.nodeExists != true)
+            {
+                failed.Add($"node_path ('{wantNodePath}' not found)");
+            }
+
+            lastFailed = failed;
+            lastObserved = new Dictionary<string, object?>
+            {
+                ["screen"] = snapshot.screen,
+                ["overlay_type"] = snapshot.overlayType,
+                ["in_combat"] = snapshot.inCombat,
+                ["round"] = snapshot.round,
+                ["state_version"] = currentVersion,
+                ["is_idle"] = snapshot.isIdle,
+                ["log_matched"] = logMatched,
+                ["event_matched"] = eventMatched,
+                ["node_exists"] = snapshot.nodeExists
+            };
+
+            if (failed.Count == 0)
+            {
+                return $"wait_for predicates satisfied in {sw.ElapsedMilliseconds}ms.";
+            }
+
+            var remaining = waitTimeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0)
+            {
+                break;
+            }
+
+            await Task.Delay(Math.Min(pollMs, remaining), ct).ConfigureAwait(false);
+        }
+
+        throw BridgeException.Timeout(
+            $"wait_for timed out after {waitTimeoutMs}ms ({lastFailed.Count} predicate(s) unsatisfied).",
+            new
+            {
+                elapsed_ms = sw.ElapsedMilliseconds,
+                failed_predicates = lastFailed,
+                last_observed = lastObserved
+            });
     }
 
     // -----------------------------------------------------------------------
@@ -420,8 +675,10 @@ public sealed class ActionExecutor
         return $"Started new singleplayer run as {character.Id} (seed={seedStr}, ascension={ascension}, should_save={shouldSave}).";
     }
 
-    private async Task<string> ExecuteAbandonRunAsync(int timeoutMs, CancellationToken ct)
+    private async Task<string> ExecuteAbandonRunAsync(Dictionary<string, JsonElement>? p, int timeoutMs, CancellationToken ct)
     {
+        var deleteSave = ParamHelpers.GetBool(p, "delete_save") ?? false;
+
         var task = await _dispatcher.RunAsync<Task<string>>(() =>
         {
             GameHelpers.EnsureGameStartupComplete();
@@ -438,6 +695,12 @@ public sealed class ActionExecutor
                 if (!SaveManager.Instance.HasRunSave)
                 {
                     throw BridgeException.IllegalAction("No active or saved run to abandon.");
+                }
+
+                if (!deleteSave)
+                {
+                    throw BridgeException.IllegalAction(
+                        "No active run is in progress, and abandoning from the main menu would permanently delete the saved run. Pass params.delete_save=true to confirm.");
                 }
 
                 ngame.MainMenu.AbandonRun();
@@ -722,7 +985,7 @@ public sealed class ActionExecutor
     }
 
     // -----------------------------------------------------------------------
-    // Overlay / Room / Map actions (v1.1 hardened)
+    // Overlay / Room / Map actions (v1.2 hardened)
     // -----------------------------------------------------------------------
 
     private async Task<string> ExecuteChooseOptionAsync(Dictionary<string, JsonElement>? p, int timeoutMs, CancellationToken ct)
@@ -741,25 +1004,40 @@ public sealed class ActionExecutor
             GameHelpers.EnsureGameStartupComplete();
 
             // 1. Modal popup
-            if (NModalContainer.Instance?.OpenModal is Node modalNode && GodotObject.IsInstanceValid(modalNode))
+            var modalContainer = NModalContainer.Instance;
+            if (modalContainer is not null && GodotObject.IsInstanceValid(modalContainer) &&
+                modalContainer.OpenModal is Node modalNode && GodotObject.IsInstanceValid(modalNode))
             {
                 var btns = GameHelpers.FindAll<NClickableControl>(modalNode)
                     .Where(b => b.IsVisibleInTree() && b.IsEnabled)
                     .ToList();
-                var chosen = PickOption(btns, index, id, label, b => b.Name.ToString(), b => b.Name.ToString());
+                var chosen = PickOption(btns, index, id, label,
+                    b => b.Name.ToString(),
+                    b => StateReader.ExtractNodeText(b) ?? b.Name.ToString());
                 chosen.ForceClick();
                 return Task.FromResult($"Clicked modal button '{chosen.Name}'.");
             }
 
             // 2. Capstone screen
-            if (NCapstoneContainer.Instance?.InUse == true && NCapstoneContainer.Instance.CurrentCapstoneScreen is Node capNode)
+            var capstone = NCapstoneContainer.Instance;
+            if (capstone is not null && GodotObject.IsInstanceValid(capstone) &&
+                capstone.InUse && capstone.CurrentCapstoneScreen is Node capNode && GodotObject.IsInstanceValid(capNode))
             {
                 var btns = GameHelpers.FindAll<NClickableControl>(capNode)
                     .Where(b => b.IsVisibleInTree() && b.IsEnabled)
                     .ToList();
-                var chosen = PickOption(btns, index, id, label, b => b.Name.ToString(), b => b.Name.ToString());
+                var chosen = PickOption(btns, index, id, label,
+                    b => b.Name.ToString(),
+                    b => StateReader.ExtractNodeText(b) ?? b.Name.ToString());
                 chosen.ForceClick();
                 return Task.FromResult($"Clicked capstone button '{chosen.Name}'.");
+            }
+
+            // 2b. Map screen covers overlays and room controls (StackIsCovered == true)
+            if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot choose_option while the map screen is open and covering overlays/rooms. Call close_map or map_move first.");
             }
 
             // 3. Overlay stack screens
@@ -927,6 +1205,11 @@ public sealed class ActionExecutor
             var shopRoom = NRun.Instance?.MerchantRoom;
             if (shopRoom is not null && GodotObject.IsInstanceValid(shopRoom))
             {
+                if (shopRoom.Inventory is null || !GodotObject.IsInstanceValid(shopRoom.Inventory))
+                {
+                    throw BridgeException.IllegalAction("Merchant inventory is not available.");
+                }
+
                 if (!shopRoom.Inventory.IsOpen)
                 {
                     shopRoom.OpenInventory();
@@ -1057,15 +1340,20 @@ public sealed class ActionExecutor
             ?? throw BridgeException.InvalidArgument("'params.indices' (int[]) is required for choose_cards (unless cancel=true).");
         var confirm = ParamHelpers.GetBool(p, "confirm") ?? true;
 
-        var message = await _dispatcher.RunAsync(() =>
+        var (message, needsConfirm) = await _dispatcher.RunAsync(() =>
         {
             GameHelpers.EnsureGameStartupComplete();
 
+            if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot choose_cards while the map screen is open and covering card selection overlays. Call close_map first.");
+            }
+
             // 1. In-combat hand card selection (not on NOverlayStack!)
             // CRITICAL: Capture NHandCardHolder references UPFRONT because each click removes the holder from ActiveHolders!
-            if (NPlayerHand.Instance?.IsInCardSelection == true)
+            if (NPlayerHand.Instance is { IsInCardSelection: true } hand && GodotObject.IsInstanceValid(hand))
             {
-                var hand = NPlayerHand.Instance;
                 var holders = hand.ActiveHolders.ToList();
                 var chosenHolders = new List<NHandCardHolder>(indices.Count);
                 foreach (var idx in indices)
@@ -1086,7 +1374,7 @@ public sealed class ActionExecutor
                     }
                 }
 
-                return $"Selected {chosenHolders.Count} card(s) from hand.";
+                return ($"Selected {chosenHolders.Count} card(s) from hand.", true);
             }
 
             var topOverlay = NOverlayStack.Instance?.Peek();
@@ -1095,7 +1383,7 @@ public sealed class ActionExecutor
                 throw BridgeException.IllegalAction("No active card selection screen.");
             }
 
-            // 2. Card reward / choose-a-card (single click picks immediately)
+            // 2. Card reward / choose-a-card (single click picks immediately — no confirm step!)
             if (topOverlay is NCardRewardSelectionScreen or NChooseACardSelectionScreen)
             {
                 var node = (Node)topOverlay;
@@ -1125,7 +1413,7 @@ public sealed class ActionExecutor
 
                 var h = holders[idx];
                 h.EmitSignal(NCardHolder.SignalName.Pressed, h);
-                return $"Selected card '{h.CardModel!.Title ?? h.CardModel!.Id.Entry}'.";
+                return ($"Selected card '{h.CardModel!.Title ?? h.CardModel!.Id.Entry}'.", false);
             }
 
             // 3. ALL 5 NCardGridSelectionScreen subclasses (Simple, DeckCard, DeckUpgrade, DeckTransform, DeckEnchant)
@@ -1156,13 +1444,13 @@ public sealed class ActionExecutor
                     }
                 }
 
-                return $"Selected {chosenHolders.Count} card(s) on {gridScreen.GetType().Name}.";
+                return ($"Selected {chosenHolders.Count} card(s) on {gridScreen.GetType().Name}.", true);
             }
 
             throw BridgeException.IllegalAction($"Active overlay '{topOverlay.GetType().Name}' does not support choose_cards.");
         }, timeoutMs, ct).ConfigureAwait(false);
 
-        if (confirm)
+        if (confirm && needsConfirm)
         {
             await Task.Delay(80, ct).ConfigureAwait(false);
             await TryConfirmActiveCardSelectionAsync(timeoutMs, ct).ConfigureAwait(false);
@@ -1174,6 +1462,12 @@ public sealed class ActionExecutor
     private static string ExecuteCancelCardSelectionOnMainThread()
     {
         GameHelpers.EnsureGameStartupComplete();
+
+        if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
+        {
+            throw BridgeException.IllegalAction(
+                "Cannot cancel card selection while the map screen is open and covering overlays. Call close_map first.");
+        }
 
         if (NPlayerHand.Instance?.IsInCardSelection == true)
         {
@@ -1338,11 +1632,17 @@ public sealed class ActionExecutor
         {
             GameHelpers.EnsureGameStartupComplete();
 
-            // 1. Hand selection confirm
-            if (NPlayerHand.Instance?.IsInCardSelection == true)
+            if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
             {
-                var confirmBtn = HandSelectConfirmButtonField?.GetValue(NPlayerHand.Instance) as NConfirmButton;
-                if (confirmBtn is { IsEnabled: true })
+                throw BridgeException.IllegalAction(
+                    "Cannot proceed while the map screen is open and covering overlays/rooms. Call close_map or map_move first.");
+            }
+
+            // 1. Hand selection confirm
+            if (NPlayerHand.Instance is { IsInCardSelection: true } hand && GodotObject.IsInstanceValid(hand))
+            {
+                var confirmBtn = HandSelectConfirmButtonField?.GetValue(hand) as NConfirmButton;
+                if (confirmBtn is not null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.IsEnabled)
                 {
                     confirmBtn.ForceClick();
                     return Task.FromResult("Confirmed hand card selection.");
@@ -1379,18 +1679,18 @@ public sealed class ActionExecutor
             var shopRoom = NRun.Instance?.MerchantRoom;
             if (shopRoom is not null && GodotObject.IsInstanceValid(shopRoom))
             {
-                if (shopRoom.Inventory?.IsOpen == true)
+                if (shopRoom.Inventory is not null && GodotObject.IsInstanceValid(shopRoom.Inventory) && shopRoom.Inventory.IsOpen)
                 {
                     var back = GameHelpers.FindFirst<NBackButton>(shopRoom.Inventory)
                         ?? GameHelpers.FindFirst<NBackButton>(shopRoom);
-                    if (back is { IsEnabled: true })
+                    if (back is not null && GodotObject.IsInstanceValid(back) && back.IsEnabled)
                     {
                         back.ForceClick();
                         return CloseShopAndProceedAsync(shopRoom);
                     }
                 }
 
-                if (shopRoom.ProceedButton is { IsEnabled: true })
+                if (shopRoom.ProceedButton is not null && GodotObject.IsInstanceValid(shopRoom.ProceedButton) && shopRoom.ProceedButton.IsEnabled)
                 {
                     shopRoom.ProceedButton.ForceClick();
                     return Task.FromResult("Left merchant room.");
@@ -1426,13 +1726,15 @@ public sealed class ActionExecutor
             }
 
             // 5. Rest Site & Treasure proceed buttons
-            if (NRun.Instance?.RestSiteRoom?.ProceedButton is { IsEnabled: true } restProceed && restProceed.IsVisibleInTree())
+            var restProceed = NRun.Instance?.RestSiteRoom?.ProceedButton;
+            if (restProceed is not null && GodotObject.IsInstanceValid(restProceed) && restProceed.IsEnabled && restProceed.IsVisibleInTree())
             {
                 restProceed.ForceClick();
                 return Task.FromResult("Left rest site room.");
             }
 
-            if (NRun.Instance?.TreasureRoom?.ProceedButton is { IsEnabled: true } treasProceed && treasProceed.IsVisibleInTree())
+            var treasProceed = NRun.Instance?.TreasureRoom?.ProceedButton;
+            if (treasProceed is not null && GodotObject.IsInstanceValid(treasProceed) && treasProceed.IsEnabled && treasProceed.IsVisibleInTree())
             {
                 treasProceed.ForceClick();
                 return Task.FromResult("Left treasure room.");
@@ -1457,7 +1759,10 @@ public sealed class ActionExecutor
         await Task.Delay(120).ConfigureAwait(false);
         return await _dispatcher.RunAsync(() =>
         {
-            if (GodotObject.IsInstanceValid(shopRoom) && shopRoom.ProceedButton is { IsEnabled: true })
+            if (GodotObject.IsInstanceValid(shopRoom) &&
+                shopRoom.ProceedButton is not null &&
+                GodotObject.IsInstanceValid(shopRoom.ProceedButton) &&
+                shopRoom.ProceedButton.IsEnabled)
             {
                 shopRoom.ProceedButton.ForceClick();
                 return "Closed shop inventory and left merchant room.";
@@ -1477,14 +1782,22 @@ public sealed class ActionExecutor
     {
         GameHelpers.EnsureGameStartupComplete();
 
-        if (NCapstoneContainer.Instance?.InUse == true && NCapstoneContainer.Instance.CurrentCapstoneScreen is Node capNode)
+        var capstone = NCapstoneContainer.Instance;
+        if (capstone is not null && GodotObject.IsInstanceValid(capstone) &&
+            capstone.InUse && capstone.CurrentCapstoneScreen is Node capNode && GodotObject.IsInstanceValid(capNode))
         {
             var capBack = GameHelpers.FindFirst<NBackButton>(capNode);
-            if (capBack is { IsEnabled: true })
+            if (capBack is not null && GodotObject.IsInstanceValid(capBack) && capBack.IsEnabled)
             {
                 capBack.ForceClick();
                 return "Closed capstone screen.";
             }
+        }
+
+        if (NMapScreen.Instance is { IsOpen: true } openMap && GodotObject.IsInstanceValid(openMap))
+        {
+            throw BridgeException.IllegalAction(
+                "Cannot skip while the map screen is open and covering overlays. Call close_map first.");
         }
 
         var topOverlay = NOverlayStack.Instance?.Peek();
@@ -1492,30 +1805,35 @@ public sealed class ActionExecutor
         {
             var extraOptions = CardRewardExtraOptionsField?.GetValue(cardRewardScreen) as IReadOnlyList<CardRewardAlternative>;
             var altContainer = CardRewardAltContainerField?.GetValue(cardRewardScreen) as Node;
-            var altBtns = (altContainer is not null
+            var allAltBtns = (altContainer is not null && GodotObject.IsInstanceValid(altContainer)
                     ? altContainer.GetChildren().OfType<NCardRewardAlternativeButton>()
                     : GameHelpers.FindAll<NCardRewardAlternativeButton>(cardRewardScreen))
-                .Where(b => b.IsVisibleInTree() && b.IsEnabled)
+                .Where(b => GodotObject.IsInstanceValid(b))
                 .ToList();
 
-            if (altBtns.Count > 0)
+            if (allAltBtns.Count > 0)
             {
-                // Prefer explicit OptionId == "Skip" alternative button
+                // Pair extraOptions with unfiltered altBtns first before checking visibility/enabled state
                 NCardRewardAlternativeButton? skipBtn = null;
                 if (extraOptions is not null)
                 {
-                    for (var i = 0; i < Math.Min(extraOptions.Count, altBtns.Count); i++)
+                    for (var i = 0; i < Math.Min(extraOptions.Count, allAltBtns.Count); i++)
                     {
-                        if (string.Equals(extraOptions[i].OptionId, "Skip", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(extraOptions[i].OptionId, "Skip", StringComparison.OrdinalIgnoreCase) &&
+                            allAltBtns[i].IsVisibleInTree() && allAltBtns[i].IsEnabled)
                         {
-                            skipBtn = altBtns[i];
+                            skipBtn = allAltBtns[i];
                             break;
                         }
                     }
                 }
 
-                (skipBtn ?? altBtns.Last()).ForceClick();
-                return "Skipped card reward.";
+                skipBtn ??= allAltBtns.LastOrDefault(b => b.IsVisibleInTree() && b.IsEnabled);
+                if (skipBtn is not null)
+                {
+                    skipBtn.ForceClick();
+                    return "Skipped card reward.";
+                }
             }
         }
 

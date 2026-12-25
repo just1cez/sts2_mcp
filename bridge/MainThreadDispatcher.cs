@@ -145,8 +145,9 @@ public sealed class MainThreadDispatcher
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(timeoutMs);
+        var token = cts.Token;
 
-        using var reg = cts.Token.Register(() =>
+        using var reg = token.Register(() =>
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -163,19 +164,23 @@ public sealed class MainThreadDispatcher
         {
             Callable.From(() =>
             {
-                if (_mainThreadId == -1)
-                {
-                    _mainThreadId = System.Environment.CurrentManagedThreadId;
-                }
-
-                if (_shuttingDown || cts.IsCancellationRequested || tcs.Task.IsCompleted)
-                {
-                    tcs.TrySetCanceled();
-                    return;
-                }
-
                 try
                 {
+                    if (tcs.Task.IsCompleted || _shuttingDown || token.IsCancellationRequested)
+                    {
+                        if (!tcs.Task.IsCompleted)
+                        {
+                            tcs.TrySetCanceled();
+                        }
+
+                        return;
+                    }
+
+                    if (_mainThreadId == -1)
+                    {
+                        _mainThreadId = System.Environment.CurrentManagedThreadId;
+                    }
+
                     var result = func();
                     tcs.TrySetResult(result);
                 }

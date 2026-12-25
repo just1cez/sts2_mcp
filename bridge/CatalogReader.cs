@@ -9,7 +9,7 @@ namespace Sts2McpBridge;
 
 /// <summary>
 /// Dynamically queries runtime-registered entities from ModelDb.All (including custom modded entities
-/// registered via BaseLib or native C# mods) and loaded mods from ModManager.
+/// registered via library mods or native C# mods) and loaded mods from ModManager.
 /// MUST be invoked on Godot's main thread.
 /// </summary>
 public sealed class CatalogReader

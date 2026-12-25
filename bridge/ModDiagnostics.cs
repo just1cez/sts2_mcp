@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
+using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Modding;
@@ -10,8 +12,9 @@ using MegaCrit.Sts2.Core.Models;
 namespace Sts2McpBridge;
 
 /// <summary>
-/// Implements GET /mod/diagnose (protocol v1.1):
-/// Audits mod load status, Mod.errors, entity registration counts, and 3-layer localization/SmartFormat integrity.
+/// Implements GET /mod/diagnose (protocol v1.2):
+/// Audits mod load status, Mod.errors, entity registration counts, 3-layer localization/SmartFormat integrity,
+/// and live Harmony patches / multi-mod conflict audit.
 /// MUST be invoked on Godot's main thread.
 /// </summary>
 public sealed class ModDiagnostics
@@ -136,6 +139,9 @@ public sealed class ModDiagnostics
             AuditModelLocalization(model, kind, modId, issues);
         }
 
+        // Audit live Harmony patches and detect multi-mod overlaps (warning-only; does not fail healthy)
+        var (harmonyPatches, harmonyConflictCount) = AuditHarmonyPatches(filter, targetMods);
+
         var healthy = totalLoadErrors == 0 && issues.Count == 0 && allTargetModsLoaded;
         if (filter is not null && targetMods.Count == 0)
         {
@@ -148,15 +154,112 @@ public sealed class ModDiagnostics
             ["healthy"] = healthy,
             ["mods"] = modDtos,
             ["localization_issues"] = issues,
+            ["harmony_patches"] = harmonyPatches,
+            ["harmony_conflict_count"] = harmonyConflictCount,
             ["issue_count"] = issues.Count,
             ["summary"] = new Dictionary<string, object?>
             {
                 ["total_mods_checked"] = modDtos.Count,
                 ["total_entities_checked"] = entitiesChecked,
                 ["load_error_count"] = totalLoadErrors,
-                ["localization_issue_count"] = issues.Count
+                ["localization_issue_count"] = issues.Count,
+                ["harmony_patch_count"] = harmonyPatches.Count,
+                ["harmony_conflict_count"] = harmonyConflictCount
             }
         };
+    }
+
+    private static (List<Dictionary<string, object?>> Patches, int ConflictCount) AuditHarmonyPatches(
+        string? modIdFilter,
+        List<Mod> targetMods)
+    {
+        var results = new List<Dictionary<string, object?>>();
+        var conflictCount = 0;
+
+        try
+        {
+            var targetAssemblies = new HashSet<Assembly>();
+            if (!string.IsNullOrWhiteSpace(modIdFilter))
+            {
+                foreach (var mod in targetMods)
+                {
+                    if (mod.assemblies is null) continue;
+                    foreach (var asm in mod.assemblies)
+                    {
+                        targetAssemblies.Add(asm);
+                    }
+                }
+            }
+
+            foreach (var method in Harmony.GetAllPatchedMethods())
+            {
+                if (method is null) continue;
+                var info = Harmony.GetPatchInfo(method);
+                if (info is null) continue;
+
+                var owners = info.Owners?.Where(o => !string.IsNullOrWhiteSpace(o)).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                    ?? [];
+
+                if (!string.IsNullOrWhiteSpace(modIdFilter))
+                {
+                    var matchesOwner = owners.Any(o =>
+                        o.Contains(modIdFilter, StringComparison.OrdinalIgnoreCase));
+                    var matchesAssembly = !matchesOwner && AnyPatchInAssemblies(info, targetAssemblies);
+                    if (!matchesOwner && !matchesAssembly)
+                    {
+                        continue;
+                    }
+                }
+
+                var hasConflict = owners.Count > 1;
+                if (hasConflict) conflictCount++;
+
+                var prefixCount = (info.Prefixes?.Count ?? 0) + (info.InnerPrefixes?.Count ?? 0);
+                var postfixCount = (info.Postfixes?.Count ?? 0) + (info.InnerPostfixes?.Count ?? 0);
+                var transpilerCount = info.Transpilers?.Count ?? 0;
+                var finalizerCount = info.Finalizers?.Count ?? 0;
+
+                results.Add(new Dictionary<string, object?>
+                {
+                    ["target_type"] = method.DeclaringType?.FullName ?? "(global)",
+                    ["target_method"] = method.Name,
+                    ["owners"] = owners,
+                    ["prefix_count"] = prefixCount,
+                    ["postfix_count"] = postfixCount,
+                    ["transpiler_count"] = transpilerCount,
+                    ["finalizer_count"] = finalizerCount,
+                    ["has_multi_mod_conflict"] = hasConflict
+                });
+            }
+        }
+        catch
+        {
+            // Defensive: never fail /mod/diagnose if Harmony reflection throws on dynamic methods
+        }
+
+        return (results, conflictCount);
+    }
+
+    private static bool AnyPatchInAssemblies(Patches info, HashSet<Assembly> assemblies)
+    {
+        if (assemblies.Count == 0) return false;
+        IEnumerable<Patch> all = (info.Prefixes ?? Enumerable.Empty<Patch>())
+            .Concat(info.Postfixes ?? Enumerable.Empty<Patch>())
+            .Concat(info.Transpilers ?? Enumerable.Empty<Patch>())
+            .Concat(info.Finalizers ?? Enumerable.Empty<Patch>())
+            .Concat(info.InnerPrefixes ?? Enumerable.Empty<Patch>())
+            .Concat(info.InnerPostfixes ?? Enumerable.Empty<Patch>());
+
+        foreach (var patch in all)
+        {
+            var asm = patch.PatchMethod?.DeclaringType?.Assembly;
+            if (asm is not null && assemblies.Contains(asm))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void AuditModelLocalization(
