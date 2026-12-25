@@ -25,7 +25,7 @@ def _sample_settings() -> dict[str, Any]:
         "language": "zhs",
         "mod_settings": {
             "mod_list": [
-                {"id": "BaseLib", "is_enabled": True, "source": "steam_workshop"},
+                {"id": "SampleLib", "is_enabled": True, "source": "steam_workshop"},
                 {"id": "SampleMod", "is_enabled": False, "source": "mods_directory"},
             ],
             "mods_enabled": False,
@@ -106,12 +106,12 @@ def test_ensure_mod_enabled_preserves_steam_workshop_source_when_omitted(tmp_pat
     mgr = ProcessManager(cfg)
 
     # Enabling an already-enabled steam_workshop mod without passing source MUST preserve steam_workshop
-    res = mgr.ensure_mod_enabled(mod_id="BaseLib", enabled=True)
+    res = mgr.ensure_mod_enabled(mod_id="SampleLib", enabled=True)
     assert res["ok"] is True
     assert res["mod_entry"]["source"] == "steam_workshop"
 
     # Explicit source override still updates source when requested
-    res2 = mgr.ensure_mod_enabled(mod_id="BaseLib", enabled=True, source="mods_directory")
+    res2 = mgr.ensure_mod_enabled(mod_id="SampleLib", enabled=True, source="mods_directory")
     assert res2["ok"] is True
     assert res2["changed"] is True
     assert res2["mod_entry"]["source"] == "mods_directory"
@@ -257,6 +257,14 @@ def test_launch_sets_sts2_env_vars_and_detaches_stdio(tmp_path: Path, monkeypatc
     assert bad_renderer["ok"] is False
     assert bad_renderer["error_code"] == "INVALID_ARGUMENT"
 
+    # Multi-instance launch with explicit alternate bridge_port overrides STS2_MCP_PORT even when one process exists
+    monkeypatch.setattr("sts2_mcp.process_manager.find_game_processes", lambda: [{"pid": 1111, "name": "SlayTheSpire2.exe"}])
+    res_alt = mgr.launch(bridge_port=15678)
+    assert res_alt["ok"] is True
+    assert res_alt["already_running"] is False
+    assert res_alt["bridge_port"] == 15678
+    assert captured["kwargs"]["env"]["STS2_MCP_PORT"] == "15678"
+
 
 async def test_build_and_deploy_invokes_dotnet_and_parses_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -348,3 +356,133 @@ async def test_build_and_deploy_custom_mod_to_deploy_dir(
     assert (deploy_target / "MyCharMod.dll").is_file()
     assert (deploy_target / "MyCharMod.json").is_file()
     assert len(res["deployed_files"]) == 2
+
+
+def test_server_config_env_overrides_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom_dll = tmp_path / "custom" / "sts2.dll"
+    custom_pck = tmp_path / "custom" / "SlayTheSpire2.pck"
+    monkeypatch.setenv("STS2_DLL", str(custom_dll))
+    monkeypatch.setenv("STS2_PCK", str(custom_pck))
+    monkeypatch.setenv("STS2_APPDATA_DIR", "")
+    monkeypatch.setenv("STS2_MCP_HTTP_TIMEOUT_S", "42.0")
+    monkeypatch.delenv("STS2_MCP_SCREENSHOT_DIR", raising=False)
+
+    # Implicit game_dir picks up STS2_DLL and STS2_PCK; empty STS2_APPDATA_DIR does not produce Path("")
+    cfg_env = ServerConfig(workspace_root=tmp_path / "no_bridge_here")
+    assert cfg_env.sts2_dll_path == custom_dll
+    assert cfg_env.base_pck_path == custom_pck
+    assert cfg_env.appdata_dir != Path("")
+    assert cfg_env.appdata_dir.name == "SlayTheSpire2"
+    assert cfg_env.http_timeout_s == 42.0
+    assert cfg_env.screenshot_dir is not None and cfg_env.screenshot_dir.name == "sts2_mcp_screenshots"
+
+    # Explicit game_dir is NOT silently overridden by ambient STS2_DLL / STS2_PCK; explicit http_timeout_s wins
+    explicit_game = tmp_path / "explicit_game"
+    cfg_explicit = ServerConfig(game_dir=explicit_game, http_timeout_s=7.5)
+    assert cfg_explicit.sts2_dll_path == explicit_game / "data_sts2_windows_x86_64" / "sts2.dll"
+    assert cfg_explicit.base_pck_path == explicit_game / "SlayTheSpire2.pck"
+    assert cfg_explicit.http_timeout_s == 7.5
+
+
+def test_launch_validates_args_unsets_dev_env_and_handles_popen_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    (game_dir / "SlayTheSpire2.exe").write_bytes(b"MZ")
+
+    monkeypatch.setenv("STS2_DEV_WINDOWED", "1")
+    monkeypatch.setenv("STS2_DEV_SKIP", "1")
+    monkeypatch.setattr("sts2_mcp.process_manager.find_game_processes", lambda: [])
+
+    captured_env: dict[str, str] = {}
+
+    class _FakeProc:
+        pid = 9001
+
+    def _fake_popen(cmd, **kwargs):
+        captured_env.clear()
+        captured_env.update(kwargs["env"])
+        return _FakeProc()
+
+    monkeypatch.setattr("sts2_mcp.process_manager.subprocess.Popen", _fake_popen)
+    cfg = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata")
+    mgr = ProcessManager(cfg)
+
+    assert mgr.launch(bridge_port=80)["error_code"] == "INVALID_ARGUMENT"
+    assert mgr.launch(width=0, height=720)["error_code"] == "INVALID_ARGUMENT"
+
+    res = mgr.launch(windowed=False, skip_intro=False)
+    assert res["ok"] is True
+    assert "STS2_DEV_WINDOWED" not in captured_env
+    assert "STS2_DEV_SKIP" not in captured_env
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("access denied")
+
+    monkeypatch.setattr("sts2_mcp.process_manager.subprocess.Popen", _raise_oserror)
+    err_res = mgr.launch()
+    assert err_res["ok"] is False
+    assert err_res["error_code"] == "LAUNCH_FAILED"
+
+
+async def test_build_and_deploy_bridge_via_project_path_and_custom_no_tfm_default_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_cmds: list[list[str]] = []
+
+    class _FakeAsyncProc:
+        returncode = 0
+
+        async def communicate(self):
+            return (b"Build succeeded.\n", b"")
+
+    async def _fake_exec(*cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return _FakeAsyncProc()
+
+    monkeypatch.setattr("sts2_mcp.process_manager.asyncio.create_subprocess_exec", _fake_exec)
+
+    game_dir = tmp_path / "game"
+    cfg = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata", workspace_root=tmp_path)
+    mgr = ProcessManager(cfg)
+
+    # 1. Passing Sts2McpBridge.csproj via project_path still sets is_bridge=True MSBuild props
+    bridge_csproj = tmp_path / "custom_bridge" / "Sts2McpBridge.csproj"
+    bridge_csproj.parent.mkdir(parents=True)
+    bridge_csproj.write_text("<Project />", encoding="utf-8")
+    r_bridge = await mgr.build_and_deploy(target="custom", project_path=str(bridge_csproj), deploy=True)
+    assert r_bridge["ok"] is True
+    assert "-p:DeployToGame=true" in seen_cmds[-1]
+    assert f"-p:Sts2GameDir={game_dir}" in seen_cmds[-1]
+
+    # 2. Custom mod with AppendTargetFrameworkToOutputPath=false (bin/Release/<Mod>.dll) and no deploy_dir/mod_id
+    mod_dir = tmp_path / "NoTfmMod"
+    bin_rel = mod_dir / "bin" / "Release"
+    bin_rel.mkdir(parents=True)
+    mod_csproj = mod_dir / "NoTfmMod.csproj"
+    mod_csproj.write_text("<Project />", encoding="utf-8")
+    (bin_rel / "NoTfmMod.dll").write_bytes(b"DLL")
+    (mod_dir / "NoTfmMod.json").write_text('{"id":"NoTfmMod"}', encoding="utf-8")
+
+    r_mod = await mgr.build_and_deploy(target="custom", project_path=str(mod_csproj), deploy=True)
+    assert r_mod["ok"] is True
+    default_dest = game_dir / "mods" / "NoTfmMod"
+    assert (default_dest / "NoTfmMod.dll").is_file()
+    assert (default_dest / "NoTfmMod.json").is_file()
+
+
+def test_ensure_mod_enabled_catches_oserror_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings_file = tmp_path / "settings.save"
+    settings_file.write_text('{"mod_settings": {"mods_enabled": false, "mod_list": []}}', encoding="utf-8")
+
+    cfg = ServerConfig(appdata_dir=tmp_path, game_dir=tmp_path / "game", settings_path_override=settings_file)
+    mgr = ProcessManager(cfg)
+
+    def _boom(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr("sts2_mcp.process_manager.shutil.copy2", _boom)
+    res = mgr.ensure_mod_enabled(mod_id="Sts2McpBridge", backup=True)
+    assert res["ok"] is False
+    assert res["error_code"] == "SETTINGS_IO_ERROR"

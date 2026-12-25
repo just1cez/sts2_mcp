@@ -142,6 +142,60 @@ async def test_v1_1_endpoints_snapshots_diagnose_and_screenshot_crop() -> None:
     assert recorded[5][3]["crop_node_path"] == "/root/NGame/Card"
 
 
+async def test_v1_2_endpoints_events_perf_scene_action_and_annotations() -> None:
+    recorded: list[tuple[str, str, dict[str, str], Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        recorded.append((request.method, request.url.path, dict(request.url.params), body))
+
+        if request.url.path == "/events":
+            return httpx.Response(200, json={"ok": True, "data": {"entries": [{"seq": 1, "kind": "card_play_started"}], "latest_seq": 1}, "state_version": 10, "error": None})
+        if request.url.path == "/perf":
+            return httpx.Response(200, json={"ok": True, "data": {"fps": 60.0, "orphan_node_count": 2}, "state_version": 10, "error": None})
+        if request.url.path == "/scene":
+            return httpx.Response(200, json={"ok": True, "data": {"tree": {"ref": "n0", "name": "Btn"}}, "state_version": 10, "error": None})
+        if request.url.path == "/scene/set":
+            return httpx.Response(200, json={"ok": True, "data": {"ref": body.get("ref"), "new_value": body["value"]}, "state_version": 10, "error": None})
+        if request.url.path == "/scene/action":
+            return httpx.Response(200, json={"ok": True, "data": {"ref": body.get("ref"), "action": body["action"]}, "state_version": 11, "error": None})
+        if request.url.path == "/screenshot":
+            return httpx.Response(200, json={"ok": True, "data": {"path": body["path"], "annotations": [{"ref": "n0"}]}, "state_version": 11, "error": None})
+        return httpx.Response(404, json={"ok": False, "data": None, "state_version": 0, "error": {"code": "NOT_FOUND", "message": "x"}})
+
+    client = _make_mock_client(handler)
+    try:
+        ev = await client.events(since_seq=0, limit=50, kind="card_play_started", round_num=1, actor="IRONCLAD", include_run_history=True)
+        assert ev["data"]["latest_seq"] == 1
+
+        pf = await client.perf(reset_baseline=True, diff_baseline=True)
+        assert pf["data"]["fps"] == 60.0
+
+        sc = await client.scene(clickable_only=True, type_filter="NClickableControl")
+        assert sc["data"]["tree"]["ref"] == "n0"
+
+        ss = await client.scene_set(ref="n0", property_name="visible", value=True)
+        assert ss["data"]["ref"] == "n0"
+
+        sa = await client.scene_action(action="click", ref="n0")
+        assert sa["data"]["action"] == "click"
+
+        sa_bad = await client.scene_action(action="click")
+        assert sa_bad["ok"] is False and sa_bad["error"]["code"] == "INVALID_ARGUMENT"
+
+        shot = await client.screenshot(path="shot.png", annotate_clickable=True, highlight_paths=["n0"])
+        assert len(shot["data"]["annotations"]) == 1
+    finally:
+        await client.aclose()
+
+    assert recorded[0][2] == {"since_seq": "0", "limit": "50", "kind": "card_play_started", "round": "1", "actor": "IRONCLAD", "include_run_history": "true"}
+    assert recorded[1][2] == {"reset_baseline": "true", "diff_baseline": "true"}
+    assert recorded[2][2]["clickable_only"] == "true"
+    assert recorded[2][2]["type_filter"] == "NClickableControl"
+    assert recorded[4][3]["action"] == "click" and recorded[4][3]["ref"] == "n0"
+    assert recorded[5][3]["annotate_clickable"] is True and recorded[5][3]["highlight_paths"] == ["n0"]
+
+
 async def test_act_rejects_missing_or_both_action_fields() -> None:
     client = _make_mock_client(lambda req: httpx.Response(200, json={"ok": True}))
     try:
@@ -216,3 +270,43 @@ async def test_wait_for_health_retries_and_aborts_on_process_exit() -> None:
     await c_dead.aclose()
     assert res_dead["ok"] is False
     assert res_dead["error"]["code"] == "PROCESS_EXITED"
+
+
+async def test_invalid_url_returns_structured_error() -> None:
+    client = BridgeClient("http://127.0.0.1:notaport")
+    try:
+        res = await client.health()
+        assert res["ok"] is False
+        assert res["error"]["code"] == "BRIDGE_HTTP_ERROR"
+    finally:
+        await client.aclose()
+
+
+async def test_act_http_timeout_accounts_for_inner_action_timeout_ms() -> None:
+    captured_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = request.extensions.get("timeout") or {}
+        captured_timeouts.append(float(timeout_ext.get("read", 0.0)))
+        return httpx.Response(
+            200,
+            json={"ok": True, "data": {"results": [], "settled": True}, "state_version": 1, "error": None},
+        )
+
+    client = BridgeClient("http://127.0.0.1:15526", timeout_s=15.0, transport=httpx.MockTransport(handler))
+    try:
+        # Single wait_for with inner timeout_ms=30000 -> HTTP read timeout >= 40s
+        await client.act(action="wait_for", params={"screen": "combat", "timeout_ms": 30000}, timeout_ms=10000)
+        assert captured_timeouts[-1] >= 40.0
+
+        # Batch of two wait_for actions -> sums inner timeout_ms (20000 + 25000 = 45000 -> >= 55s)
+        await client.act(
+            actions=[
+                {"action": "wait_for", "params": {"is_idle": True, "timeout_ms": 20000}},
+                {"action": "wait_idle", "params": {"timeout_ms": 25000}},
+            ],
+            timeout_ms=10000,
+        )
+        assert captured_timeouts[-1] >= 55.0
+    finally:
+        await client.aclose()

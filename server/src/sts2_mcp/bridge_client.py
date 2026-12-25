@@ -51,7 +51,6 @@ class BridgeClient:
         json_body: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        client = self._get_client()
         clean_params: dict[str, Any] | None = None
         if params:
             clean_params = {}
@@ -65,6 +64,7 @@ class BridgeClient:
 
         req_timeout = httpx.Timeout(timeout_s or self.timeout_s, connect=3.0)
         try:
+            client = self._get_client()
             response = await client.request(
                 method,
                 path,
@@ -85,7 +85,7 @@ class BridgeClient:
                 f"Timed out waiting for STS2 bridge response on {method} {path}.",
                 details={"url": f"{self.base_url}{path}", "timeout_s": timeout_s or self.timeout_s, "exception": str(exc)},
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             return make_error_envelope(
                 "BRIDGE_HTTP_ERROR",
                 f"HTTP transport error calling {method} {path}: {exc}",
@@ -192,7 +192,27 @@ class BridgeClient:
         if expected_state_version is not None:
             body["expected_state_version"] = expected_state_version
 
-        http_timeout = max(self.timeout_s, (timeout_ms / 1000.0) + 10.0)
+        def _inner_timeout_ms(action_params: Any) -> int:
+            if not isinstance(action_params, dict):
+                return 0
+            raw = action_params.get("timeout_ms")
+            if raw is None or isinstance(raw, bool):
+                return 0
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                return 0
+
+        inner_ms = 0
+        if action:
+            inner_ms = _inner_timeout_ms(params)
+        elif actions:
+            for item in actions:
+                if isinstance(item, dict):
+                    inner_ms += _inner_timeout_ms(item.get("params"))
+
+        effective_timeout_ms = max(int(timeout_ms), inner_ms)
+        http_timeout = max(self.timeout_s, (effective_timeout_ms / 1000.0) + 10.0)
         return await self._request("POST", "/act", json_body=body, timeout_s=http_timeout)
 
     async def debug_console(
@@ -267,6 +287,8 @@ class BridgeClient:
         path: str = "/root",
         max_depth: int = 3,
         filter_text: str = "",
+        clickable_only: bool = False,
+        type_filter: str = "",
         visible_only: bool = False,
         include_props: bool = True,
         max_nodes: int = 300,
@@ -279,6 +301,8 @@ class BridgeClient:
                 "path": path,
                 "max_depth": max_depth,
                 "filter": filter_text,
+                "clickable_only": clickable_only,
+                "type_filter": type_filter,
                 "visible_only": visible_only,
                 "include_props": include_props,
                 "max_nodes": max_nodes,
@@ -288,20 +312,47 @@ class BridgeClient:
     async def scene_set(
         self,
         *,
-        path: str,
+        path: str | None = None,
+        ref: str | None = None,
         property_name: str,
         value: Any,
     ) -> dict[str, Any]:
         """POST /scene/set"""
-        return await self._request(
-            "POST",
-            "/scene/set",
-            json_body={
-                "path": path,
-                "property": property_name,
-                "value": value,
-            },
-        )
+        body: dict[str, Any] = {
+            "property": property_name,
+            "value": value,
+        }
+        if path:
+            body["path"] = path
+        if ref:
+            body["ref"] = ref
+        return await self._request("POST", "/scene/set", json_body=body)
+
+    async def scene_action(
+        self,
+        *,
+        action: str,
+        path: str | None = None,
+        ref: str | None = None,
+        text: str | None = None,
+        method: str | None = None,
+        args: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """POST /scene/action"""
+        if not path and not ref:
+            return make_error_envelope(
+                "INVALID_ARGUMENT",
+                "POST /scene/action requires either 'path' or 'ref'.",
+            )
+        body: dict[str, Any] = {
+            "action": action,
+            "path": path,
+            "ref": ref,
+            "text": text,
+            "method": method,
+            "args": args or [],
+        }
+        return await self._request("POST", "/scene/action", json_body=body)
 
     async def screenshot(
         self,
@@ -311,6 +362,8 @@ class BridgeClient:
         max_width: int | None = None,
         crop_node_path: str | None = None,
         crop_rect: dict[str, int] | None = None,
+        annotate_clickable: bool = False,
+        highlight_paths: list[str] | None = None,
         include_base64: bool = False,
     ) -> dict[str, Any]:
         """POST /screenshot"""
@@ -320,9 +373,51 @@ class BridgeClient:
             "max_width": max_width,
             "crop_node_path": crop_node_path,
             "crop_rect": crop_rect,
+            "annotate_clickable": annotate_clickable,
+            "highlight_paths": highlight_paths,
             "include_base64": include_base64,
         }
         return await self._request("POST", "/screenshot", json_body=body, timeout_s=max(self.timeout_s, 20.0))
+
+    async def events(
+        self,
+        *,
+        since_seq: int = 0,
+        limit: int = 100,
+        kind: str = "",
+        round_num: int | None = None,
+        actor: str = "",
+        include_run_history: bool = False,
+    ) -> dict[str, Any]:
+        """GET /events"""
+        return await self._request(
+            "GET",
+            "/events",
+            params={
+                "since_seq": since_seq,
+                "limit": limit,
+                "kind": kind,
+                "round": round_num,
+                "actor": actor,
+                "include_run_history": include_run_history,
+            },
+        )
+
+    async def perf(
+        self,
+        *,
+        reset_baseline: bool = False,
+        diff_baseline: bool = True,
+    ) -> dict[str, Any]:
+        """GET /perf"""
+        return await self._request(
+            "GET",
+            "/perf",
+            params={
+                "reset_baseline": reset_baseline,
+                "diff_baseline": diff_baseline,
+            },
+        )
 
     async def snapshot_save(
         self,

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -271,6 +272,7 @@ class ProcessManager:
         skip_intro: bool = True,
         width: int = 1280,
         height: int = 720,
+        bridge_port: int | None = None,
         extra_args: list[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         allow_multiple: bool = False,
@@ -283,14 +285,35 @@ class ProcessManager:
                 "message": f"Game executable not found at: {self.config.game_exe}",
             }
 
-        existing = find_game_processes()
-        if existing and not allow_multiple:
+        try:
+            effective_port = int(bridge_port) if bridge_port is not None else int(self.config.bridge_port or 15526)
+        except (TypeError, ValueError):
             return {
-                "ok": True,
-                "already_running": True,
-                "pid": existing[0]["pid"],
-                "processes": existing,
-                "message": f"{GAME_PROCESS_NAME} is already running (PID {existing[0]['pid']}).",
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": f"Invalid bridge_port '{bridge_port}'. Must be an integer between 1024 and 65535.",
+            }
+        if not (1024 <= effective_port <= 65535):
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": f"Invalid bridge_port {effective_port}. Must be between 1024 and 65535.",
+            }
+
+        try:
+            width_i = int(width)
+            height_i = int(height)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": "Invalid resolution: width and height must be positive integers.",
+            }
+        if width_i <= 0 or height_i <= 0:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": f"Invalid resolution {width_i}x{height_i}. Both width and height must be > 0.",
             }
 
         driver = _RENDERER_MAP.get(renderer.strip().lower())
@@ -301,20 +324,37 @@ class ProcessManager:
                 "message": f"Unsupported renderer '{renderer}'. Choose one of: vulkan, d3d12, opengl3.",
             }
 
+        multi_allowed = allow_multiple or (bridge_port is not None and effective_port != int(self.config.bridge_port or 15526))
+
+        existing = find_game_processes()
+        if existing and not multi_allowed:
+            return {
+                "ok": True,
+                "already_running": True,
+                "pid": existing[0]["pid"],
+                "processes": existing,
+                "bridge_port": effective_port,
+                "message": f"{GAME_PROCESS_NAME} is already running (PID {existing[0]['pid']}).",
+            }
+
         cmd = [str(self.config.game_exe), "--rendering-driver", driver]
         if windowed:
-            cmd.extend(["--windowed", "--resolution", f"{int(width)}x{int(height)}"])
+            cmd.extend(["--windowed", "--resolution", f"{width_i}x{height_i}"])
         if extra_args:
             cmd.extend(str(a) for a in extra_args)
 
         env = os.environ.copy()
-        env["STS2_MCP_PORT"] = str(self.config.bridge_port)
+        env["STS2_MCP_PORT"] = str(effective_port)
         env.setdefault("SteamAppId", self.config.steam_app_id)
         env.setdefault("SteamGameId", self.config.steam_app_id)
         if windowed:
             env["STS2_DEV_WINDOWED"] = "1"
+        else:
+            env.pop("STS2_DEV_WINDOWED", None)
         if skip_intro:
             env["STS2_DEV_SKIP"] = "1"
+        else:
+            env.pop("STS2_DEV_SKIP", None)
         if env_overrides:
             env.update({str(k): str(v) for k, v in env_overrides.items()})
 
@@ -322,16 +362,24 @@ class ProcessManager:
         if sys.platform == "win32":
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.config.game_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-            close_fds=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.config.game_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error_code": "LAUNCH_FAILED",
+                "message": f"Failed to launch {self.config.game_exe}: {exc}",
+                "command": cmd,
+            }
 
         return {
             "ok": True,
@@ -342,7 +390,35 @@ class ProcessManager:
             "renderer": driver,
             "windowed": windowed,
             "skip_intro": skip_intro,
+            "bridge_port": effective_port,
         }
+
+    async def _terminate_pid(self, target_pid: int, *, force: bool) -> None:
+        if sys.platform == "win32":
+            cmd = ["taskkill", "/F", "/PID", str(target_pid)] if force else ["taskkill", "/PID", str(target_pid)]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+            except OSError:
+                pass
+        else:
+            sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+            try:
+                os.kill(target_pid, sig)
+            except OSError:
+                pass
 
     async def stop(
         self,
@@ -368,23 +444,13 @@ class ProcessManager:
                 continue
 
             if not force:
-                subprocess.run(
-                    ["taskkill", "/PID", str(target_pid)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=5,
-                )
+                await self._terminate_pid(target_pid, force=False)
                 deadline = time.monotonic() + timeout_s
                 while time.monotonic() < deadline and is_pid_running(target_pid):
                     await asyncio.sleep(0.25)
 
             if is_pid_running(target_pid):
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(target_pid)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=5,
-                )
+                await self._terminate_pid(target_pid, force=True)
                 forced.append(target_pid)
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and is_pid_running(target_pid):
@@ -424,7 +490,15 @@ class ProcessManager:
                 "settings_path": str(target_path),
             }
 
-        raw_text = target_path.read_text(encoding="utf-8-sig")
+        try:
+            raw_text = target_path.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error_code": "SETTINGS_IO_ERROR",
+                "message": f"Failed to read {target_path}: {exc}",
+                "settings_path": str(target_path),
+            }
         try:
             data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
@@ -500,27 +574,42 @@ class ProcessManager:
 
         backup_path: str | None = None
         if changes:
-            if backup:
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                bak = target_path.with_name(f"{target_path.name}.bak.{stamp}")
-                counter = 1
-                while bak.exists():
-                    bak = target_path.with_name(f"{target_path.name}.bak.{stamp}.{counter}")
-                    counter += 1
-                shutil.copy2(target_path, bak)
-                backup_path = str(bak)
-
-            serialized = json.dumps(data, ensure_ascii=False, indent=2)
-            fd, tmp_name = tempfile.mkstemp(dir=str(target_path.parent), prefix=".settings_", suffix=".tmp")
+            tmp_name: str | None = None
             try:
+                if backup:
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    bak = target_path.with_name(f"{target_path.name}.bak.{stamp}")
+                    counter = 1
+                    while bak.exists():
+                        bak = target_path.with_name(f"{target_path.name}.bak.{stamp}.{counter}")
+                        counter += 1
+                    shutil.copy2(target_path, bak)
+                    backup_path = str(bak)
+
+                serialized = json.dumps(data, ensure_ascii=False, indent=2)
+                fd, tmp_name = tempfile.mkstemp(dir=str(target_path.parent), prefix=".settings_", suffix=".tmp")
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(serialized)
                 os.replace(tmp_name, target_path)
+            except OSError as exc:
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                return {
+                    "ok": False,
+                    "error_code": "SETTINGS_IO_ERROR",
+                    "message": f"Failed to update {target_path}: {exc}",
+                    "settings_path": str(target_path),
+                    "backup_path": backup_path,
+                }
             except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
                 raise
 
         return {
@@ -576,6 +665,9 @@ class ProcessManager:
                 "message": f"C# project file not found at: {resolved_project}",
             }
 
+        if resolved_project.stem.lower() == "sts2mcpbridge":
+            is_bridge = True
+
         cmd = ["dotnet", "build", str(resolved_project), "-c", configuration]
         props: dict[str, str] = {}
         if is_bridge:
@@ -607,6 +699,7 @@ class ProcessManager:
         except asyncio.TimeoutError:
             try:
                 proc.kill()
+                await proc.wait()
             except Exception:
                 pass
             return {
@@ -627,14 +720,23 @@ class ProcessManager:
                 bridge_mod_dir = self.config.mods_dir / "Sts2McpBridge"
                 if bridge_mod_dir.is_dir():
                     deployed_files = sorted(str(p) for p in bridge_mod_dir.iterdir() if p.is_file())
-            elif deploy_dir or mod_id:
-                dest_dir = Path(deploy_dir) if deploy_dir else (self.config.mods_dir / str(mod_id))
-                dest_dir.mkdir(parents=True, exist_ok=True)
+            else:
                 proj_stem = resolved_project.stem
+                effective_mod_id = mod_id.strip() if isinstance(mod_id, str) and mod_id.strip() else None
+                dest_dir = Path(deploy_dir) if deploy_dir else (self.config.mods_dir / (effective_mod_id or proj_stem))
+                dest_dir.mkdir(parents=True, exist_ok=True)
                 bin_config_dir = resolved_project.parent / "bin" / configuration
-                out_dirs = [p for p in bin_config_dir.glob("net*") if p.is_dir()] if bin_config_dir.is_dir() else []
-                out_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                search_roots = out_dirs[:1] + [resolved_project.parent]
+                out_dirs: list[Path] = []
+                if bin_config_dir.is_dir():
+                    out_dirs.extend(p for p in bin_config_dir.glob("net*") if p.is_dir())
+                    out_dirs.append(bin_config_dir)
+                    out_dirs.sort(
+                        key=lambda p: (p / f"{proj_stem}.dll").stat().st_mtime
+                        if (p / f"{proj_stem}.dll").is_file()
+                        else p.stat().st_mtime,
+                        reverse=True,
+                    )
+                search_roots = out_dirs + [resolved_project.parent]
                 copied_names: set[str] = set()
                 for root in search_roots:
                     for ext in (".dll", ".pdb", ".json", ".pck"):
@@ -644,8 +746,8 @@ class ProcessManager:
                             shutil.copy2(cand, dest_file)
                             deployed_files.append(str(dest_file))
                             copied_names.add(cand.name.lower())
-                        elif mod_id and ext in (".json", ".pck"):
-                            alt = root / f"{mod_id}{ext}"
+                        elif effective_mod_id and ext in (".json", ".pck"):
+                            alt = root / f"{effective_mod_id}{ext}"
                             if alt.is_file() and alt.name.lower() not in copied_names:
                                 dest_file = dest_dir / alt.name
                                 shutil.copy2(alt, dest_file)

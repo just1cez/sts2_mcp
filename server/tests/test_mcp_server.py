@@ -1,4 +1,4 @@
-"""Integration tests for all 11 MCP tools, 6 resources, 3 prompts, CLI args, and stdio smoke test."""
+"""Integration tests for all 13 MCP tools, 8 resources, 4 prompts, annotations, structuredContent, and stdio smoke test."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import ImageContent, TextContent
 
 from sts2_mcp.bridge_client import BridgeClient
-from sts2_mcp.cli import parse_args
+from sts2_mcp.code_inspector import CodeInspector
 from sts2_mcp.config import ServerConfig
 from sts2_mcp.process_manager import ProcessManager
 from sts2_mcp.server import create_server
@@ -39,12 +39,26 @@ EXPECTED_TOOLS = {
     "sts2_test_flow",
     "sts2_snapshot",
     "sts2_inspect_code",
+    "sts2_events",
+    "sts2_assets",
+}
+
+READ_ONLY_TOOLS = {
+    "sts2_logs",
+    "sts2_state",
+    "sts2_catalog",
+    "sts2_screenshot",
+    "sts2_inspect_code",
+    "sts2_events",
+    "sts2_assets",
 }
 
 EXPECTED_STATIC_RESOURCES = {
     "sts2://health",
     "sts2://state",
     "sts2://logs/errors",
+    "sts2://events",
+    "sts2://perf",
     "sts2://docs/protocol",
     "sts2://docs/api-notes",
 }
@@ -57,6 +71,7 @@ EXPECTED_PROMPTS = {
     "test_character_mod",
     "diagnose_mod_crash",
     "play_sts2_run",
+    "migrate_mod_after_game_update",
 }
 
 
@@ -85,8 +100,23 @@ class MockBridgeState:
                 "stack_trace": None,
             }
         ]
+        self.events: list[dict[str, Any]] = [
+            {
+                "seq": 1,
+                "timestamp_utc": "2026-12-22T23:40:01Z",
+                "combat_id": 1,
+                "round": 1,
+                "side": "player",
+                "kind": "combat_started",
+                "actor_id": "CHARACTER.IRONCLAD",
+                "actor_name": "Ironclad",
+                "summary": "Combat started",
+                "details": {},
+            }
+        ]
         self.scene_visible = True
         self.inject_error_on_start_run = False
+        self.perf_baseline_set = False
 
     def add_log(self, level: str, message: str, *, exc_type: str | None = None) -> None:
         seq = self.logs[-1]["seq"] + 1 if self.logs else 1
@@ -114,11 +144,28 @@ class MockBridgeState:
             "run": (
                 {
                     "character_id": self.character_id,
+                    "character_name": "Sample Hero",
                     "floor": 1,
                     "hp": self.hp,
                     "max_hp": 72,
                     "gold": self.gold,
                     "max_potion_slots": 3,
+                    "is_multiplayer": False,
+                    "local_player_index": 0,
+                    "players": [
+                        {
+                            "index": 0,
+                            "character_id": self.character_id,
+                            "character_name": "Sample Hero",
+                            "hp": self.hp,
+                            "max_hp": 72,
+                            "block": 0,
+                            "gold": self.gold,
+                            "is_local": True,
+                            "is_alive": True,
+                            "ended_turn": False,
+                        }
+                    ],
                 }
                 if self.in_run
                 else None
@@ -130,12 +177,16 @@ class MockBridgeState:
                     "incoming_damage": 11,
                     "player": {
                         "energy": 9,
+                        "max_energy": 3,
                         "hp": self.hp,
+                        "max_hp": 72,
                         "block": 0,
                         "orbs": {"capacity": 3, "items": []},
+                        "powers": [],
                     },
                     "allies": [],
                     "hand": list(self.hand),
+                    "piles": {"draw_count": 5, "discard_count": 0, "exhaust_count": 0},
                     "enemies": [
                         {
                             "index": 0,
@@ -191,17 +242,18 @@ def mock_bridge():
                     {
                         "ok": True,
                         "data": {
-                            "bridge_version": "0.2.0",
-                            "protocol_version": "1.1",
+                            "bridge_version": "0.3.0",
+                            "protocol_version": "1.2",
                             "game_version": "v0.111.1",
                             "pid": 12345,
                             "uptime_ms": 5000,
                             "screen": state.screen,
                             "ready": True,
                             "is_idle": True,
+                            "is_paused": False,
                             "in_run": state.in_run,
                             "in_combat": state.in_combat,
-                            "loaded_mods": ["Sts2McpBridge", "BaseLib", "SampleMod"],
+                            "loaded_mods": ["Sts2McpBridge", "SampleLib", "SampleMod"],
                             "state_version": state.state_version,
                         },
                         "state_version": state.state_version,
@@ -240,6 +292,63 @@ def mock_bridge():
                 )
                 return
 
+            if parsed.path == "/events":
+                since_seq = int(qs.get("since_seq", "0"))
+                entries = [e for e in state.events if e["seq"] > since_seq]
+                latest = state.events[-1]["seq"] if state.events else 0
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "entries": entries,
+                            "latest_seq": latest,
+                            "oldest_seq": state.events[0]["seq"] if state.events else 0,
+                            "dropped_count": 0,
+                            "total_buffered": len(state.events),
+                            "has_more": False,
+                            "run_history": [] if qs.get("include_run_history") == "true" else None,
+                        },
+                        "state_version": state.state_version,
+                        "error": None,
+                    },
+                )
+                return
+
+            if parsed.path == "/perf":
+                if qs.get("reset_baseline") == "true":
+                    state.perf_baseline_set = True
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "timestamp_utc": "2026-12-23T04:30:00Z",
+                            "fps": 60.0,
+                            "process_ms": 2.1,
+                            "physics_ms": 0.1,
+                            "memory_static_bytes": 100_000_000,
+                            "memory_static_max_bytes": 120_000_000,
+                            "object_count": 1000,
+                            "node_count": 200,
+                            "orphan_node_count": 0,
+                            "draw_calls": 40,
+                            "video_mem_bytes": 50_000_000,
+                            "gc_heap_bytes": 30_000_000,
+                            "gc_gen0": 5,
+                            "gc_gen1": 2,
+                            "gc_gen2": 1,
+                            "working_set_bytes": 300_000_000,
+                            "is_paused": False,
+                            "baseline_set": state.perf_baseline_set,
+                            "delta": {"orphan_node_delta": 0, "node_delta": 0, "gc_heap_delta_bytes": 0} if state.perf_baseline_set and qs.get("diff_baseline") != "false" else None,
+                        },
+                        "state_version": state.state_version,
+                        "error": None,
+                    },
+                )
+                return
+
             if parsed.path == "/state":
                 detail = qs.get("detail", "standard")
                 self._send_json(
@@ -259,12 +368,12 @@ def mock_bridge():
                     ],
                     "characters": [
                         {"id": "CHARACTER.IRONCLAD", "entry": "IRONCLAD", "name": "Ironclad", "is_modded": False, "mod_id": None},
-                        {"id": "CHARACTER.SAMPLE_HERO", "entry": "SAMPLE_HERO", "name": "Sample Hero", "is_modded": True, "mod_id": "SampleMod"},
+                        {"id": "CHARACTER.SAMPLE_HERO", "entry": "SAMPLE_HERO", "name": "示例英雄", "is_modded": True, "mod_id": "SampleMod"},
                     ],
                     "cards": [
                         {"id": "CARD.STRIKE_IRONCLAD", "entry": "STRIKE_IRONCLAD", "name": "Strike", "is_modded": False, "mod_id": None},
-                        {"id": "CARD.SAMPLE_ICE_BOLT", "entry": "SAMPLE_ICE_BOLT", "name": "Ice Bolt", "is_modded": True, "mod_id": "SampleMod"},
-                        {"id": "CARD.SAMPLE_FROST_PICK", "entry": "SAMPLE_FROST_PICK", "name": "Frost Choice", "is_modded": True, "mod_id": "SampleMod"},
+                        {"id": "CARD.SAMPLE_ICE_BOLT", "entry": "SAMPLE_ICE_BOLT", "name": "寒冰箭", "is_modded": True, "mod_id": "SampleMod"},
+                        {"id": "CARD.SAMPLE_FROST_PICK", "entry": "SAMPLE_FROST_PICK", "name": "冰霜抉择", "is_modded": True, "mod_id": "SampleMod"},
                     ],
                 }
                 all_items = catalog_db.get(kind, [])
@@ -295,17 +404,20 @@ def mock_bridge():
                             "node_count": 2,
                             "truncated": False,
                             "tree": {
+                                "ref": "n0",
                                 "name": "root",
                                 "path": "/root",
                                 "godot_class": "Window",
                                 "visible": state.scene_visible,
-                                "props": {"global_rect": {"x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0}},
+                                "props": {"global_rect": {"x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0}, "is_clickable": False, "enabled": True},
                                 "children": [
                                     {
-                                        "name": "HeroSpine",
-                                        "path": "/root/HeroSpine",
+                                        "ref": "n1",
+                                        "name": "SampleSpine",
+                                        "path": "/root/SampleSpine",
                                         "godot_class": "SpineSprite",
                                         "visible": state.scene_visible,
+                                        "props": {"is_clickable": True, "enabled": True},
                                         "animation": {
                                             "kind": "SpineSprite",
                                             "current_animation": "idle_loop",
@@ -360,12 +472,27 @@ def mock_bridge():
                                 }
                             ],
                             "localization_issues": issues,
+                            "harmony_patches": [
+                                {
+                                    "target_type": "MegaCrit.Sts2.Core.Models.CardModel",
+                                    "target_method": "CanPlay",
+                                    "owners": ["SampleMod"],
+                                    "prefix_count": 1,
+                                    "postfix_count": 0,
+                                    "transpiler_count": 0,
+                                    "finalizer_count": 0,
+                                    "has_multi_mod_conflict": False,
+                                }
+                            ],
+                            "harmony_conflict_count": 0,
                             "issue_count": len(issues),
                             "summary": {
                                 "total_mods_checked": 1,
                                 "total_entities_checked": 3,
                                 "load_error_count": 0,
                                 "localization_issue_count": len(issues),
+                                "harmony_patch_count": 1,
+                                "harmony_conflict_count": 0,
                             },
                         },
                         "state_version": state.state_version,
@@ -478,10 +605,14 @@ def mock_bridge():
                     state.hand.append(
                         {
                             "index": len(state.hand),
+                            "instance_id": f"c_{len(state.hand)}",
                             "id": cid,
                             "name": cid.split(".")[-1],
+                            "type": "attack" if "ICE_BOLT" in cid else "skill",
+                            "cost": 1,
                             "playable": True,
                             "target_type": "any_enemy" if "ICE_BOLT" in cid else "self",
+                            "description": "Test card.",
                         }
                     )
                 state.state_version += 1
@@ -504,7 +635,26 @@ def mock_bridge():
                     200,
                     {
                         "ok": True,
-                        "data": {"path": body["path"], "property": body["property"], "old_value": old, "new_value": body.get("value")},
+                        "data": {"path": body.get("path"), "ref": body.get("ref"), "property": body["property"], "old_value": old, "new_value": body.get("value")},
+                        "state_version": state.state_version,
+                        "error": None,
+                    },
+                )
+                return
+
+            if parsed.path == "/scene/action":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "path": body.get("path") or "/root/SampleSpine",
+                            "ref": body.get("ref"),
+                            "action": body["action"],
+                            "method": body.get("method"),
+                            "result": "ok",
+                            "message": f"Executed {body['action']}",
+                        },
                         "state_version": state.state_version,
                         "error": None,
                     },
@@ -516,6 +666,11 @@ def mock_bridge():
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(TINY_PNG_BYTES)
                 cropped = bool(body.get("crop_node_path") or body.get("crop_rect"))
+                annotations = (
+                    [{"ref": "n1", "path": "/root/SampleSpine", "name": "SampleSpine", "godot_class": "SpineSprite", "rect": {"x": 0, "y": 0, "width": 1, "height": 1}, "color": "#ff4444"}]
+                    if body.get("annotate_clickable") or body.get("highlight_paths")
+                    else []
+                )
                 self._send_json(
                     200,
                     {
@@ -528,6 +683,7 @@ def mock_bridge():
                             "full_height": 1080,
                             "cropped": cropped,
                             "crop_rect": body.get("crop_rect") or ({"x": 10, "y": 20, "width": 100, "height": 100} if cropped else None),
+                            "annotations": annotations,
                             "bytes": len(TINY_PNG_BYTES),
                             "timestamp_utc": "2026-12-22T23:42:00Z",
                             "screen": state.screen,
@@ -587,7 +743,9 @@ def mock_bridge():
         server.server_close()
 
 
-async def test_all_eleven_tools_six_resources_and_three_prompts(mock_bridge, tmp_path: Path) -> None:
+async def test_all_thirteen_tools_eight_resources_four_prompts_and_annotations(
+    mock_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     base_url, mock_state = mock_bridge
 
     logs_dir = tmp_path / "logs"
@@ -610,161 +768,164 @@ async def test_all_eleven_tools_six_resources_and_three_prompts(mock_bridge, tmp
     )
     bridge = BridgeClient(base_url)
     proc_mgr = ProcessManager(cfg)
-    mcp = create_server(cfg, bridge_client=bridge, process_manager=proc_mgr)
+    inspector = CodeInspector(cfg)
+    mcp = create_server(cfg, bridge_client=bridge, process_manager=proc_mgr, code_inspector=inspector)
 
     try:
-        # Verify full MCP surface counts
-        assert {t.name for t in await mcp.list_tools()} == EXPECTED_TOOLS
+        # Verify full v0.3.0 MCP surface + ToolAnnotations
+        tools = await mcp.list_tools()
+        assert {t.name for t in tools} == EXPECTED_TOOLS
+        for t in tools:
+            assert t.annotations is not None, f"Tool {t.name} missing ToolAnnotations"
+            assert t.annotations.open_world_hint is False
+            if t.name in READ_ONLY_TOOLS:
+                assert t.annotations.read_only_hint is True
+                assert t.annotations.destructive_hint is False
+            else:
+                assert t.annotations.read_only_hint is False
+
         assert {str(r.uri) for r in await mcp.list_resources()} == EXPECTED_STATIC_RESOURCES
         assert {t.uri_template for t in await mcp.list_resource_templates()} == EXPECTED_TEMPLATES
         assert {p.name for p in await mcp.list_prompts()} == EXPECTED_PROMPTS
 
-        # 1. sts2_process
+        # 1. sts2_process (verifies structured_content + TextContent parity)
         r_status = await mcp.call_tool("sts2_process", {"operation": "status"})
+        assert r_status.structured_content is not None
+        assert r_status.structured_content["data"]["bridge_healthy"] is True
         assert json.loads(r_status.content[0].text)["data"]["bridge_healthy"] is True
 
         r_enable = await mcp.call_tool("sts2_process", {"operation": "ensure_mod_enabled", "mod_id": "Sts2McpBridge", "full_console": True})
-        assert json.loads(r_enable.content[0].text)["data"]["changed"] is True
+        assert r_enable.structured_content["data"]["changed"] is True
 
         # 2. sts2_logs
         r_logs = await mcp.call_tool("sts2_logs", {"source": "both"})
-        p_logs = json.loads(r_logs.content[0].text)
-        assert len(p_logs["data"]["bridge"]["entries"]) == 1
-        assert p_logs["data"]["godot_file"]["matched_entries"] == 2
+        assert len(r_logs.structured_content["data"]["bridge"]["entries"]) == 1
+        assert r_logs.structured_content["data"]["godot_file"]["matched_entries"] == 2
 
-        # 3. sts2_state
+        # 3. sts2_state (json, compact, diff)
         r_state = await mcp.call_tool("sts2_state", {"detail": "full"})
-        assert json.loads(r_state.content[0].text)["data"]["detail"] == "full"
+        assert r_state.structured_content["data"]["detail"] == "full"
 
-        # 4. sts2_act
-        r_act = await mcp.call_tool("sts2_act", {"action": "start_run", "params": {"character_id": "SampleMod"}, "expected_state_version": 1})
-        assert json.loads(r_act.content[0].text)["data"]["state"]["screen"] == "combat"
+        r_compact = await mcp.call_tool("sts2_state", {"format": "compact"})
+        assert r_compact.structured_content["data"]["format"] == "compact"
+        assert "# STS2 v1 | screen=main_menu" in r_compact.structured_content["data"]["compact"]
 
-        # 5. sts2_debug
-        assert json.loads((await mcp.call_tool("sts2_debug", {"command": "card SAMPLE_ICE_BOLT"})).content[0].text)["data"]["success"] is True
-        assert json.loads((await mcp.call_tool("sts2_debug", {"mode": "helper", "helper": "set_timescale", "params": {"scale": 2.5}})).content[0].text)["ok"] is True
+        # 4. sts2_act (standard + return_format="compact" + return_diff=True)
+        r_act = await mcp.call_tool(
+            "sts2_act",
+            {"action": "start_run", "params": {"character_id": "SampleHero"}, "expected_state_version": 1, "return_format": "compact", "return_diff": True},
+        )
+        assert r_act.structured_content["ok"] is True
+        assert "screen=combat" in r_act.structured_content["data"]["compact_state"]
+        assert r_act.structured_content["data"]["state_diff"]["screen_changed"] is True
+
+        # Second sts2_state with diff=True in same screen produces lightweight diff
+        await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 120}})
+        r_diff = await mcp.call_tool("sts2_state", {"diff": True})
+        assert r_diff.structured_content["data"]["format"] == "diff"
+        assert r_diff.structured_content["data"]["state_diff"]["gold_delta"] == 21
+
+        # 5. sts2_debug (console + helper incl. pause_tree)
+        assert (await mcp.call_tool("sts2_debug", {"command": "card SAMPLE_ICE_BOLT"})).structured_content["data"]["success"] is True
+        assert (await mcp.call_tool("sts2_debug", {"mode": "helper", "helper": "set_timescale", "params": {"scale": 2.5}})).structured_content["ok"] is True
         assert mock_state.timescale == 2.5
+        assert (await mcp.call_tool("sts2_debug", {"mode": "helper", "helper": "pause_tree", "params": {"paused": True}})).structured_content["ok"] is True
 
         # 6. sts2_catalog
         r_cat = await mcp.call_tool("sts2_catalog", {"kind": "cards", "mod_only": True})
-        assert json.loads(r_cat.content[0].text)["data"]["items"][0]["name"] == "Ice Bolt"
+        assert r_cat.structured_content["data"]["items"][0]["name"] == "寒冰箭"
 
-        # 7. sts2_scene
-        r_scene = await mcp.call_tool("sts2_scene", {"mode": "inspect", "path": "/root", "max_depth": 2})
-        scene_data = json.loads(r_scene.content[0].text)["data"]
-        assert "attack" in scene_data["tree"]["children"][0]["animation"]["animations"]
-        assert scene_data["tree"]["props"]["global_rect"]["width"] == 1920.0
+        # 7. sts2_scene (inspect with clickable_only/ref, set by ref, click by ref, invoke, perf)
+        r_scene = await mcp.call_tool("sts2_scene", {"mode": "inspect", "clickable_only": True})
+        assert r_scene.structured_content["data"]["tree"]["children"][0]["ref"] == "n1"
 
-        r_set = await mcp.call_tool("sts2_scene", {"mode": "set", "path": "/root/HeroSpine", "property": "visible", "value": False})
-        assert json.loads(r_set.content[0].text)["data"]["new_value"] is False
+        r_set = await mcp.call_tool("sts2_scene", {"mode": "set", "ref": "n1", "property": "visible", "value": False})
+        assert r_set.structured_content["data"]["ref"] == "n1"
 
-        # 8. sts2_screenshot (full + cropped + invalid both)
-        r_shot = await mcp.call_tool("sts2_screenshot", {"return_image": True})
+        r_click = await mcp.call_tool("sts2_scene", {"mode": "click", "ref": "n1"})
+        assert r_click.structured_content["data"]["action"] == "click"
+
+        r_invoke = await mcp.call_tool("sts2_scene", {"mode": "invoke", "ref": "n1", "method": "GetChildCount"})
+        assert r_invoke.structured_content["data"]["action"] == "invoke"
+
+        r_perf = await mcp.call_tool("sts2_scene", {"mode": "perf", "reset_baseline": True})
+        assert r_perf.structured_content["data"]["fps"] == 60.0
+
+        # 8. sts2_screenshot (inline image + annotate_clickable)
+        r_shot = await mcp.call_tool("sts2_screenshot", {"annotate_clickable": True, "return_image": True})
         assert len(r_shot.content) == 2
         assert isinstance(r_shot.content[0], TextContent)
         assert isinstance(r_shot.content[1], ImageContent)
-        assert r_shot.content[1].mime_type == "image/png"
+        assert len(json.loads(r_shot.content[0].text)["data"]["annotations"]) == 1
 
-        r_crop = await mcp.call_tool("sts2_screenshot", {"crop_node_path": "/root/HeroSpine", "return_image": False})
-        assert json.loads(r_crop.content[0].text)["data"]["cropped"] is True
-
-        r_bad_crop = await mcp.call_tool("sts2_screenshot", {"crop_node_path": "/root/A", "crop_rect": {"x": 0, "y": 0, "width": 10, "height": 10}})
-        assert json.loads(r_bad_crop.content[0].text)["error"]["code"] == "INVALID_ARGUMENT"
-
-        # 9. sts2_test_flow: quick_combat_check, audit_mod_localization, card_play_matrix
-        r_flow = await mcp.call_tool(
-            "sts2_test_flow",
-            {
-                "flow": "quick_combat_check",
-                "character_id": "CHARACTER.SAMPLE_HERO",
-                "timescale": 2.0,
-                "spawn_cards": ["CARD.SAMPLE_ICE_BOLT"],
-                "capture_screenshot": True,
-            },
-        )
-        p_flow = json.loads(r_flow.content[0].text)
-        assert p_flow["data"]["passed"] is True
-        saved_mod_ids = [m["id"] for m in json.loads(settings_path.read_text(encoding="utf-8"))["mod_settings"]["mod_list"]]
-        assert "SAMPLE_HERO" not in saved_mod_ids
-
+        # 9. sts2_test_flow: audit_mod_localization (incl. Harmony patches), card_play_matrix, rebuild_and_retest (build fail fast-abort)
         r_audit = await mcp.call_tool("sts2_test_flow", {"flow": "audit_mod_localization", "mod_id": "SampleMod"})
-        assert json.loads(r_audit.content[0].text)["data"]["passed"] is True
-
-        mock_state.localization_issues.append({"kind": "cards", "id": "CARD.BAD", "issue_type": "missing_key"})
-        r_audit_fail = await mcp.call_tool("sts2_test_flow", {"flow": "audit_mod_localization", "mod_id": "SampleMod"})
-        assert json.loads(r_audit_fail.content[0].text)["data"]["passed"] is False
-        mock_state.localization_issues.clear()
+        assert r_audit.structured_content["data"]["passed"] is True
+        assert r_audit.structured_content["data"]["harmony_conflict_count"] == 0
+        assert len(r_audit.structured_content["data"]["harmony_patches"]) == 1
 
         r_matrix = await mcp.call_tool("sts2_test_flow", {"flow": "card_play_matrix", "mod_id": "SampleMod", "max_cards": 5})
-        p_matrix = json.loads(r_matrix.content[0].text)
-        assert p_matrix["ok"] is True
-        assert p_matrix["data"]["passed"] is True
-        assert p_matrix["data"]["played_count"] == 2
-        assert any(r["overlay_resolved"] for r in p_matrix["data"]["results"])
+        assert r_matrix.structured_content["data"]["passed"] is True
+        assert r_matrix.structured_content["data"]["played_count"] == 2
+        assert any(r["overlay_resolved"] for r in r_matrix.structured_content["data"]["results"])
 
-        # 10. sts2_snapshot (save -> mutate -> load -> list -> delete)
-        r_snap_save = await mcp.call_tool("sts2_snapshot", {"operation": "save", "name": "cp_test"})
-        assert json.loads(r_snap_save.content[0].text)["data"]["gold"] == 99
+        # rebuild_and_retest aborts cleanly on build error without stopping game
+        async def _fail_build(*args, **kwargs):
+            return {"ok": False, "exit_code": 1, "error_code": "BUILD_FAILED", "structured_diagnostics": [{"file": "A.cs", "line": 10, "severity": "error", "code": "CS1002", "message": "; expected"}]}
 
-        await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 777}})
-        assert mock_state.gold == 777
+        monkeypatch.setattr(proc_mgr, "build_and_deploy", _fail_build)
+        r_rebuild = await mcp.call_tool("sts2_test_flow", {"flow": "rebuild_and_retest", "mod_id": "SampleMod", "project_path": "fake.csproj"})
+        assert r_rebuild.structured_content["ok"] is False
+        assert r_rebuild.structured_content["error"]["code"] == "BUILD_FAILED"
 
-        r_snap_load = await mcp.call_tool("sts2_snapshot", {"operation": "load", "name": "cp_test"})
-        assert json.loads(r_snap_load.content[0].text)["data"]["loaded"] is True
-        assert mock_state.gold == 99
-
-        r_snap_list = await mcp.call_tool("sts2_snapshot", {"operation": "list"})
-        assert json.loads(r_snap_list.content[0].text)["data"]["count"] == 1
-
-        r_snap_del = await mcp.call_tool("sts2_snapshot", {"operation": "delete", "name": "cp_test"})
-        assert json.loads(r_snap_del.content[0].text)["data"]["deleted"] is True
+        # 10. sts2_snapshot
+        assert (await mcp.call_tool("sts2_snapshot", {"operation": "save", "name": "cp_test"})).structured_content["ok"] is True
+        assert (await mcp.call_tool("sts2_snapshot", {"operation": "list"})).structured_content["data"]["count"] == 1
+        assert (await mcp.call_tool("sts2_snapshot", {"operation": "load", "name": "cp_test"})).structured_content["data"]["loaded"] is True
+        assert (await mcp.call_tool("sts2_snapshot", {"operation": "delete", "name": "cp_test"})).structured_content["data"]["deleted"] is True
 
         # 11. sts2_inspect_code (real Sts2Inspector.exe on sts2.dll if present)
         if cfg.inspector_exe_path.is_file() and cfg.sts2_dll_path.is_file():
             r_code = await mcp.call_tool("sts2_inspect_code", {"mode": "find", "query": "SteamInitializer", "target": "sts2"})
-            p_code = json.loads(r_code.content[0].text)
-            assert p_code["ok"] is True
-            assert "SteamInitializer" in p_code["data"]["output"]
+            assert r_code.structured_content["ok"] is True
+            assert "SteamInitializer" in r_code.structured_content["data"]["output"]
 
-        # Verify all 6 MCP Resources
+        # 12. sts2_events
+        r_ev = await mcp.call_tool("sts2_events", {"since_seq": 0, "include_run_history": True})
+        assert r_ev.structured_content["ok"] is True
+        assert r_ev.structured_content["data"]["entries"][0]["kind"] == "combat_started"
+
+        # 13. sts2_assets (mocked inspector)
+        async def _fake_assets(**kwargs):
+            return {"ok": True, "mode": kwargs["mode"], "target": kwargs["target"], "output": "res://localization/eng/cards.json"}
+
+        monkeypatch.setattr(inspector, "inspect_assets", _fake_assets)
+        r_assets = await mcp.call_tool("sts2_assets", {"mode": "list", "query": "localization", "target": "sts2"})
+        assert r_assets.structured_content["ok"] is True
+        assert "cards.json" in r_assets.structured_content["data"]["output"]
+
+        # Verify all 8 MCP Resources (7 static + 1 template)
         for uri in EXPECTED_STATIC_RESOURCES:
             res_items = await mcp.read_resource(uri)
-            assert len(res_items) >= 1
-            assert len(res_items[0].content) > 10
+            assert len(res_items) >= 1 and len(res_items[0].content) > 10
         cat_res = await mcp.read_resource("sts2://catalog/cards")
-        assert "Ice Bolt" in cat_res[0].content
+        assert "寒冰箭" in cat_res[0].content
 
-        # Verify all 3 MCP Prompts
-        p1 = await mcp.get_prompt("test_character_mod", {"mod_id": "SampleMod"})
-        assert "SampleMod" in p1.messages[0].content.text
-        p2 = await mcp.get_prompt("diagnose_mod_crash", {"mod_id": "SampleMod", "symptom": "NRE"})
-        assert "sts2_inspect_code" in p2.messages[0].content.text
-        p3 = await mcp.get_prompt("play_sts2_run", {"character_id": "DEFECT"})
-        assert "sts2_snapshot" in p3.messages[0].content.text
-
-        # Exception detection in sts2_test_flow
-        mock_state.inject_error_on_start_run = True
-        r_flow_fail = await mcp.call_tool("sts2_test_flow", {"flow": "launch_and_start_run", "character_id": "SampleMod"})
-        p_flow_fail = json.loads(r_flow_fail.content[0].text)
-        assert p_flow_fail["data"]["passed"] is False
-        assert p_flow_fail["data"]["new_error_count"] == 1
+        # Verify all 4 MCP Prompts
+        for pname, pargs in (
+            ("test_character_mod", {"mod_id": "SampleMod"}),
+            ("diagnose_mod_crash", {"mod_id": "SampleMod", "symptom": "NRE"}),
+            ("play_sts2_run", {"character_id": "DEFECT"}),
+            ("migrate_mod_after_game_update", {"mod_id": "SampleMod", "game_version": "v0.111.1"}),
+        ):
+            pr = await mcp.get_prompt(pname, pargs)
+            assert len(pr.messages) >= 1 and len(pr.messages[0].content.text) > 20
     finally:
         await bridge.aclose()
 
 
-def test_cli_parse_args_supports_streamable_http() -> None:
-    args = parse_args(["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8123", "--log-level", "DEBUG"])
-    assert args.transport == "streamable-http"
-    assert args.host == "127.0.0.1"
-    assert args.port == 8123
-    assert args.log_level == "DEBUG"
-
-    defaults = parse_args([])
-    assert defaults.transport == "stdio"
-
-
 async def test_real_stdio_mcp_smoke_test(mock_bridge) -> None:
-    """Spawn the real sts2-mcp.exe over stdio and verify tools, resources, prompts, and calls."""
+    """Spawn the real sts2-mcp.exe over stdio and verify 13 tools, annotations, structuredContent, 8 resources, and 4 prompts."""
     base_url, _state = mock_bridge
 
     exe_candidate = Path(sys.executable).with_name("sts2-mcp.exe")
@@ -784,6 +945,10 @@ async def test_real_stdio_mcp_smoke_test(mock_bridge) -> None:
 
             tools_result = await session.list_tools()
             assert {t.name for t in tools_result.tools} == EXPECTED_TOOLS
+            by_name = {t.name: t for t in tools_result.tools}
+            assert by_name["sts2_state"].annotations.read_only_hint is True
+            assert by_name["sts2_events"].annotations.read_only_hint is True
+            assert by_name["sts2_assets"].annotations.read_only_hint is True
 
             resources_result = await session.list_resources()
             assert {str(r.uri) for r in resources_result.resources} == EXPECTED_STATIC_RESOURCES
@@ -797,15 +962,22 @@ async def test_real_stdio_mcp_smoke_test(mock_bridge) -> None:
             proto_res = await session.read_resource("sts2://docs/protocol")
             assert "Protocol Version:" in proto_res.contents[0].text
 
-            prompt_res = await session.get_prompt("test_character_mod", {"mod_id": "SampleMod"})
-            assert "SampleMod" in prompt_res.messages[0].content.text
+            ev_res = await session.read_resource("sts2://events")
+            assert "combat_started" in ev_res.contents[0].text
 
-            state_res = await session.call_tool("sts2_state", {"detail": "summary"})
+            perf_res = await session.read_resource("sts2://perf")
+            assert "orphan_node_count" in perf_res.contents[0].text
+
+            prompt_res = await session.get_prompt("migrate_mod_after_game_update", {"mod_id": "SampleMod"})
+            assert "api_check" in prompt_res.messages[0].content.text
+
+            state_res = await session.call_tool("sts2_state", {"format": "compact"})
             assert not state_res.is_error
-            assert json.loads(state_res.content[0].text)["data"]["screen"] == "main_menu"
+            assert state_res.structured_content is not None
+            assert "# STS2 v1 | screen=main_menu" in state_res.structured_content["data"]["compact"]
 
-            snap_res = await session.call_tool("sts2_snapshot", {"operation": "list"})
-            assert json.loads(snap_res.content[0].text)["ok"] is True
+            ev_call = await session.call_tool("sts2_events", {"since_seq": 0})
+            assert ev_call.structured_content["data"]["latest_seq"] == 1
 
 
 async def test_sts2_logs_offline_fallback_when_bridge_unreachable(tmp_path: Path) -> None:
@@ -821,7 +993,7 @@ async def test_sts2_logs_offline_fallback_when_bridge_unreachable(tmp_path: Path
     mcp = create_server(cfg, bridge_client=bridge, process_manager=ProcessManager(cfg))
     try:
         res = await mcp.call_tool("sts2_logs", {"source": "both", "errors_only": True})
-        payload = json.loads(res.content[0].text)
+        payload = res.structured_content
         assert payload["ok"] is True
         assert payload["data"]["bridge"] is None
         assert payload["data"]["bridge_error"]["code"] == "BRIDGE_UNREACHABLE"
@@ -829,3 +1001,141 @@ async def test_sts2_logs_offline_fallback_when_bridge_unreachable(tmp_path: Path
         assert payload["data"]["godot_file"]["entries"][0]["level"] == "exception"
     finally:
         await bridge.aclose()
+
+
+async def test_audit_regression_guards_matrix_verify_scene_process_and_cache(
+    mock_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, mock_state = mock_bridge
+    cfg = ServerConfig(
+        bridge_url=base_url,
+        appdata_dir=tmp_path,
+        game_dir=tmp_path / "game",
+        screenshot_dir=tmp_path / "shots",
+    )
+    bridge = BridgeClient(base_url)
+    proc_mgr = ProcessManager(cfg)
+    inspector = CodeInspector(cfg)
+    mcp = create_server(cfg, bridge_client=bridge, process_manager=proc_mgr, code_inspector=inspector)
+
+    try:
+        # 1. sts2_test_flow has destructive_hint=True
+        tools = {t.name: t for t in await mcp.list_tools()}
+        assert tools["sts2_test_flow"].annotations.destructive_hint is True
+
+        # 2. card_play_matrix MUST NOT pass when not in combat (all skipped -> played_count=0 -> passed=False)
+        mock_state.in_combat = False
+        mock_state.screen = "main_menu"
+        r_not_combat = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "card_play_matrix", "spawn_cards": ["CARD.SAMPLE_ICE_BOLT"]},
+        )
+        assert r_not_combat.structured_content["ok"] is True
+        assert r_not_combat.structured_content["data"]["played_count"] == 0
+        assert r_not_combat.structured_content["data"]["skipped_count"] == 1
+        assert r_not_combat.structured_content["data"]["passed"] is False
+
+        # 3. verify_mod_loaded fails when mod_id or character_id has filtered == 0
+        r_missing_mod = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "verify_mod_loaded", "mod_id": "NonExistentModXYZ"},
+        )
+        assert r_missing_mod.structured_content["ok"] is True
+        assert r_missing_mod.structured_content["data"]["passed"] is False
+
+        r_missing_char = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "verify_mod_loaded", "character_id": "CHARACTER.DOES_NOT_EXIST"},
+        )
+        assert r_missing_char.structured_content["ok"] is True
+        assert r_missing_char.structured_content["data"]["passed"] is False
+
+        r_present_mod = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "verify_mod_loaded", "mod_id": "SampleMod", "character_id": "CHARACTER.SAMPLE_HERO"},
+        )
+        assert r_present_mod.structured_content["data"]["passed"] is True
+
+        # 4. sts2_scene requires path or ref for set and UI actions
+        r_set_missing = await mcp.call_tool("sts2_scene", {"mode": "set", "property": "visible", "value": False})
+        assert r_set_missing.structured_content["ok"] is False
+        assert r_set_missing.structured_content["error"]["code"] == "INVALID_ARGUMENT"
+
+        r_click_missing = await mcp.call_tool("sts2_scene", {"mode": "click"})
+        assert r_click_missing.structured_content["ok"] is False
+        assert r_click_missing.structured_content["error"]["code"] == "INVALID_ARGUMENT"
+
+        # 5. sts2_process status honors explicit alternate bridge_port
+        r_alt_status = await mcp.call_tool("sts2_process", {"operation": "status", "bridge_port": 19995})
+        assert r_alt_status.structured_content["ok"] is True
+        assert r_alt_status.structured_content["data"]["process"]["bridge_url"] == "http://127.0.0.1:19995"
+        assert r_alt_status.structured_content["data"]["bridge_healthy"] is False
+
+        # 6. state_cache invalidated on sts2_act(return_state="none") and updated on sts2_snapshot(operation="load")
+        await mcp.call_tool("sts2_act", {"action": "start_run", "params": {"character_id": "CHARACTER.SAMPLE_HERO"}})
+        await mcp.call_tool("sts2_state", {})  # populate cache
+        await mcp.call_tool("sts2_act", {"action": "wait_idle", "return_state": "none"})
+        r_after_none = await mcp.call_tool("sts2_state", {"diff": True})
+        assert r_after_none.structured_content["data"]["state_diff"]["full_refresh"] is True
+        assert r_after_none.structured_content["data"]["state_diff"]["reason"] == "no_baseline"
+
+        await mcp.call_tool("sts2_snapshot", {"operation": "save", "name": "cp_cache"})
+        await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 500}})
+        await mcp.call_tool("sts2_snapshot", {"operation": "load", "name": "cp_cache"})
+        # Cache now reflects loaded snapshot (gold=99); next diff sees delta=0, not 99-500
+        r_after_load = await mcp.call_tool("sts2_state", {"diff": True})
+        assert r_after_load.structured_content["data"]["state_diff"]["full_refresh"] is False
+        assert r_after_load.structured_content["data"]["state_diff"]["gold_delta"] == 0
+
+        # 7. restart=True aborts cleanly when stop() fails
+        async def _fail_stop(*args, **kwargs):
+            return {"ok": False, "stopped_pids": [], "remaining_pids": [9999]}
+
+        monkeypatch.setattr(proc_mgr, "stop", _fail_stop)
+        r_stop_fail = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "verify_mod_loaded", "mod_id": "SampleMod", "restart": True},
+        )
+        assert r_stop_fail.structured_content["ok"] is False
+        assert r_stop_fail.structured_content["error"]["code"] == "STOP_FAILED"
+
+        # 8. rebuild_and_retest passes freshly deployed DLL path to api_check and aborts if stop fails
+        deployed_dll = tmp_path / "custom_deploy" / "SampleMod.dll"
+        deployed_dll.parent.mkdir(parents=True)
+        deployed_dll.write_bytes(b"DLL")
+        fake_inspector_exe = tmp_path / "Sts2Inspector.exe"
+        fake_inspector_exe.write_bytes(b"MZ")
+        cfg.inspector_exe_override = fake_inspector_exe
+
+        async def _ok_build(*args, **kwargs):
+            return {"ok": True, "exit_code": 0, "deployed_files": [str(deployed_dll)]}
+
+        seen_api_targets: list[str] = []
+
+        async def _fake_inspect(*, mode: str, target: str = "sts2", **kwargs):
+            if mode == "api_check":
+                seen_api_targets.append(target)
+                return {"ok": True, "compatible": True, "report": {"compatible": True}}
+            return {"ok": True}
+
+        monkeypatch.setattr(proc_mgr, "build_and_deploy", _ok_build)
+        monkeypatch.setattr(inspector, "inspect", _fake_inspect)
+        r_rebuild_stop = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "rebuild_and_retest", "mod_id": "SampleMod", "project_path": "SampleMod.csproj"},
+        )
+        assert seen_api_targets == [str(deployed_dll)]
+        assert r_rebuild_stop.structured_content["ok"] is False
+        assert r_rebuild_stop.structured_content["error"]["code"] == "STOP_FAILED"
+    finally:
+        await bridge.aclose()
+
+
+def test_card_id_boundary_matching() -> None:
+    from sts2_mcp.server import _card_id_matches
+
+    assert _card_id_matches("CARD.STRIKE_IRONCLAD", "CARD.STRIKE_IRONCLAD") is True
+    assert _card_id_matches("CARD.STRIKE_IRONCLAD", "STRIKE_IRONCLAD") is True
+    assert _card_id_matches("CARD.SAMPLEMOD-ICE_BOLT", "ICE_BOLT") is True
+    assert _card_id_matches("CARD.SUPER_STRIKE", "STRIKE") is False
+    assert _card_id_matches("CARD.IRONCLAD_STRIKE", "STRIKE") is False

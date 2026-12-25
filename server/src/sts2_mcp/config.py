@@ -102,14 +102,18 @@ def discover_sts2_game_dir() -> Path:
     return FALLBACK_GAME_DIR
 
 
-DEFAULT_GAME_DIR = discover_sts2_game_dir()
-
-
 def _default_appdata_dir() -> Path:
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "SlayTheSpire2"
     return Path.home() / "AppData" / "Roaming" / "SlayTheSpire2"
+
+
+def _resolve_default_appdata_dir() -> Path:
+    env_appdata = os.environ.get("STS2_APPDATA_DIR", "").strip()
+    if env_appdata:
+        return Path(env_appdata)
+    return _default_appdata_dir()
 
 
 def _default_workspace_root() -> Path:
@@ -137,9 +141,8 @@ def _default_screenshot_dir(workspace_root: Path) -> Path:
     explicit = os.environ.get("STS2_MCP_SCREENSHOT_DIR", "").strip()
     if explicit:
         return Path(explicit)
-    candidate = workspace_root / "screenshots"
-    if workspace_root.exists():
-        return candidate
+    if (workspace_root / "bridge").is_dir():
+        return workspace_root / "screenshots"
     return Path(tempfile.gettempdir()) / "sts2_mcp_screenshots"
 
 
@@ -149,17 +152,28 @@ class ServerConfig:
 
     bridge_url: str = ""
     bridge_port: int | None = None
-    game_dir: Path = field(default_factory=discover_sts2_game_dir)
-    appdata_dir: Path = field(default_factory=lambda: Path(os.environ.get("STS2_APPDATA_DIR", str(_default_appdata_dir()))))
+    game_dir: Path | None = None
+    appdata_dir: Path = field(default_factory=_resolve_default_appdata_dir)
     settings_path_override: Path | None = None
     workspace_root: Path = field(default_factory=_default_workspace_root)
     bridge_project_override: Path | None = None
     inspector_exe_override: Path | None = None
+    sts2_dll_override: Path | None = None
+    base_pck_override: Path | None = None
     screenshot_dir: Path | None = None
     steam_app_id: str = field(default_factory=lambda: os.environ.get("STS2_STEAM_APP_ID", DEFAULT_STEAM_APP_ID).strip() or DEFAULT_STEAM_APP_ID)
-    http_timeout_s: float = 15.0
+    http_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        game_dir_explicit = self.game_dir is not None
+        if self.game_dir is None:
+            self.game_dir = discover_sts2_game_dir()
+        else:
+            self.game_dir = Path(self.game_dir)
+
+        self.appdata_dir = Path(self.appdata_dir)
+        self.workspace_root = Path(self.workspace_root)
+
         if self.bridge_url:
             self.bridge_url = self.bridge_url.rstrip("/")
             if self.bridge_port is None:
@@ -190,26 +204,53 @@ class ServerConfig:
             env_settings = os.environ.get("STS2_SETTINGS_PATH", "").strip()
             if env_settings:
                 self.settings_path_override = Path(env_settings)
+        else:
+            self.settings_path_override = Path(self.settings_path_override)
 
         if self.bridge_project_override is None:
             env_proj = os.environ.get("STS2_BRIDGE_PROJECT", "").strip()
             if env_proj:
                 self.bridge_project_override = Path(env_proj)
+        else:
+            self.bridge_project_override = Path(self.bridge_project_override)
 
         if self.inspector_exe_override is None:
             env_inspector = os.environ.get("STS2_INSPECTOR_EXE", "").strip()
             if env_inspector:
                 self.inspector_exe_override = Path(env_inspector)
+        else:
+            self.inspector_exe_override = Path(self.inspector_exe_override)
+
+        if self.sts2_dll_override is None and not game_dir_explicit:
+            env_dll = os.environ.get("STS2_DLL", "").strip()
+            if env_dll:
+                self.sts2_dll_override = Path(env_dll)
+        elif self.sts2_dll_override is not None:
+            self.sts2_dll_override = Path(self.sts2_dll_override)
+
+        if self.base_pck_override is None and not game_dir_explicit:
+            env_pck = os.environ.get("STS2_PCK", "").strip()
+            if env_pck:
+                self.base_pck_override = Path(env_pck)
+        elif self.base_pck_override is not None:
+            self.base_pck_override = Path(self.base_pck_override)
 
         if self.screenshot_dir is None:
             self.screenshot_dir = _default_screenshot_dir(self.workspace_root)
+        else:
+            self.screenshot_dir = Path(self.screenshot_dir)
 
-        env_timeout = os.environ.get("STS2_MCP_HTTP_TIMEOUT_S", "").strip()
-        if env_timeout:
-            try:
-                self.http_timeout_s = max(1.0, float(env_timeout))
-            except ValueError:
-                pass
+        if self.http_timeout_s is None:
+            resolved_timeout = 15.0
+            env_timeout = os.environ.get("STS2_MCP_HTTP_TIMEOUT_S", "").strip()
+            if env_timeout:
+                try:
+                    resolved_timeout = max(1.0, float(env_timeout))
+                except ValueError:
+                    pass
+            self.http_timeout_s = resolved_timeout
+        else:
+            self.http_timeout_s = max(0.1, float(self.http_timeout_s))
 
     @property
     def game_exe(self) -> Path:
@@ -247,7 +288,31 @@ class ServerConfig:
 
     @property
     def sts2_dll_path(self) -> Path:
+        if self.sts2_dll_override is not None:
+            return self.sts2_dll_override
+        assert self.game_dir is not None
         return self.game_dir / "data_sts2_windows_x86_64" / "sts2.dll"
+
+    @property
+    def base_pck_path(self) -> Path:
+        if self.base_pck_override is not None:
+            return self.base_pck_override
+        assert self.game_dir is not None
+        primary = self.game_dir / "SlayTheSpire2.pck"
+        if primary.is_file():
+            return primary
+        if self.game_dir.is_dir():
+            pcks = sorted(self.game_dir.glob("*.pck"))
+            if pcks:
+                return pcks[0]
+        return primary
+
+    @property
+    def snapshot_dir(self) -> Path:
+        explicit = os.environ.get("STS2_MCP_SNAPSHOT_DIR", "").strip()
+        if explicit:
+            return Path(explicit)
+        return Path(tempfile.gettempdir()) / "sts2_mcp_snapshots"
 
     @property
     def protocol_doc_path(self) -> Path:
