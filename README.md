@@ -6,11 +6,13 @@
 
 *无需屏幕取色、无需模拟键鼠、无需抢占窗口焦点 — 让 AI 直接通过游戏原生 API、Godot SceneTree 与离线反编译引擎驱动和调试 Slay the Spire 2。*
 
+<p><strong>中文</strong> | <a href="./README_EN.md">English</a></p>
+
 <p>
   <img src="https://img.shields.io/badge/Slay_the_Spire_2-v0.111.1-c84b31?style=flat-square" alt="Slay the Spire 2 v0.111.1" />
-  <img src="https://img.shields.io/badge/Version-v0.3.0-2563eb?style=flat-square" alt="Version v0.3.0" />
+  <img src="https://img.shields.io/badge/Version-v0.4.0-2563eb?style=flat-square" alt="Version v0.4.0" />
   <img src="https://img.shields.io/badge/MCP_SDK-v2_(stdio_%7C_HTTP)-7c3aed?style=flat-square" alt="MCP SDK v2" />
-  <img src="https://img.shields.io/badge/Protocol-v1.2_(18_Routes)-0891b2?style=flat-square" alt="HTTP Protocol v1.2" />
+  <img src="https://img.shields.io/badge/Protocol-v1.3_(18_Routes)-0891b2?style=flat-square" alt="HTTP Protocol v1.3" />
   <img src="https://img.shields.io/badge/.NET-9.0-512bd4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 9" />
   <img src="https://img.shields.io/badge/Python-3.10+-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
@@ -38,7 +40,9 @@
 | **交互方式** | 截屏 OCR + 模拟键鼠，窗口必须置顶且极易点偏 | **游戏原生 API + Godot SceneTree**，后台无焦点稳定执行 |
 | **Token 消耗** | 每步上传高清截图或冗长 JSON，长局上下文迅速膨胀 | **`format="compact"` 高密度 Markdown 常规省 65%–80%（完整战斗最高省 94%）** + `diff=True` 增量变更 |
 | **Mod 调试闭环** | 改代码 → 手工编译 → 重启游戏 → 进图摸牌 → 翻日志 | **`rebuild_and_retest` 一键闭环**：编译 → 离线 `api_check` → 重启 → 诊断 → 出牌矩阵 → 泄漏检测 |
-| **版本更新排查** | 游戏更新后进游戏撞崩溃，逐个猜哪个签名改了 | **纯 C# 离线引擎 `Sts2Inspector`**，无需启动游戏即可反编译 `sts2.dll`、查调用图、扫 API 漂移与读 `.pck` |
+| **版本更新排查** | 游戏更新后进游戏撞崩溃，逐个猜哪个签名改了 | **纯 C# 离线引擎 `Sts2Inspector`**，无需启动游戏即可反编译 `sts2.dll`、查调用图、对比跨版本 **`diff`** Breaking Changes、扫 `api-check` 漂移与 **`pck-audit`** 资产完整性 |
+| **Mod 机制回归** | 手工反复开局测卡，或只测“不崩溃”不测数值 | **声明式场景断言引擎**（`examples/scenarios/`、`mod_scenario_runner.py`、`run_scenarios`）自动验证 HP/格挡/能力/事件因果顺序与 0 异常 |
+| **联机与基准评估** | 联机投票/同步难复现，打塔策略缺统一量化指标 | **本地 ENet 双开 Co-op 闭环**（`coop_host`/`coop_join`/`coop_ready`/`undo_end_turn`、`coop_dual_test.py`）+ **多策略爬塔 Benchmark Harness**（`run_benchmark.py`） |
 | **存档安全性** | 手工或脚本误操作容易覆盖真实进度 | **`should_save: false` 零落盘开局** + 独立快照目录，绝不触碰玩家真实存档 |
 
 ### 适用人群
@@ -52,12 +56,12 @@
 
 1. **省 Token 的原生感知与因果事件流**
    `sts2_state` 支持 `format="compact"` Markdown 与会话缓存 `diff=True` 增量变更；`sts2_events` 实时记录 `CombatManager.History` 全部 **17 种强类型战斗事件**、战斗生命周期与 `MapPointHistory`，告别“看前后快照猜过程”。
-2. **零硬编码 Mod 热回归与离线 `.dll`/`.pck` 分析**
-   纯 `.NET 9` 离线引擎 `Sts2Inspector.exe`（无需 `ilspycmd` 或 GDRE Tools）直接反编译 `sts2.dll` / Mod DLL、追踪折叠 `async` 状态机的调用图、扫描 `TypeRef`/`MemberRef`/`[HarmonyPatch]` 版本漂移，并原生读取 Godot 4 `GDPC` `.pck` 资产与本地化表。
-3. **无焦点视觉标注、自定义 UI 交互与帧级调试**
-   支持 `clickable_only` 发现与短句柄 `ref`（`n0`/`n1`）点击任意自定义 Mod UI；`sts2_screenshot(annotate_clickable=True)` 在离屏副本上绘制可点击边框标注；`pause_tree` / `step_frames` 精确步进 1–120 帧调试 Spine 动画与 VFX；`perf` 监控 FPS、Draw Calls、VRAM、孤儿节点与 .NET GC 泄漏差值。
-4. **克制而完备的 MCP SDK v2 工程体验**
-   拒绝 60–150 工具的 Schema 爆炸，将全能力收敛为 **13 Tools / 8 Resources / 4 Prompts**；全量声明 MCP v2 `ToolAnnotations`（7 个纯只读工具支持客户端自动放行）、`structuredContent` 与 `Context` 进度流，兼容 `stdio` 与 `streamable-http`，并提供 `sts2-mcp doctor` 与 `sts2-mcp init-config`。
+2. **零硬编码 Mod 热回归、声明式断言与离线 `.dll`/`.pck` 审计**
+   纯 `.NET 9` 离线引擎 `Sts2Inspector.exe`（无需 `ilspycmd` 或 GDRE Tools）支持反编译、调用图、**跨版本 `sts2.dll` Breaking Changes `diff`**（含 `--mod` 影响面交集）、`api-check` 漂移检测，以及 **`pck-audit` 资产完整性审计**（`.tscn`/`.tres` 大小写/缺图、Spine 三件套、`.import`/`.remap`、本地化 JSON 与 DLL `res://` 引用）；配合 **`scenario_runner`** 支持 JSON/YAML 声明式数值与事件顺序断言。
+3. **无焦点视觉标注、帧步进与本地 ENet Co-op 联机闭环**
+   支持 `clickable_only` + 短句柄 `ref` 交互任意自定义 Mod UI、`annotate_clickable=True` 离屏标注截图、`pause_tree` / `step_frames` 逐帧调试、`perf` 孤儿节点泄漏监控，以及完整的 **本地 ENet Co-op 闭环**（零落盘建房/加入/就绪、地图投票与取消、共享事件/宝箱遗物投票、`undo_end_turn`、`vote_next_act`、`run.multiplayer` 实时同步状态）。
+4. **克制而完备的 MCP SDK v2 与开源工程体验**
+   坚持 **13 Tools / 8 Resources / 4 Prompts** 零膨胀工具面；全量声明 MCP v2 `ToolAnnotations`、`structuredContent` 与 `Context` 进度流；提供 `sts2-mcp setup`（支持本地构建或 `--from-zip` / `--release-tag` 免编译部署）、`sts2-mcp doctor`、`sts2-mcp init-config`，以及 GitHub Actions CI/Release 与 `check_sanitization.py` 脱敏门禁。
 
 > [!IMPORTANT]
 > **安全与存档隔离承诺**
@@ -98,9 +102,17 @@ python -m venv .\server\.venv
 .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev]"
 ```
 
-### Step 3：运行 7 项只读环境体检
+### Step 3：一键部署（或从预编译包安装）并运行环境体检
 
 ```powershell
+# 方式 A：在源码仓库中一键构建部署并自动启用 settings.save（支持 --dry-run 预览）
+.\server\.venv\Scripts\sts2-mcp.exe setup --build
+
+# 方式 B：免 .NET SDK，从预编译 zip 或 GitHub Release 安装 Bridge Mod
+.\server\.venv\Scripts\sts2-mcp.exe setup --from-zip ".\dist\release\Sts2McpBridge-v0.4.0.zip"
+# 或：.\server\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.0
+
+# 运行 8 项只读环境体检
 .\server\.venv\Scripts\sts2-mcp.exe doctor
 # 需要机器可读输出时：
 .\server\.venv\Scripts\sts2-mcp.exe doctor --json
@@ -214,20 +226,20 @@ python -m venv .\server\.venv
 flowchart TB
     Client["AI / MCP 客户端 & 自动化脚本<br/>(Claude Desktop / Claude Code / Cursor / VS Code / Antigravity / scripts/)"]
 
-    subgraph ServerLayer["Python FastMCP Server (server/, v0.3.0, MCP SDK v2)"]
-        MCP["sts2-mcp CLI & Server<br/>13 Tools · 8 Resources · 4 Prompts<br/>compact Markdown / diff / doctor / init-config"]
-        Proc["进程与配置管理<br/>SteamAppId 注入 · 窗口化 · settings.save 自动备份"]
+    subgraph ServerLayer["Python FastMCP Server (server/, v0.4.0, MCP SDK v2)"]
+        MCP["sts2-mcp CLI & Server<br/>13 Tools · 8 Resources · 4 Prompts<br/>compact/diff · scenario_runner · setup/doctor/init-config"]
+        Proc["进程与配置管理<br/>SteamAppId 注入 · 多实例端口 · settings.save 自动备份"]
     end
 
     subgraph OfflineLayer["离线分析引擎 (无需启动游戏)"]
-        Inspector["Sts2Inspector.exe (.NET 9, v0.3.0)<br/>sts2.dll 反编译 / 调用图 / api-check<br/>纯 C# Godot 4 .pck 读取与本地化审计"]
+        Inspector["Sts2Inspector.exe (.NET 9, v0.4.0)<br/>sts2.dll 反编译 / 调用图 / diff / api-check<br/>纯 C# Godot 4 .pck 读取与 pck-audit 资产审计"]
         OfflineFiles["sts2.dll · SlayTheSpire2.pck · Mod DLL/PCK · godot.log"]
     end
 
     subgraph GameLayer["游戏内 C# Bridge Mod (bridge/, .NET 9, 127.0.0.1:15526)"]
-        Http["HttpBridgeServer (Protocol v1.2, 18 Routes)<br/>+ MainThreadDispatcher (CallDeferred) + 变更互斥锁"]
-        Core["StateReader · ActionExecutor (16 Actions / wait_for)<br/>EventRecorder (17 CombatHistory) · SnapshotManager"]
-        Debug["SceneInspector (短 ref / 自定义 UI / 标注截图) · PerfMonitor<br/>ModDiagnostics (Harmony 冲突) · DevConsole & 帧步进"]
+        Http["HttpBridgeServer (Protocol v1.3, 18 Routes)<br/>+ MainThreadDispatcher (CallDeferred) + 变更互斥锁"]
+        Core["StateReader (含 Co-op multiplayer) · ActionExecutor (18 Actions / wait_for)<br/>CoopLobbyManager (ENet) · EventRecorder (17 CombatHistory) · SnapshotManager"]
+        Debug["SceneInspector (短 ref / 自定义 UI / 标注截图) · PerfMonitor<br/>ModDiagnostics (Harmony 冲突) · DevConsole (24 Helpers & 帧步进)"]
     end
 
     Client <-->|"MCP JSON-RPC<br/>(stdio [默认] / streamable-http)"| MCP
@@ -244,44 +256,55 @@ flowchart TB
 
 ```text
 sts2_mcp/
-├── bridge/                        # 游戏内 C# (.NET 9) HTTP Bridge Mod (v0.3.0)
+├── .github/workflows/             # GitHub Actions CI（Python/Inspector/脱敏门禁）与 Tag Release 打包
+├── bridge/                        # 游戏内 C# (.NET 9) HTTP Bridge Mod (v0.4.0 / Protocol v1.3)
 │   ├── Sts2McpBridge.csproj       # 自动探测 sts2.dll / GodotSharp.dll / 0Harmony.dll，支持 DeployToGame=true
 │   ├── Sts2McpBridge.json         # 纯 DLL Mod 清单 (has_pck: false, has_dll: true, affects_gameplay: false)
 │   ├── ModEntry.cs                # [ModInitializer] 入口、18 个 HTTP 路由与变更互斥锁
 │   ├── HttpBridgeServer.cs        # 本地回环 HttpListener JSON 服务、Origin/CSRF 防护与统一响应封装
 │   ├── MainThreadDispatcher.cs    # Godot 主线程 CallDeferred 安全调度器
-│   ├── BridgeRuntimeNode.cs       # SceneTree.ProcessFrame 帧步进与暂停控制器
-│   ├── StateReader.cs             # 全界面/联机 players[]/战斗(球体、Osty、来袭伤害)/选卡/商店/营地/宝箱状态
-│   ├── ActionExecutor.cs          # 16 种原生动作（单步/批处理、乐观锁、wait_for 谓词等待、ActionQueue 结算）
+│   ├── BridgeRuntimeNode.cs       # SceneTree.ProcessFrame 帧步进、暂停与 ENet Co-op 帧泵控制器
+│   ├── CoopLobbyManager.cs        # 本地 ENet Co-op StartRunLobby 建房/加入/就绪与零落盘联机开局
+│   ├── StateReader.cs             # 全界面/联机 coop_lobby & run.multiplayer/战斗/选卡/商店/营地/宝箱状态
+│   ├── ActionExecutor.cs          # 18 种原生动作（单步/批处理、乐观锁、Co-op 投票与 undo_end_turn、wait_for）
 │   ├── EventRecorder.cs           # 线程安全事件环缓冲（17 类 CombatHistory + 生命周期 + MapPointHistory）
 │   ├── PerfMonitor.cs             # Godot Performance.GetMonitor + .NET GC + 孤儿节点基线差值监控
 │   ├── SnapshotManager.cs         # 隔离式 Run 快照保存/加载/列举/删除（零落盘恢复）
 │   ├── ModDiagnostics.cs          # GET /mod/diagnose：Mod 加载、实体计数、3 层本地化与 Harmony 补丁冲突审计
-│   ├── DevConsoleBridge.cs        # 原生 DevConsole 与 18 个高层测试助手（含 pause_tree / step_frames）
+│   ├── DevConsoleBridge.cs        # 原生 DevConsole 与 24 个高层测试助手（含 pause_tree / step_frames / coop_*）
 │   ├── CatalogReader.cs           # 基于 ModelDb.All 的动态实体目录（自动包含所有 Mod 实体）
 │   ├── SceneInspector.cs          # SceneTree 短 ref/过滤、POST /scene/action、Spine 动画、裁剪与标注截图
 │   ├── LogBuffer.cs               # 线程安全日志与异常环形缓冲区 (Log.LogCallback + 全局异常钩子)
 │   ├── BridgeConfig.cs            # 环境变量加载与回环地址校验
 │   ├── BridgeException.cs         # 规范化 HTTP 状态码与错误码异常体系
 │   ├── GameHelpers.cs             # ModelDb 解析、本地化文本与 BBCode 清理辅助
-│   └── ProtocolModels.cs          # Protocol v1.2 请求/响应 DTO 与参数解析器
-├── server/                        # Python FastMCP Server (v0.3.0, mcp >= 2.0)
-│   ├── pyproject.toml             # 包配置与 CLI 入口 sts2-mcp
+│   └── ProtocolModels.cs          # Protocol v1.3 请求/响应 DTO 与参数解析器
+├── server/                        # Python FastMCP Server (v0.4.0, mcp >= 2.0)
+│   ├── pyproject.toml             # PyPI 就绪包配置与 CLI 入口 sts2-mcp
 │   ├── README.md                  # Server 子模块安装、CLI 与单测说明
-│   ├── src/sts2_mcp/              # server.py / bridge_client.py / state_formatter.py / doctor.py / code_inspector.py / process_manager.py / config.py / models.py / cli.py
-│   └── tests/                     # 48 项 pytest 单元、stdio、compact/diff、doctor 与离线反编译测试
-├── scripts/                       # 4 个独立真机验证、Mod 回归与零 LLM 自动游玩脚本
+│   ├── src/sts2_mcp/              # server.py / bridge_client.py / state_formatter.py / scenario_runner.py / doctor.py / code_inspector.py / process_manager.py / config.py / models.py / cli.py
+│   └── tests/                     # 68 项 pytest 单元、stdio、HTTP E2E、scenario_runner、setup/doctor 与离线分析测试
+├── examples/
+│   └── scenarios/                 # 声明式卡牌/遗物/能力行为断言示例套件（Ironclad & Defect）
+├── scripts/                       # 独立真机验证、Mod 回归、场景断言、多策略 Benchmark、Co-op 与发版脚本
+│   ├── check_sanitization.py      # 公共仓脱敏与全模块版本对齐门禁
+│   ├── package_release.py         # Release 预编译产物打包与 SHA256 生成
 │   ├── live_smoke_test.py         # 快速真机 MCP stdio 冒烟测试
-│   ├── live_full_suite.py         # 全能力端到端真机集成测试套件（覆盖全部 v0.3.0 / Protocol v1.2 特性）
-│   ├── mod_card_tester.py         # 角色/Mod 全卡牌回归测试（api-check + Harmony + 孤儿节点泄漏 + 事件追踪报告）
-│   └── auto_play_bot.py           # 零 LLM 确定性启发式自动游玩机器人（含 /events 遥测与 --use-compact）
+│   ├── live_full_suite.py         # 全能力端到端真机集成测试套件（覆盖全部 v0.4.0 / Protocol v1.3 特性）
+│   ├── mod_scenario_runner.py     # 声明式场景行为断言 CLI 执行器
+│   ├── mod_card_tester.py         # 角色/Mod 全卡牌回归（api-check + pck-audit + Harmony + 孤儿节点泄漏）
+│   ├── auto_play_bot.py           # 零 LLM 确定性启发式自动游玩机器人（含 /events 遥测与 --use-compact）
+│   ├── run_benchmark.py           # 多策略多种子爬塔 Benchmark Harness + Token 节省统计
+│   └── coop_dual_test.py          # 双开本地 ENet Co-op 联机端到端测试脚本
 ├── tools/
-│   └── Sts2Inspector/             # .NET 9 离线工具（v0.3.0）：.dll 反编译/调用图/API 漂移检测 + 纯 C# Godot 4 .pck 读取器
+│   └── Sts2Inspector/             # .NET 9 离线工具（v0.4.0）：反编译 / 调用图 / 跨版本 diff / api-check / .pck 读取与 pck-audit
 ├── docs/
-│   ├── protocol.md                # Bridge <-> Server HTTP JSON 协议规范 (v1.2, 18 路由)
-│   ├── sts2-api-notes.md          # STS2 v0.111.1 已验证的 sts2.dll API 与内部机制参考手册
-│   └── mcp-design-benchmark.md    # 13 款标杆 MCP 调研与 v0.3.0 架构设计记录 (ADR)
+│   ├── protocol.md                # Bridge <-> Server HTTP JSON 协议规范 (v1.3, 18 路由 + Co-op)
+│   ├── sts2-api-notes.md          # STS2 v0.111.1 已验证的 sts2.dll API 与 Co-op/ENet 内部机制手册
+│   └── mcp-design-benchmark.md    # 13 款标杆 MCP 调研与架构设计记录 (ADR)
 ├── AGENTS.md                      # 仓库开发、协议对齐与公共仓脱敏规范
+├── CHANGELOG.md                   # Keep a Changelog 版本变更记录
+├── README.md / README_EN.md       # 中英双语完整文档
 └── LICENSE                        # MIT License
 ```
 
@@ -308,16 +331,16 @@ sts2_mcp/
 | 1 | `sts2_process` | `destructive` | 游戏进程、Mod 编译部署与 `settings.save`：`operation`（`status` / `launch` / `stop` / `restart` / `build_and_deploy` / `ensure_mod_enabled`），支持 `bridge_port` 多实例端口、`deploy_dir`、结构化 MSBuild `file:line:col` 诊断与 `Context` 进度流 |
 | 2 | `sts2_logs` | `read_only` | 在线日志环缓冲与离线 `godot.log` 堆栈解析：`source`（`bridge` / `godot_file` / `both`）、`since_seq`、`level`、`contains`、`category`、`errors_only`（游戏崩溃后仍可离线读取） |
 | 3 | `sts2_state` | `read_only` | 结构化游戏状态快照与合法动作：`detail`（`summary` / `standard` / `full`）、`format`（`json` / `compact`）、`diff=True`；涵盖充能球、Osty 宠物、来袭总伤害、卡牌附魔/诅咒/星能费用、真实 `CardSelectorPrefs`、联机 `run.players[]` |
-| 4 | `sts2_act` | `stateful` | 执行单步或批量原生动作（16 种）：`start_run`（默认 `should_save: false`）、`abandon_run`、`continue_run`、`play_card`、`use_potion`、`discard_potion`、`end_turn`、`choose_option`、`choose_cards`（`confirm`/`cancel`）、`proceed`、`skip`、`map_move`、`open_map`、`close_map`、`wait_idle`、`wait_for`；支持 `expected_state_version`、`return_state="compact"`、`return_diff=True` |
-| 5 | `sts2_debug` | `destructive` | 原生 `DevConsole`（`mode="console"`）与 18 个测试助手（`mode="helper"`）：`set_timescale`、`spawn_card`、`spawn_relic`、`spawn_potion`、`set_hp`、`set_gold`、`set_energy`、`set_block`、`apply_power`、`kill_all_enemies`、`win_combat`、`start_encounter`、`open_room`、`draw_cards`、`heal_full`、`pause_tree`、`step_frames`、`list_helpers` |
+| 4 | `sts2_act` | `stateful` | 执行单步或批量原生动作（18 种）：`start_run`（默认 `should_save: false`）、`abandon_run`、`continue_run`、`play_card`、`use_potion`、`discard_potion`、`end_turn`、`undo_end_turn`（Co-op）、`choose_option`、`choose_cards`（`confirm`/`cancel`）、`proceed`、`skip`、`map_move`（支持 `cancel_vote`）、`vote_next_act`（Co-op）、`open_map`、`close_map`、`wait_idle`、`wait_for`（含 Co-op 谓词）；支持 `expected_state_version`、`return_state="compact"`、`return_diff=True` |
+| 5 | `sts2_debug` | `destructive` | 原生 `DevConsole`（`mode="console"`）与 24 个测试助手（`mode="helper"`）：`set_timescale`、`spawn_card`、`spawn_relic`、`spawn_potion`、`set_hp`、`set_gold`、`set_energy`、`set_block`、`apply_power`、`kill_all_enemies`、`win_combat`、`start_encounter`、`open_room`、`draw_cards`、`heal_full`、`pause_tree`、`step_frames`、`coop_host`、`coop_join`、`coop_ready`、`coop_set_character`、`coop_disconnect`、`coop_status`、`list_helpers` |
 | 6 | `sts2_catalog` | `read_only` | 动态查询运行时 `ModelDb.All` 与已加载 Mod：`kind`（`characters` / `cards` / `relics` / `potions` / `powers` / `encounters` / `events` / `monsters` / `acts` / `mods`）、`mod_only`、`query`、`character_id`、`limit`、`offset` |
 | 7 | `sts2_scene` | `stateful` | Godot `SceneTree` 调试与性能遥测：`mode="inspect"`（`clickable_only`、`type_filter`、短 `ref`、`global_rect`、Spine 动画列表）；`mode="set"`（支持 `path`/`ref` 修改属性或切换动画）；`mode="click"\|"focus"\|"hover"\|"set_text"\|"invoke"`（安全操作自定义 Mod UI）；`mode="perf"`（FPS / 孤儿节点 / GC 基线差值） |
 | 8 | `sts2_screenshot` | `read_only` | 无焦点 Godot GPU `Viewport` PNG 截图：支持全屏、`crop_node_path` / `crop_rect` 局部裁剪、`annotate_clickable=True` / `highlight_paths` 离屏边框标注、`max_width` 缩放及 `return_image=True` 内联返回 `ImageContent` |
-| 9 | `sts2_test_flow` | `destructive` | 6 种一键式 Mod 闭环工作流：`verify_mod_loaded`、`launch_and_start_run`、`quick_combat_check`、`audit_mod_localization`（3 层本地化 + Harmony 补丁冲突）、`card_play_matrix`（全卡自动出牌回归 + 进度流）、`rebuild_and_retest`（编译 → 离线 `api_check` → 重启 → 诊断 → 快照/出牌矩阵 → 泄漏与事件审计） |
+| 9 | `sts2_test_flow` | `destructive` | 7 种一键式 Mod 闭环工作流：`verify_mod_loaded`、`launch_and_start_run`、`quick_combat_check`、`audit_mod_localization`（3 层本地化 + Harmony 补丁冲突）、`card_play_matrix`（全卡自动出牌回归 + 进度流）、`run_scenarios`（声明式场景行为断言套件）、`rebuild_and_retest`（编译 → 离线 `api_check` + `pck_audit` → 重启 → 诊断 → 快照/出牌矩阵 → 泄漏与事件审计） |
 | 10 | `sts2_snapshot` | `destructive` | 隔离式 Run 快照存取：`operation`（`save` / `load` / `list` / `delete`），将 `RunState` 存入 `STS2_MCP_SNAPSHOT_DIR` 并以零落盘方式恢复，绝不改动真实存档 |
-| 11 | `sts2_inspect_code` | `read_only` | 离线 .NET 程序集反射、反编译、调用图与 API 漂移校验：`mode`（`find` / `subclasses` / `members` / `decompile` / `strings` / `refs` / `callgraph` / `api_check`）、`queries` 批量查询、`target`（`sts2`、Mod 名或任意 `.dll` 路径） |
+| 11 | `sts2_inspect_code` | `read_only` | 离线 .NET 程序集反射、反编译、调用图、API 漂移校验与跨版本 Diff：`mode`（`find` / `subclasses` / `members` / `decompile` / `strings` / `refs` / `callgraph` / `api_check` / `diff`）、`queries` 批量查询、`compare_to`/`mod_target`、`target`（`sts2`、Mod 名或任意 `.dll` 路径） |
 | 12 | `sts2_events` | `read_only` | 实时游戏事件时间线：覆盖 17 种 `CombatManager.History` 战斗事件 + 7 种生命周期/界面事件，支持 `since_seq`、`limit`、`kind`、`round`、`actor` 与 `include_run_history=True`（`MapPointHistory`） |
-| 13 | `sts2_assets` | `read_only` | 离线 Godot 4 `.pck` 资产与本地化读取：`mode`（`list` / `search` / `read_text` / `localization` / `check_loc`），支持 `target="sts2"` 或自定义 Mod `.pck`，无需启动游戏或 GDRE Tools |
+| 13 | `sts2_assets` | `read_only` | 离线 Godot 4 `.pck` 资产读取与完整性审计：`mode`（`list` / `search` / `read_text` / `localization` / `check_loc` / `audit`），支持 `.tscn`/`.tres` 大小写校验、Spine 三件套、`.import`/`.remap`、本地化 JSON 与 DLL `res://` 审计，无需启动游戏或 GDRE Tools |
 
 </details>
 
@@ -402,12 +425,17 @@ sts2_mcp/
 
 | 工具 / 脚本 | 定位 | 需启动游戏？ | 快速命令 |
 | --- | --- | :---: | --- |
-| **Python 单元与 stdio 测试** | 48 项单测（含真实 stdio、`compact`/`diff`、`doctor`、离线反编译） | ❌ 否 | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
+| **Python 单元与 stdio 测试** | 68 项单测（含真实 stdio、HTTP E2E、`compact`/`diff`、`scenario_runner`、`setup`/`doctor`、离线分析） | ❌ 否 | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
+| [`scripts/check_sanitization.py`](./scripts/check_sanitization.py) | 公共仓脱敏与全模块版本号对齐门禁（CI 自动运行） | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py` |
+| [`scripts/package_release.py`](./scripts/package_release.py) | 一键构建并打包 Release Zip 与 `SHA256SUMS.txt` | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\package_release.py` |
 | [`scripts/live_smoke_test.py`](./scripts/live_smoke_test.py) | 快速真机 MCP stdio 冒烟测试 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_smoke_test.py` |
-| [`scripts/live_full_suite.py`](./scripts/live_full_suite.py) | 全能力端到端真机集成套件（13 工具 / 8 资源 / 4 提示词 / 全房间与弹窗） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py --timescale 3.0` |
-| [`scripts/mod_card_tester.py`](./scripts/mod_card_tester.py) | 角色/Mod 全卡牌回归 + `api-check` + Harmony + 孤儿节点泄漏报告 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\mod_card_tester.py --max-cards 15 --timescale 4.0` |
+| [`scripts/live_full_suite.py`](./scripts/live_full_suite.py) | 全能力端到端真机集成套件（覆盖全部 `v0.4.0` / Protocol `v1.3` 特性） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py --timescale 3.0` |
+| [`scripts/mod_scenario_runner.py`](./scripts/mod_scenario_runner.py) | 声明式卡牌/遗物/能力行为断言测试执行器（见 [`examples/scenarios/`](./examples/scenarios/)） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\mod_scenario_runner.py .\examples\scenarios --launch --stop-on-exit` |
+| [`scripts/mod_card_tester.py`](./scripts/mod_card_tester.py) | 角色/Mod 全卡牌回归 + `api-check` + `pck-audit` + Harmony + 孤儿节点泄漏报告 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\mod_card_tester.py --max-cards 15 --timescale 4.0` |
 | [`scripts/auto_play_bot.py`](./scripts/auto_play_bot.py) | 零 LLM 确定性启发式自动爬塔机器人（支持 `--use-compact` 与事件遥测） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\auto_play_bot.py --character IRONCLAD --max-floors 5 --timescale 4.0 --use-compact --launch --stop-on-exit` |
-| [`Sts2Inspector.exe`](./tools/Sts2Inspector/Program.cs) | 离线 `.dll` 反编译 / 调用图 / API 漂移 & Godot `.pck` 读取 CLI | ❌ 否 | `.\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe find CombatManager` |
+| [`scripts/run_benchmark.py`](./scripts/run_benchmark.py) | 多策略（`heuristic`/`random`/`llm`/插件）多种子爬塔 Benchmark Harness + Token 节省统计 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\run_benchmark.py --policy heuristic --seeds BENCH01,BENCH02 --max-floors 5 --use-compact --launch --stop-on-exit` |
+| [`scripts/coop_dual_test.py`](./scripts/coop_dual_test.py) | 本地双开 ENet Co-op 联机端到端验证（建房/加入/投票/`undo_end_turn`/同步） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\coop_dual_test.py --stop-on-exit` |
+| [`Sts2Inspector.exe`](./tools/Sts2Inspector/Program.cs) | 离线 `.dll` 反编译 / 调用图 / `diff` / `api-check` & Godot `.pck` 读取 / `pck-audit` CLI | ❌ 否 | `.\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-audit --json` |
 
 <details>
 <summary><b>📖 展开查看自定义 Mod 测试参数与 Sts2Inspector 完整 CLI 示例</b></summary>
@@ -440,15 +468,17 @@ sts2_mcp/
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe members CombatManager,RunManager
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe decompile MegaCrit.Sts2.Core.Models.CardModel::IsValidTarget
 
-# 调用图追踪（自动折叠 async 状态机）与 Mod API 漂移校验
+# 调用图追踪（自动折叠 async 状态机）、Mod API 漂移校验与跨版本 Diff
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe callgraph CombatManager::SetUpCombat --direction both --depth 2 --max 50 --json
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe api-check ".\bridge\bin\Release\Sts2McpBridge.dll"
+.\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe diff "<OLD_STS2_DLL>" "<NEW_STS2_DLL>" --mod ".\path\to\MyMod.dll"
 
-# 纯 C# 离线读取 Godot 4 .pck 资产与中英文本地化表
+# 纯 C# 离线读取 Godot 4 .pck 资产、本地化表与 5 项完整性审计
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-list localization/eng --max 50
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-search "Strike" --ext .json,.tscn --max 50
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-loc STRIKE --lang eng --max 20 --json
 .\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-read res://localization/eng/cards.json --max-chars 20000
+.\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe pck-audit --lang eng --json
 ```
 
 </details>
@@ -499,9 +529,11 @@ sts2_mcp/
 ## 文档导航与开发校验
 
 ### 延伸文档
-- **[docs/protocol.md](./docs/protocol.md)** — Bridge ↔ Server HTTP JSON 协议规范（`v1.2`，18 条路由与完整错误码）
-- **[docs/sts2-api-notes.md](./docs/sts2-api-notes.md)** — Slay the Spire 2 `v0.111.1` 已验证的 `sts2.dll` API 与内部机制笔记
-- **[docs/mcp-design-benchmark.md](./docs/mcp-design-benchmark.md)** — 13 款业界标杆 MCP 设计横评与 `v0.3.0` 架构设计记录
+- **[README_EN.md](./README_EN.md)** — English Documentation
+- **[CHANGELOG.md](./CHANGELOG.md)** — 版本变更日志（`v0.2.0` → `v0.4.0`）
+- **[docs/protocol.md](./docs/protocol.md)** — Bridge ↔ Server HTTP JSON 协议规范（`v1.3`，18 条路由与 Co-op 扩展）
+- **[docs/sts2-api-notes.md](./docs/sts2-api-notes.md)** — Slay the Spire 2 `v0.111.1` 已验证的 `sts2.dll` API 与 Co-op/ENet 内部机制笔记
+- **[docs/mcp-design-benchmark.md](./docs/mcp-design-benchmark.md)** — 13 款业界标杆 MCP 设计横评与架构设计记录
 - **[server/README.md](./server/README.md)** — Python MCP Server 子模块安装、CLI 与测试说明
 - **[AGENTS.md](./AGENTS.md)** — 仓库开发、协议同步与公共仓库脱敏规范
 
@@ -512,11 +544,12 @@ sts2_mcp/
 dotnet build .\bridge\Sts2McpBridge.csproj -c Release
 dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
 
-# 2. 运行 Python 单元与 stdio 集成测试（48 项）
+# 2. 运行 Python 单元与 stdio 集成测试（68 项）
 .\server\.venv\Scripts\pytest.exe .\server\tests -v
 
-# 3. 检查全部脚本语法（PowerShell 5.1 显式展开通配符）
+# 3. 检查全部脚本语法 & 脱敏/版本同步门禁
 .\server\.venv\Scripts\python.exe -W error -m py_compile (Get-ChildItem .\scripts\*.py | ForEach-Object FullName)
+.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py
 ```
 
 ---

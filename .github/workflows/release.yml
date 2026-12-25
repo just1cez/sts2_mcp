@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional version override without leading 'v' (dry-run packaging only)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Install Python test & build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./server[dev]" build
+
+      - name: Run sanitization, syntax, and unit test gates
+        shell: pwsh
+        run: |
+          python scripts/check_sanitization.py
+          pytest server/tests -v
+          $scripts = Get-ChildItem ./scripts/*.py | ForEach-Object FullName
+          python -W error -m py_compile @scripts
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag.TrimStart("v")
+          } elseif ($env:INPUT_VERSION_OVERRIDE -and $env:INPUT_VERSION_OVERRIDE.Trim() -ne "") {
+            $ver = $env:INPUT_VERSION_OVERRIDE.Trim().TrimStart("v")
+            $tag = "v$ver"
+          } else {
+            $ver = (Get-Content ./bridge/Sts2McpBridge.json | ConvertFrom-Json).version
+            $tag = "v$ver"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$tag version=$ver"
+
+      - name: Build Python sdist and wheel
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ./dist/release | Out-Null
+          python -m build ./server --outdir ./dist/release
+
+      - name: Build & package Sts2Inspector (framework-dependent net9 + win-x64 self-contained)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+
+          # 1. Framework-dependent net9.0 archive via package_release.py
+          python scripts/package_release.py --skip-bridge --version "$ver" --output-dir ./dist/release
+
+          # 2. Self-contained win-x64 archive
+          $pubDir = "./dist/publish/Sts2Inspector-win-x64"
+          dotnet publish ./tools/Sts2Inspector/Sts2Inspector.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o $pubDir
+          Get-ChildItem -Path $pubDir -Filter "*.pdb" -Recurse | Remove-Item -Force
+          Compress-Archive -Path "$pubDir/*" -DestinationPath "./dist/release/Sts2Inspector-v$ver-win-x64.zip" -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          python -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from package_release import write_sha256sums; out = Path('dist/release').resolve(); sums = write_sha256sums(out, []); print(sums.read_text(encoding='utf-8'))"
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          ver = os.environ["RELEASE_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(changelog)
+          body = m.group(1).strip() if m else f"Release `{tag}`."
+
+          bridge_note = (
+              "\n\n---\n\n"
+              "### In-Game Bridge Mod (`Sts2McpBridge.dll`)\n\n"
+              "`Sts2McpBridge` compiles against the proprietary `sts2.dll`, `GodotSharp.dll`, and `0Harmony.dll` "
+              "from a local Slay the Spire 2 installation, so GitHub Actions cannot compile it in CI.\n\n"
+              "- **Build & deploy locally:**\n"
+              "  ```powershell\n"
+              "  dotnet build .\\bridge\\Sts2McpBridge.csproj -c Release -p:DeployToGame=true\n"
+              "  ```\n"
+              "- **Maintainers attaching the bridge zip to this release:**\n"
+              "  ```powershell\n"
+              "  python scripts/package_release.py\n"
+              f"  gh release upload {tag} dist/release/Sts2McpBridge-v{ver}.zip\n"
+              "  ```\n"
+          )
+
+          out_path = Path("dist/release/RELEASE_NOTES.md")
+          out_path.write_text(f"## STS2 MCP {tag}\n\n{body}{bridge_note}", encoding="utf-8")
+          PY
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sts2-mcp-release-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/release/*.zip
+            dist/release/*.whl
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS.txt
+            dist/release/RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "STS2 MCP ${{ steps.meta.outputs.tag }}"
+          body_path: dist/release/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          files: |
+            dist/release/*.zip
+            dist/release/*.whl
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS.txt

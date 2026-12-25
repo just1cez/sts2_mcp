@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  python-checks:
+    name: Python (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install server[dev]
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./server[dev]"
+
+      - name: Run pytest unit & stdio tests
+        run: pytest server/tests -v
+
+      - name: Syntax-check all scripts with -W error
+        run: |
+          python -W error -c "import glob, subprocess, sys; files = sorted(glob.glob('scripts/*.py')); assert files, 'No scripts found'; sys.exit(subprocess.call([sys.executable, '-W', 'error', '-m', 'py_compile', *files]))"
+
+      - name: Run public-repo sanitization & version-sync check
+        run: python scripts/check_sanitization.py
+
+  dotnet-inspector:
+    name: .NET Inspector (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Build Sts2Inspector (Release)
+        run: dotnet build ./tools/Sts2Inspector/Sts2Inspector.csproj -c Release
+
+      - name: Smoke-test Sts2Inspector --help
+        run: dotnet ./tools/Sts2Inspector/bin/Release/net9.0/Sts2Inspector.dll --help
