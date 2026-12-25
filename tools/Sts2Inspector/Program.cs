@@ -86,7 +86,21 @@ for (int i = 0; i < rawRest.Length; i++)
 }
 string[] rest = restList.ToArray();
 
-// 1. Godot PCK modes (do not require sts2.dll)
+// 1. Godot PCK audit mode (auto-discovers target/base PCKs and optionally inspects a mod DLL)
+if (mode is "pck-audit" or "pck_audit")
+{
+    try
+    {
+        return PckAuditor.Run(pckPath, dllPath, rest);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"pck-audit error: {ex.Message}");
+        return 1;
+    }
+}
+
+// 1b. Godot PCK inspection modes (do not require sts2.dll)
 if (mode is "pck-list" or "pck-search" or "pck-read" or "pck-loc")
 {
     string? resolvedPck = pckPath ?? Discovery.DiscoverDefaultPckPath();
@@ -158,6 +172,20 @@ if (mode is "api-check" or "api_check")
     }
 }
 
+// 2b. Offline .NET Assembly semantic diff & mod impact analyzer
+if (mode is "diff")
+{
+    try
+    {
+        return AssemblyDiffer.Run(rest, dllPath);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"diff error: {ex.Message}");
+        return 1;
+    }
+}
+
 // 3. .NET Assembly inspection modes
 dllPath ??= Discovery.DiscoverDefaultDllPath();
 if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
@@ -216,12 +244,14 @@ static void PrintUsage()
       refs <pattern...> [max=200]                Search IL member/method references (supports comma/space batch)
       callgraph <Type::Method> [options]         Traverse IL call graph (--direction callers|callees|both --depth 2 --max 100 [--json])
       api-check <mod.dll> [--sts2 <sts2.dll>]    Verify mod TypeRef/MemberRef & [HarmonyPatch] targets against sts2.dll (JSON)
+      diff <old.dll> <new.dll> [options]         Compare .NET API surfaces & mod impact (--namespace, --filter, --mod, --include-private, --json, --max 200)
 
     Godot PCK Asset Modes (GDPC v1/v2/v3, standalone & embedded):
       pck-list [pattern] [max=200]               List virtual res:// paths and byte sizes in a .pck archive
       pck-search <pattern> [--ext ...] [max=100] Search text files inside .pck without extracting (--ext .json,.tscn,.gdshader)
       pck-read <res_path> [max_chars=40000]      Read a text/JSON/scene asset directly from .pck
       pck-loc <query> [--lang eng] [max=100]     Search localization/<lang>/*.json keys and SmartFormat values
+      pck-audit [options]                        Static PCK integrity audit (--pck, --base-pck, --no-base-pck, --dll, --lang, --json, --max 100)
 
     Auto-discovery: STS2_DLL, STS2_PCK, STS2_GAME_DIR env vars, or Steam library installation.
     """);

@@ -14,8 +14,210 @@ using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Sts2Inspector;
 
+internal sealed record ModFieldRef(
+    string DeclaringType,
+    string Name,
+    string FieldType);
+
+internal sealed record ModMethodRef(
+    string DeclaringType,
+    string Name,
+    bool IsInstance,
+    int GenericArity,
+    string ReturnType,
+    ImmutableArray<string> ParameterTypes,
+    string FormattedSignature);
+
+internal sealed record ModHarmonyPatchRef(
+    string PatchClass,
+    string? PatchMethod,
+    string TargetType,
+    string? TargetAssembly,
+    string? RawMethodName,
+    string? ExpectedClrName,
+    int? MethodType,
+    string MethodTypeName,
+    List<string>? ArgumentTypes);
+
+internal sealed record ModReferenceSet(
+    HashSet<string> TypeRefs,
+    List<ModFieldRef> FieldRefs,
+    List<ModMethodRef> MethodRefs,
+    List<ModHarmonyPatchRef> HarmonyPatches);
+
 internal static class ApiChecker
 {
+    public static ModReferenceSet ExtractModReferences(string modDllPath, string targetAsmName, string? extraSearchDir = null)
+    {
+        var typeRefs = new HashSet<string>(StringComparer.Ordinal);
+        var fieldRefs = new List<ModFieldRef>();
+        var methodRefs = new List<ModMethodRef>();
+        var harmonyPatches = new List<ModHarmonyPatchRef>();
+
+        var seenFields = new HashSet<string>(StringComparer.Ordinal);
+        var seenMethods = new HashSet<string>(StringComparer.Ordinal);
+
+        using (var fs = File.OpenRead(modDllPath))
+        using (var pe = new PEReader(fs))
+        {
+            var md = pe.GetMetadataReader();
+            var sigProvider = new SigTypeNameProvider();
+
+            var targetAsmRefs = new HashSet<AssemblyReferenceHandle>();
+            foreach (var asmRefHandle in md.AssemblyReferences)
+            {
+                var asmRef = md.GetAssemblyReference(asmRefHandle);
+                string refName = md.GetString(asmRef.Name);
+                if (refName.Equals(targetAsmName, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetAsmRefs.Add(asmRefHandle);
+                }
+            }
+
+            foreach (var trHandle in md.TypeReferences)
+            {
+                if (!TargetsGameAssembly(md, trHandle, targetAsmRefs))
+                    continue;
+                typeRefs.Add(GetFullTypeRefName(md, trHandle));
+            }
+
+            foreach (var mrHandle in md.MemberReferences)
+            {
+                var mr = md.GetMemberReference(mrHandle);
+                string? parentTypeName = ResolveParentIfGameType(md, mr.Parent, targetAsmRefs);
+                if (string.IsNullOrEmpty(parentTypeName))
+                    continue;
+
+                typeRefs.Add(parentTypeName);
+                string memberName = md.GetString(mr.Name);
+                var kind = mr.GetKind();
+                if (kind == MemberReferenceKind.Field)
+                {
+                    string fieldType = mr.DecodeFieldSignature(sigProvider, genericContext: null);
+                    string key = $"F:{parentTypeName}::{fieldType} {memberName}";
+                    if (seenFields.Add(key))
+                    {
+                        fieldRefs.Add(new ModFieldRef(parentTypeName, memberName, fieldType));
+                    }
+                }
+                else if (kind == MemberReferenceKind.Method)
+                {
+                    var sig = mr.DecodeMethodSignature(sigProvider, genericContext: null);
+                    string formattedSig = $"{(sig.Header.IsInstance ? "" : "static ")}{sig.ReturnType} {memberName}({string.Join(", ", sig.ParameterTypes)})";
+                    string key = $"M:{parentTypeName}::{sig.GenericParameterCount}:{formattedSig}";
+                    if (seenMethods.Add(key))
+                    {
+                        methodRefs.Add(new ModMethodRef(
+                            parentTypeName,
+                            memberName,
+                            sig.Header.IsInstance,
+                            sig.GenericParameterCount,
+                            sig.ReturnType,
+                            sig.ParameterTypes,
+                            formattedSig));
+                    }
+                }
+            }
+        }
+
+        var modDecompiler = CreateDecompiler(modDllPath, extraSearchDir);
+        foreach (var modType in modDecompiler.TypeSystem.MainModule.TypeDefinitions)
+        {
+            if (modType.FullName.Contains('<')) continue;
+
+            var classPatchAttrs = GetHarmonyPatchAttributes(modType.GetAttributes()).ToList();
+            bool hasDynamicTarget = modType.Methods.Any(m =>
+                m.GetAttributes().Any(a =>
+                    a.AttributeType.Name is "HarmonyTargetMethod" or "HarmonyTargetMethodAttribute"
+                        or "HarmonyTargetMethods" or "HarmonyTargetMethodsAttribute"));
+
+            var classTargets = ExtractHarmonyTargets(classPatchAttrs);
+
+            if (classTargets.Count > 0 && !hasDynamicTarget)
+            {
+                bool hasMethodSpecificPatches = modType.Methods.Any(m => GetHarmonyPatchAttributes(m.GetAttributes()).Any());
+                bool hasPatchMethodUsingClassTarget = modType.Methods.Any(m =>
+                    IsHarmonyPatchMethodRole(m) && !GetHarmonyPatchAttributes(m.GetAttributes()).Any());
+
+                if (!hasMethodSpecificPatches || hasPatchMethodUsingClassTarget)
+                {
+                    foreach (var ct in classTargets)
+                    {
+                        AddHarmonyPatchRefIfValid(modType.ReflectionName, null, ct, harmonyPatches);
+                    }
+                }
+            }
+
+            foreach (var modMethod in modType.Methods)
+            {
+                var methodPatchAttrs = GetHarmonyPatchAttributes(modMethod.GetAttributes()).ToList();
+                if (methodPatchAttrs.Count == 0) continue;
+
+                var methodTargets = ExtractHarmonyTargets(methodPatchAttrs);
+                var mergedTargets = new List<HarmonyTargetSpec>();
+                if (classTargets.Count == 0)
+                {
+                    mergedTargets.AddRange(methodTargets);
+                }
+                else
+                {
+                    foreach (var mt in methodTargets)
+                    {
+                        if (!string.IsNullOrEmpty(mt.TargetType))
+                        {
+                            mergedTargets.Add(MergeHarmonyTarget(classTargets[0], mt));
+                        }
+                        else
+                        {
+                            foreach (var ct in classTargets)
+                            {
+                                mergedTargets.Add(MergeHarmonyTarget(ct, mt));
+                            }
+                        }
+                    }
+                }
+
+                foreach (var merged in mergedTargets)
+                {
+                    AddHarmonyPatchRefIfValid(modType.ReflectionName, modMethod.Name, merged, harmonyPatches);
+                }
+            }
+        }
+
+        return new ModReferenceSet(typeRefs, fieldRefs, methodRefs, harmonyPatches);
+    }
+
+    private static void AddHarmonyPatchRefIfValid(
+        string patchClass,
+        string? patchMethod,
+        HarmonyTargetSpec spec,
+        List<ModHarmonyPatchRef> sink)
+    {
+        if (string.IsNullOrEmpty(spec.TargetType))
+            return;
+
+        int mt = spec.MethodType ?? 0;
+        string? expectedClrName = mt switch
+        {
+            1 => string.IsNullOrEmpty(spec.MethodName) ? null : "get_" + spec.MethodName,
+            2 => string.IsNullOrEmpty(spec.MethodName) ? null : "set_" + spec.MethodName,
+            3 => ".ctor",
+            4 => ".cctor",
+            _ => spec.MethodName
+        };
+
+        var resolvedArgs = ApplyArgumentVariations(spec.ArgumentTypes, spec.ArgumentVariations);
+        sink.Add(new ModHarmonyPatchRef(
+            patchClass,
+            patchMethod,
+            spec.TargetType,
+            spec.TargetAssembly,
+            spec.MethodName,
+            expectedClrName,
+            spec.MethodType,
+            FormatMethodType(spec.MethodType),
+            resolvedArgs));
+    }
     public static int Run(string modDllPath, string sts2DllPath)
     {
         if (!File.Exists(modDllPath))
@@ -312,7 +514,7 @@ internal static class ApiChecker
         return false;
     }
 
-    private static string GetFullTypeRefName(MetadataReader md, TypeReferenceHandle trHandle)
+    internal static string GetFullTypeRefName(MetadataReader md, TypeReferenceHandle trHandle)
     {
         var tr = md.GetTypeReference(trHandle);
         string name = md.GetString(tr.Name);
@@ -443,7 +645,7 @@ internal static class ApiChecker
         return (false, "signature_mismatch", available);
     }
 
-    private static bool TypesCompatible(string refTypeName, string candTypeName)
+    internal static bool TypesCompatible(string refTypeName, string candTypeName)
     {
         string a = refTypeName.Replace(" ", "");
         string b = candTypeName.Replace(" ", "");
@@ -950,7 +1152,7 @@ internal static class ApiChecker
         _ => mt.Value.ToString()
     };
 
-    private sealed class SigTypeNameProvider : ISignatureTypeProvider<string, object?>
+    internal sealed class SigTypeNameProvider : ISignatureTypeProvider<string, object?>
     {
         public string GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode switch
         {
