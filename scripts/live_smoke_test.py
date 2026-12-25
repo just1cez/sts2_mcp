@@ -1,7 +1,7 @@
 r"""End-to-end live smoke test for Slay the Spire 2 MCP Server + In-Game C# Bridge.
 
 Connects to the REAL `sts2-mcp.exe` server over MCP stdio (`mcp.client.stdio`)
-and exercises all Phase 1 capabilities against a live Slay the Spire 2 (`v0.111.1`)
+and exercises v0.3.0 / Protocol v1.2 capabilities against a live Slay the Spire 2 (`v0.111.1`)
 instance without polluting the user's save profile (`should_save: false`).
 
 Usage (PowerShell, from repository root):
@@ -42,7 +42,25 @@ EXPECTED_TOOLS = {
     "sts2_scene",
     "sts2_screenshot",
     "sts2_test_flow",
+    "sts2_snapshot",
+    "sts2_inspect_code",
+    "sts2_events",
+    "sts2_assets",
 }
+
+_BRIDGE_ERROR_TOKENS = (
+    "sts2mcpbridge",
+    "httpbridgeserver",
+    "statereader",
+    "actionexecutor",
+    "devconsolebridge",
+    "sceneinspector",
+    "snapshotmanager",
+    "moddiagnostics",
+    "eventrecorder",
+    "perfmonitor",
+    "bridgeruntimenode",
+)
 
 
 class SmokeTestFailure(RuntimeError):
@@ -268,7 +286,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                         "mod_id": "Sts2McpBridge",
                         "source": "mods_directory",
                         "enabled": True,
-                        "backup": True,
+                        "backup": False,
                     },
                 )
                 if not enable_env.get("ok"):
@@ -345,7 +363,10 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     e
                     for e in bridge_logs.get("entries", [])
                     if e.get("level") in ("error", "exception")
-                    and "sts2mcpbridge" in (f"{e.get('category', '')} {e.get('message', '')}").lower()
+                    and any(
+                        tok in (f"{e.get('category', '')} {e.get('message', '')} {e.get('stack_trace', '')}").lower()
+                        for tok in _BRIDGE_ERROR_TOKENS
+                    )
                 ]
                 if bridge_boot_errors:
                     raise SmokeTestFailure(f"Bridge logged startup errors: {bridge_boot_errors}")
@@ -802,7 +823,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                 if not play_actions:
                     raise SmokeTestFailure(f"No playable card found in legal_actions: {post_dbg_state.get('legal_actions')}")
 
-                # 1) Play a basic Self/non-targeted card first (e.g. Frost Garment / Defend), or fallback to first playable
+                # 1) Play a basic Self/non-targeted card first (e.g. Defend), or fallback to first playable
                 hand_by_idx = {c["index"]: c for c in post_dbg_combat["hand"]}
                 chosen_play = next(
                     (
@@ -950,7 +971,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     for e in new_errors
                     if any(
                         tok in (f"{e.get('category','')} {e.get('message','')} {e.get('stack_trace','')}").lower()
-                        for tok in ("sts2mcpbridge", "httpbridgeserver", "actionexecutor", "devconsolebridge", "sceneinspector")
+                        for tok in _BRIDGE_ERROR_TOKENS
                     )
                 ]
                 if bridge_errors:

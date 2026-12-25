@@ -1,11 +1,15 @@
-r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v1.1 + C# Bridge.
+r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.3.0 + C# Bridge (Protocol v1.2).
 
 Connects to the REAL `sts2-mcp.exe` server over MCP stdio (`mcp.client.stdio`) and
-exercises EVERY v1.1 MCP tool, resource, prompt, screen, room, overlay, vanilla mechanic
-(Defect orbs, Necrobinder Osty), isolated snapshot save/load, Spine animation inspection/
-switching, full + node-cropped focusless Viewport screenshots, and game_over recovery
-against a live Slay the Spire 2 (`v0.111.1`) instance without touching real saves
-(`should_save: false`).
+exercises EVERY v0.3.0 MCP tool (13 tools + ToolAnnotations + structuredContent),
+all 8 resources, all 4 prompts, CLI `doctor --json` & `init-config`, offline
+`sts2_assets` (PCK queries) & `sts2_inspect_code` (`find`/`members`/`decompile`/
+`callgraph`/`api_check`), compact+diff state, `sts2_events`, `sts2_scene`
+(`clickable_only` + `ref` + `click` + `perf` + Spine animation switch), full +
+node-cropped + clickable-annotated focusless screenshots, `wait_for`, `pause_tree` +
+`step_frames`, `/mod/diagnose` Harmony patches, co-op `run.players[]`, Defect orbs,
+Necrobinder Osty, isolated snapshots, and `game_over` recovery against live Slay the
+Spire 2 without touching real saves (`should_save: false`).
 
 Usage (PowerShell, from repository root):
     .\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py
@@ -46,12 +50,26 @@ EXPECTED_TOOLS = {
     "sts2_test_flow",
     "sts2_snapshot",
     "sts2_inspect_code",
+    "sts2_events",
+    "sts2_assets",
+}
+
+EXPECTED_READ_ONLY_TOOLS = {
+    "sts2_logs",
+    "sts2_state",
+    "sts2_catalog",
+    "sts2_screenshot",
+    "sts2_inspect_code",
+    "sts2_events",
+    "sts2_assets",
 }
 
 EXPECTED_STATIC_RESOURCES = {
     "sts2://health",
     "sts2://state",
     "sts2://logs/errors",
+    "sts2://events",
+    "sts2://perf",
     "sts2://docs/protocol",
     "sts2://docs/api-notes",
 }
@@ -64,6 +82,7 @@ EXPECTED_PROMPTS = {
     "test_character_mod",
     "diagnose_mod_crash",
     "play_sts2_run",
+    "migrate_mod_after_game_update",
 }
 
 _BRIDGE_ERROR_TOKENS = (
@@ -75,6 +94,9 @@ _BRIDGE_ERROR_TOKENS = (
     "statereader",
     "snapshotmanager",
     "moddiagnostics",
+    "eventrecorder",
+    "perfmonitor",
+    "bridgeruntimenode",
 )
 
 
@@ -101,9 +123,50 @@ def parse_tool_json(result: Any, tool_name: str) -> dict[str, Any]:
     raise SuiteFailure(f"Tool '{tool_name}' returned no TextContent block: {result.content}")
 
 
-async def call_json(session: ClientSession, name: str, args: dict[str, Any]) -> dict[str, Any]:
+async def call_json(
+    session: ClientSession,
+    name: str,
+    args: dict[str, Any],
+    *,
+    require_structured: bool = False,
+) -> dict[str, Any]:
     res = await session.call_tool(name, args)
-    return parse_tool_json(res, name)
+    payload = parse_tool_json(res, name)
+    if require_structured:
+        sc = getattr(res, "structured_content", None)
+        if sc is None:
+            sc = getattr(res, "structuredContent", None)
+        if not isinstance(sc, dict) or "ok" not in sc:
+            raise SuiteFailure(f"Tool '{name}' did not return expected MCP structuredContent dict: {sc!r}")
+    return payload
+
+
+def _annotation_flag(ann: Any, snake: str, camel: str) -> Any:
+    if ann is None:
+        return None
+    val = getattr(ann, snake, None)
+    if val is None:
+        val = getattr(ann, camel, None)
+    return val
+
+
+async def run_cli_subcommand(mcp_exe: Path, cli_args: list[str], *, timeout_s: float = 20.0) -> tuple[int, str, str]:
+    if mcp_exe.is_file():
+        cmd = [str(mcp_exe), *cli_args]
+    else:
+        cmd = [sys.executable, "-m", "sts2_mcp", *cli_args]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    return (
+        int(proc.returncode or 0),
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+    )
 
 
 def verify_png_non_blank(path: Path) -> dict[str, Any]:
@@ -279,6 +342,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
     launched_by_script = False
     launched_pid: int | None = None
     timescale_changed = False
+    tree_paused = False
     snapshot_name = "live_suite_cp_01"
     snapshot_created = False
     summary: dict[str, Any] = {"sections": {}}
@@ -289,7 +353,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
         async with ClientSession(read_stream, write_stream) as session:
             try:
                 # ==========================================================
-                # PHASE A: MCP Protocol Surface (11 Tools, 6 Resources, 3 Prompts)
+                # PHASE A: MCP Protocol Surface (13 Tools + Annotations + structuredContent, 8 Resources, 4 Prompts, CLI)
                 # ==========================================================
                 init_res = await session.initialize()
                 srv_info = getattr(init_res, "server_info", None) or getattr(init_res, "serverInfo", None)
@@ -298,14 +362,31 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 log_step("MCP", f"Connected to {srv_name} v{srv_ver}")
 
                 tools_res = await session.list_tools()
-                tool_names = {t.name for t in tools_res.tools}
+                tools_by_name = {t.name: t for t in tools_res.tools}
+                tool_names = set(tools_by_name)
                 if tool_names != EXPECTED_TOOLS:
                     missing = sorted(EXPECTED_TOOLS - tool_names)
                     extra = sorted(tool_names - EXPECTED_TOOLS)
                     if missing:
                         raise SuiteFailure(f"Missing expected MCP tools: {missing} (got {sorted(tool_names)})")
                     log_step("MCP", f"Note: extra tools present: {extra}")
-                log_step("MCP", f"Verified all {len(EXPECTED_TOOLS)} tools: {sorted(tool_names)}")
+
+                # Verify ToolAnnotations on all 13 tools
+                for tname in EXPECTED_TOOLS:
+                    ann = getattr(tools_by_name[tname], "annotations", None)
+                    if ann is None:
+                        raise SuiteFailure(f"Tool '{tname}' missing MCP ToolAnnotations!")
+                    ro = _annotation_flag(ann, "read_only_hint", "readOnlyHint")
+                    destr = _annotation_flag(ann, "destructive_hint", "destructiveHint")
+                    if tname in EXPECTED_READ_ONLY_TOOLS:
+                        if ro is not True or destr is not False:
+                            raise SuiteFailure(
+                                f"Read-only tool '{tname}' has unexpected annotations: read_only={ro}, destructive={destr}"
+                            )
+                    else:
+                        if ro is not False:
+                            raise SuiteFailure(f"Stateful tool '{tname}' expected read_only_hint=False, got {ro}")
+                log_step("MCP", f"Verified all {len(EXPECTED_TOOLS)} tools + ToolAnnotations: {sorted(tool_names)}")
 
                 res_list = await session.list_resources()
                 static_uris = {str(r.uri) for r in res_list.resources}
@@ -321,7 +402,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 missing_tpl = EXPECTED_RESOURCE_TEMPLATES - tpl_uris
                 if missing_tpl:
                     raise SuiteFailure(f"Missing MCP resource templates: {sorted(missing_tpl)} (got {sorted(tpl_uris)})")
-                log_step("MCP", f"Verified all 6 MCP resources ({len(static_uris)} static + {len(tpl_uris)} template)")
+                log_step("MCP", f"Verified all 8 MCP resources ({len(static_uris)} static + {len(tpl_uris)} template)")
 
                 prompts_res = await session.list_prompts()
                 prompt_names = {p.name for p in prompts_res.prompts}
@@ -330,10 +411,10 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     raise SuiteFailure(f"Missing expected MCP prompts: {sorted(missing_prompts)} (got {sorted(prompt_names)})")
                 log_step("MCP", f"Verified all {len(EXPECTED_PROMPTS)} MCP prompts: {sorted(prompt_names)}")
 
-                # Verify offline doc resources & all 3 prompts
+                # Verify offline doc resources & all 4 prompts
                 proto_text = read_resource_text(await session.read_resource("sts2://docs/protocol"), "sts2://docs/protocol")
-                if "1.1" not in proto_text or "Protocol Version" not in proto_text:
-                    raise SuiteFailure("sts2://docs/protocol did not contain v1.1 Protocol Version header!")
+                if "1.2" not in proto_text or "Protocol Version" not in proto_text:
+                    raise SuiteFailure("sts2://docs/protocol did not contain v1.2 Protocol Version header!")
                 api_notes_text = read_resource_text(await session.read_resource("sts2://docs/api-notes"), "sts2://docs/api-notes")
                 if "ModelDb" not in api_notes_text or "RunManager" not in api_notes_text:
                     raise SuiteFailure("sts2://docs/api-notes did not contain expected STS2 API notes!")
@@ -341,22 +422,56 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 p_mod = await session.get_prompt("test_character_mod", {"mod_id": "SampleMod"})
                 p_crash = await session.get_prompt("diagnose_mod_crash", {"mod_id": "SampleMod", "symptom": "test"})
                 p_play = await session.get_prompt("play_sts2_run", {"character_id": "DEFECT"})
+                p_mig = await session.get_prompt("migrate_mod_after_game_update", {"mod_id": "SampleMod", "game_version": "0.111.1"})
                 if "SampleMod" not in p_mod.messages[0].content.text:
                     raise SuiteFailure("Prompt test_character_mod missing mod_id text")
                 if "sts2_inspect_code" not in p_crash.messages[0].content.text:
                     raise SuiteFailure("Prompt diagnose_mod_crash missing sts2_inspect_code guidance")
                 if "DEFECT" not in p_play.messages[0].content.text:
                     raise SuiteFailure("Prompt play_sts2_run missing character_id")
-                log_step("MCP", "Verified read_resource (docs) & get_prompt for all 3 prompts")
-                summary["sections"]["mcp_surface"] = "PASS"
+                if "api_check" not in p_mig.messages[0].content.text:
+                    raise SuiteFailure("Prompt migrate_mod_after_game_update missing api_check guidance")
+                log_step("MCP", "Verified read_resource (docs) & get_prompt for all 4 prompts")
+
+                # Verify CLI `sts2-mcp doctor --json` and `sts2-mcp init-config`
+                doc_rc, doc_out, doc_err = await run_cli_subcommand(mcp_exe, ["doctor", "--json"])
+                if doc_rc != 0:
+                    raise SuiteFailure(f"sts2-mcp doctor --json exited {doc_rc}: stdout={doc_out[:300]} stderr={doc_err[:300]}")
+                doc_json = json.loads(doc_out)
+                if not doc_json.get("ok") or not doc_json.get("checks"):
+                    raise SuiteFailure(f"sts2-mcp doctor --json reported failure: {doc_json}")
+
+                ic_rc, ic_out, ic_err = await run_cli_subcommand(mcp_exe, ["init-config", "--client", "vscode", "--transport", "stdio"])
+                if ic_rc != 0:
+                    raise SuiteFailure(f"sts2-mcp init-config exited {ic_rc}: stderr={ic_err[:300]}")
+                ic_json = json.loads(ic_out)
+                if not isinstance(ic_json, dict) or not ic_json:
+                    raise SuiteFailure(f"sts2-mcp init-config returned unexpected JSON: {ic_out[:200]}")
+
+                ic_http_rc, ic_http_out, _ = await run_cli_subcommand(
+                    mcp_exe, ["init-config", "--client", "claude-desktop", "--transport", "streamable-http"]
+                )
+                if ic_http_rc != 0 or not isinstance(json.loads(ic_http_out), dict):
+                    raise SuiteFailure("sts2-mcp init-config (streamable-http) failed!")
+                log_step(
+                    "CLI",
+                    f"Verified `sts2-mcp doctor --json` (ok=True, checks={len(doc_json['checks'])}) & `init-config` (stdio + streamable-http)",
+                )
+                summary["sections"]["mcp_surface_and_cli"] = {
+                    "tools": len(tool_names),
+                    "resources": len(static_uris) + len(tpl_uris),
+                    "prompts": len(prompt_names),
+                    "doctor_checks": len(doc_json["checks"]),
+                }
 
                 # ==========================================================
-                # PHASE B: Offline Code Inspection (`sts2_inspect_code`)
+                # PHASE B: Offline Code & PCK Asset Inspection (`sts2_inspect_code` & `sts2_assets`)
                 # ==========================================================
                 find_env = await call_json(
                     session,
                     "sts2_inspect_code",
                     {"mode": "find", "query": "RunManager", "target": "sts2", "max_results": 30},
+                    require_structured=True,
                 )
                 if not find_env.get("ok") or "RunManager" not in (find_env["data"].get("output") or ""):
                     raise SuiteFailure(f"sts2_inspect_code(find) failed: {find_env}")
@@ -365,6 +480,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     session,
                     "sts2_inspect_code",
                     {"mode": "members", "query": "MegaCrit.Sts2.Core.Runs.RunManager", "target": "sts2"},
+                    require_structured=True,
                 )
                 if not members_env.get("ok") or "ToSave" not in (members_env["data"].get("output") or ""):
                     raise SuiteFailure(f"sts2_inspect_code(members) failed: {members_env}")
@@ -373,11 +489,83 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     session,
                     "sts2_inspect_code",
                     {"mode": "decompile", "query": "MegaCrit.Sts2.Core.Debug.DebugSettings", "target": "sts2"},
+                    require_structured=True,
                 )
                 if not decompile_env.get("ok") or "STS2_DEV_WINDOWED" not in (decompile_env["data"].get("output") or ""):
                     raise SuiteFailure(f"sts2_inspect_code(decompile) failed: {decompile_env}")
-                log_step("INSPECT_CODE", "Verified offline sts2_inspect_code (find, members, decompile on sts2.dll)")
-                summary["sections"]["inspect_code"] = "PASS"
+
+                cg_env = await call_json(
+                    session,
+                    "sts2_inspect_code",
+                    {
+                        "mode": "callgraph",
+                        "query": "MegaCrit.Sts2.Core.Combat.CombatManager::SetUpCombat",
+                        "target": "sts2",
+                        "direction": "both",
+                        "depth": 1,
+                        "max_results": 50,
+                    },
+                    require_structured=True,
+                )
+                if not cg_env.get("ok") or not (cg_env["data"].get("output") or "").strip():
+                    raise SuiteFailure(f"sts2_inspect_code(callgraph) failed: {cg_env}")
+
+                api_env = await call_json(
+                    session,
+                    "sts2_inspect_code",
+                    {"mode": "api_check", "target": "Sts2McpBridge"},
+                    require_structured=True,
+                )
+                api_rep = (api_env.get("data") or {}).get("report") or {}
+                if not api_env.get("ok") or api_rep.get("compatible") is not True or int(api_rep.get("checked_refs_count") or 0) <= 0:
+                    raise SuiteFailure(f"sts2_inspect_code(api_check on Sts2McpBridge) failed: {api_env}")
+                log_step(
+                    "INSPECT_CODE",
+                    f"Verified offline sts2_inspect_code (find, members, decompile, callgraph, api_check on Sts2McpBridge: "
+                    f"compatible=True, refs={api_rep.get('checked_refs_count')})",
+                )
+
+                # Offline Godot .pck asset & localization inspection via sts2_assets
+                pck_list_env = await call_json(
+                    session,
+                    "sts2_assets",
+                    {"mode": "list", "target": "sts2", "query": "localization/eng", "max_results": 20},
+                    require_structured=True,
+                )
+                if not pck_list_env.get("ok") or ".json" not in (pck_list_env["data"].get("output") or ""):
+                    raise SuiteFailure(f"sts2_assets(list) failed: {pck_list_env}")
+
+                pck_loc_env = await call_json(
+                    session,
+                    "sts2_assets",
+                    {"mode": "localization", "target": "sts2", "query": "STRIKE", "lang": "eng", "max_results": 10},
+                    require_structured=True,
+                )
+                if not pck_loc_env.get("ok") or not (pck_loc_env["data"].get("output") or "").strip():
+                    raise SuiteFailure(f"sts2_assets(localization) failed: {pck_loc_env}")
+
+                first_json_path = next(
+                    (
+                        tok.rstrip(",;")
+                        for line in (pck_list_env["data"].get("output") or "").splitlines()
+                        for tok in line.split()
+                        if tok.lower().endswith(".json") and ("/" in tok or tok.startswith("res://"))
+                    ),
+                    "res://localization/eng/cards.json",
+                )
+                pck_read_env = await call_json(
+                    session,
+                    "sts2_assets",
+                    {"mode": "read_text", "target": "sts2", "path": first_json_path, "max_chars": 4000},
+                    require_structured=True,
+                )
+                if not pck_read_env.get("ok") or "{" not in (pck_read_env["data"].get("output") or ""):
+                    raise SuiteFailure(f"sts2_assets(read_text {first_json_path}) failed: {pck_read_env}")
+                log_step("ASSETS_PCK", f"Verified offline sts2_assets (list, localization, read_text={first_json_path}) + structuredContent")
+                summary["sections"]["offline_inspect_and_assets"] = {
+                    "api_check_refs": api_rep.get("checked_refs_count"),
+                    "pck_read_sample": first_json_path,
+                }
 
                 # ==========================================================
                 # PHASE C: Process Launch, Logs, Catalog, /mod/diagnose & Live Resources
@@ -402,7 +590,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 en_env = await call_json(
                     session,
                     "sts2_process",
-                    {"operation": "ensure_mod_enabled", "mod_id": "Sts2McpBridge", "source": "mods_directory", "enabled": True, "backup": True},
+                    {"operation": "ensure_mod_enabled", "mod_id": "Sts2McpBridge", "source": "mods_directory", "enabled": True, "backup": False},
                 )
                 if not en_env.get("ok"):
                     raise SuiteFailure(f"ensure_mod_enabled(Sts2McpBridge) failed: {en_env}")
@@ -450,14 +638,23 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 if args.mod and args.mod not in loaded_mods:
                     raise SuiteFailure(f"Requested mod '{args.mod}' missing from loaded_mods: {loaded_mods}")
 
-                # Check live MCP resources
+                # Check all 6 live MCP resources (incl. v0.3.0 sts2://events and sts2://perf)
                 h_res_json = json.loads(read_resource_text(await session.read_resource("sts2://health"), "sts2://health"))
                 s_res_json = json.loads(read_resource_text(await session.read_resource("sts2://state"), "sts2://state"))
                 e_res_json = json.loads(read_resource_text(await session.read_resource("sts2://logs/errors"), "sts2://logs/errors"))
+                ev_res_json = json.loads(read_resource_text(await session.read_resource("sts2://events"), "sts2://events"))
+                pf_res_json = json.loads(read_resource_text(await session.read_resource("sts2://perf"), "sts2://perf"))
                 c_res_json = json.loads(read_resource_text(await session.read_resource("sts2://catalog/mods"), "sts2://catalog/mods"))
-                if not (h_res_json.get("ok") and s_res_json.get("ok") and e_res_json.get("ok") and c_res_json.get("ok")):
+                if not (
+                    h_res_json.get("ok")
+                    and s_res_json.get("ok")
+                    and e_res_json.get("ok")
+                    and ev_res_json.get("ok")
+                    and pf_res_json.get("ok")
+                    and c_res_json.get("ok")
+                ):
                     raise SuiteFailure("One or more live MCP resources failed!")
-                log_step("RESOURCES", "Verified live read_resource for sts2://health, state, logs/errors, catalog/mods")
+                log_step("RESOURCES", "Verified all 6 live read_resource URIs (health, state, logs/errors, events, perf, catalog/mods)")
 
                 # Logs baseline
                 logs_env = await call_json(session, "sts2_logs", {"source": "both", "limit": 200})
@@ -520,19 +717,22 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     next((e for e in all_encounters if (e.get("metadata") or {}).get("room_type") == "monster"), all_encounters[0]),
                 )
 
-                # Mod localization audit via sts2_test_flow(flow="audit_mod_localization")
+                # Mod localization & Harmony patch audit via sts2_test_flow(flow="audit_mod_localization")
                 audit_params: dict[str, Any] = {"flow": "audit_mod_localization", "ensure_enabled": False}
                 if args.mod:
                     audit_params["mod_id"] = args.mod
-                audit_env = await call_json(session, "sts2_test_flow", audit_params)
+                audit_env = await call_json(session, "sts2_test_flow", audit_params, require_structured=True)
                 if not audit_env.get("ok") or not (audit_env["data"].get("diagnose") or {}).get("mods"):
                     raise SuiteFailure(f"sts2_test_flow(audit_mod_localization) failed: {audit_env}")
                 diag_data = audit_env["data"]["diagnose"]
+                if not isinstance(diag_data.get("harmony_patches"), list) or not isinstance(diag_data.get("harmony_conflict_count"), int):
+                    raise SuiteFailure(f"/mod/diagnose missing v1.2 Harmony audit fields: {diag_data}")
                 log_step(
                     "MOD_DIAGNOSE",
                     f"Mod diagnose ({args.mod or 'all'}): healthy={diag_data.get('healthy')} | "
                     f"entities={diag_data.get('summary', {}).get('total_entities_checked')} | "
-                    f"loc_issues={diag_data.get('issue_count')}",
+                    f"loc_issues={diag_data.get('issue_count')} | "
+                    f"harmony_patches={len(diag_data.get('harmony_patches', []))} (conflicts={diag_data.get('harmony_conflict_count')})",
                 )
                 if args.strict_mod_loc and not diag_data.get("healthy"):
                     raise SuiteFailure(f"/mod/diagnose unhealthy: {diag_data}")
@@ -541,6 +741,8 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     "mod_id": args.mod,
                     "diagnose_healthy": diag_data.get("healthy"),
                     "loc_issues": diag_data.get("issue_count"),
+                    "harmony_patches": len(diag_data.get("harmony_patches", [])),
+                    "harmony_conflicts": diag_data.get("harmony_conflict_count"),
                 }
 
                 # Set timescale for snappy test execution
@@ -581,6 +783,21 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 if not start_env.get("ok") or not (start_env["data"].get("state") or {}).get("in_run"):
                     raise SuiteFailure(f"start_run({target_char['id']}) failed: {start_env}")
                 cur_state = start_env["data"]["state"]
+                # Verify v1.2 additive co-op run.players[] fields
+                run_meta = cur_state.get("run") or {}
+                players_list = run_meta.get("players")
+                if (
+                    run_meta.get("is_multiplayer") is not False
+                    or run_meta.get("local_player_index") != 0
+                    or not isinstance(players_list, list)
+                    or len(players_list) < 1
+                    or players_list[0].get("is_local") is not True
+                ):
+                    raise SuiteFailure(f"Expected v1.2 run.players[] singleplayer fields, got run={run_meta}")
+                log_step(
+                    "1_COOP_PLAYERS",
+                    f"Verified run.is_multiplayer=False, local_player_index=0, players={len(players_list)} (local={players_list[0].get('character_id')})",
+                )
                 summary["sections"]["1_main_menu_start_run"] = "PASS"
 
                 # ==========================================================
@@ -690,6 +907,37 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 stale_env = await call_json(session, "sts2_act", {"action": "wait_idle", "expected_state_version": 0, "return_state": "none"})
                 if stale_env.get("ok") or (stale_env.get("error") or {}).get("code") != "STATE_VERSION_MISMATCH":
                     raise SuiteFailure(f"Expected STATE_VERSION_MISMATCH, got: {stale_env}")
+
+                # Verify v0.3.0 token-efficient sts2_state(format="compact") & diff=True + structuredContent
+                compact_env = await call_json(
+                    session,
+                    "sts2_state",
+                    {"detail": "standard", "format": "compact", "diff": True},
+                    require_structured=True,
+                )
+                compact_data = compact_env.get("data") or {}
+                compact_md = compact_data.get("compact") or ""
+                if (
+                    not compact_env.get("ok")
+                    or compact_data.get("format") != "compact"
+                    or "screen=combat" not in compact_md
+                    or "Hand:" not in compact_md
+                    or "Enemies:" not in compact_md
+                ):
+                    raise SuiteFailure(f"sts2_state(format='compact') invalid: {compact_env}")
+                if not isinstance(compact_data.get("state_diff"), dict):
+                    raise SuiteFailure(f"sts2_state(diff=True) did not include state_diff: {compact_env}")
+                full_json_len = len(json.dumps(combat_state, ensure_ascii=False))
+                log_step(
+                    "4_COMPACT_DIFF",
+                    f"Verified sts2_state(format='compact', diff=True): compact={len(compact_md)} chars vs full_json={full_json_len} chars",
+                )
+
+                # Capture /events cursor before combat card actions
+                ev_base_env = await call_json(session, "sts2_events", {"since_seq": 0, "limit": 1}, require_structured=True)
+                if not ev_base_env.get("ok"):
+                    raise SuiteFailure(f"sts2_events baseline failed: {ev_base_env}")
+                ev_base_seq = int((ev_base_env["data"] or {}).get("latest_seq") or 0)
 
                 # Prep energy and sturdy enemy HP so all combat sub-tests run smoothly
                 await call_json(session, "sts2_debug", {"helper": "set_energy", "params": {"energy": 10}})
@@ -847,12 +1095,14 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 }
                 if args.mod:
                     matrix_params["mod_id"] = args.mod
+                else:
+                    matrix_params["include_vanilla"] = True
                 mat_env = await call_json(session, "sts2_test_flow", matrix_params)
                 if not mat_env.get("ok") or not mat_env["data"].get("passed"):
                     raise SuiteFailure(f"sts2_test_flow(card_play_matrix) failed: {mat_env}")
                 log_step("4D_CARD_MATRIX", f"Verified sts2_test_flow(card_play_matrix): played={mat_env['data']['played_count']}/{mat_env['data']['total_tested']}")
 
-                # 4e. end_turn -> round advances -> win_combat
+                # 4e. end_turn -> round advances, then verify sts2_events, clickable_only+ref+click, wait_for, win_combat
                 combat_state = (await call_json(session, "sts2_state", {"detail": "standard"}))["data"]
                 if not (combat_state.get("in_combat") and combat_state.get("screen") == "combat"):
                     await call_json(session, "sts2_debug", {"helper": "start_encounter", "params": {"encounter_id": weak_enc["id"]}, "wait_for_idle": True, "timeout_ms": 15000})
@@ -867,12 +1117,127 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     raise SuiteFailure(f"Expected combat round > {round_before} after end_turn, got {after_et['combat']['round']}")
                 log_step("4E_END_TURN", f"Verified end_turn (round {round_before} -> {after_et.get('combat', {}).get('round')})")
 
+                # Verify v1.2 sts2_events captured real combat events + run_history
+                evs_env = await call_json(
+                    session,
+                    "sts2_events",
+                    {"since_seq": ev_base_seq, "limit": 200, "include_run_history": True},
+                    require_structured=True,
+                )
+                ev_entries = (evs_env.get("data") or {}).get("entries") or []
+                ev_kinds = {str(e.get("kind") or "") for e in ev_entries}
+                if not evs_env.get("ok") or len(ev_entries) == 0:
+                    raise SuiteFailure(f"Expected combat events in sts2_events since {ev_base_seq}, got: {evs_env}")
+                log_step("4F_EVENTS", f"Verified sts2_events: {len(ev_entries)} events captured (kinds={sorted(ev_kinds)[:8]})")
+
+                # Verify v1.2 sts2_scene(clickable_only=True) + short `ref` + `mode='click'` + declarative `wait_for`!
+                if after_et.get("in_combat") and after_et.get("screen") == "combat":
+                    round_now = int(after_et["combat"]["round"])
+                    click_scene_env = await call_json(
+                        session,
+                        "sts2_scene",
+                        {
+                            "mode": "inspect",
+                            "path": "/root",
+                            "max_depth": 12,
+                            "clickable_only": True,
+                            "visible_only": True,
+                            "include_props": True,
+                            "max_nodes": 500,
+                        },
+                        require_structured=True,
+                    )
+                    if not click_scene_env.get("ok"):
+                        raise SuiteFailure(f"sts2_scene(clickable_only=True) failed: {click_scene_env}")
+                    clickable_nodes = collect_nodes(
+                        click_scene_env["data"].get("tree"),
+                        lambda n: bool(n.get("ref")) and bool((n.get("props") or {}).get("is_clickable")),
+                    )
+                    if not clickable_nodes:
+                        raise SuiteFailure("sts2_scene(clickable_only=True) found no clickable nodes with short `ref`!")
+                    end_turn_node = next(
+                        (
+                            n
+                            for n in clickable_nodes
+                            if "endturn" in f"{n.get('name','')} {n.get('csharp_type','')} {n.get('path','')}".lower()
+                            and (n.get("props") or {}).get("enabled", True)
+                        ),
+                        None,
+                    )
+                    if end_turn_node is not None:
+                        click_res = await call_json(
+                            session,
+                            "sts2_scene",
+                            {"mode": "click", "ref": end_turn_node["ref"]},
+                            require_structured=True,
+                        )
+                        if not click_res.get("ok"):
+                            raise SuiteFailure(f"sts2_scene(mode='click', ref={end_turn_node['ref']}) failed: {click_res}")
+                        wf_round = await call_json(
+                            session,
+                            "sts2_act",
+                            {
+                                "action": "wait_for",
+                                "params": {"screen": "combat", "round_gte": round_now + 1, "is_idle": True, "timeout_ms": 15000},
+                                "return_state": "standard",
+                            },
+                            require_structured=True,
+                        )
+                        if not wf_round.get("ok"):
+                            raise SuiteFailure(f"sts2_act(wait_for round_gte={round_now + 1}) after scene ref click failed: {wf_round}")
+                        after_et = wf_round["data"]["state"]
+                        log_step(
+                            "4G_SCENE_CLICK_WAIT_FOR",
+                            f"Verified sts2_scene(clickable_only={len(clickable_nodes)}) + click(ref={end_turn_node['ref']}) "
+                            f"+ wait_for(round_gte={round_now + 1}) -> round={after_et['combat']['round']}",
+                        )
+                    else:
+                        # Fallback: verify click via hover/click on safe map button + wait_for
+                        wf_ok = await call_json(
+                            session,
+                            "sts2_act",
+                            {
+                                "action": "wait_for",
+                                "params": {"screen": "combat", "in_combat": True, "is_idle": True, "timeout_ms": 5000},
+                                "return_state": "summary",
+                            },
+                            require_structured=True,
+                        )
+                        if not wf_ok.get("ok"):
+                            raise SuiteFailure(f"sts2_act(wait_for combat) failed: {wf_ok}")
+                        map_btn = next(
+                            (n for n in clickable_nodes if "map" in f"{n.get('name','')} {n.get('csharp_type','')}".lower()),
+                            None,
+                        )
+                        if map_btn is not None:
+                            cl_m = await call_json(session, "sts2_scene", {"mode": "click", "ref": map_btn["ref"]}, require_structured=True)
+                            if not cl_m.get("ok"):
+                                raise SuiteFailure(f"sts2_scene(click ref={map_btn['ref']}) failed: {cl_m}")
+                            await call_json(session, "sts2_act", {"action": "close_map", "wait_for_idle": True, "timeout_ms": 8000, "return_state": "none"})
+                        log_step(
+                            "4G_SCENE_CLICK_WAIT_FOR",
+                            f"Verified sts2_scene(clickable_only={len(clickable_nodes)}) + click(ref) + wait_for",
+                        )
+
                 if after_et.get("in_combat"):
                     win_env = await call_json(session, "sts2_debug", {"helper": "win_combat", "wait_for_idle": True, "timeout_ms": 15000})
                     if not win_env.get("ok"):
                         raise SuiteFailure(f"win_combat failed: {win_env}")
-                    await call_json(session, "sts2_act", {"action": "wait_idle", "timeout_ms": 12000})
-                summary["sections"]["4_combat"] = {"hand_select_card": chosen_hs_id, "potion": use_pot["id"], "card_matrix": "PASS"}
+                    # Use declarative wait_for to await rewards screen cleanly!
+                    wf_rew = await call_json(
+                        session,
+                        "sts2_act",
+                        {"action": "wait_for", "params": {"screen": "rewards", "is_idle": True, "timeout_ms": 12000}, "return_state": "standard"},
+                    )
+                    if not wf_rew.get("ok"):
+                        await call_json(session, "sts2_act", {"action": "wait_idle", "timeout_ms": 12000})
+                summary["sections"]["4_combat"] = {
+                    "hand_select_card": chosen_hs_id,
+                    "potion": use_pot["id"],
+                    "card_matrix": "PASS",
+                    "events_captured": len(ev_entries),
+                    "compact_chars": len(compact_md),
+                }
 
                 # ==========================================================
                 # 5. rewards + card_reward
@@ -1400,12 +1765,96 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                     f"Verified full PNG ({full_png['width']}x{full_png['height']}) & node-cropped PNG "
                     f"({crop_png['width']}x{crop_png['height']}, node={crop_node['path']})",
                 )
-                summary["sections"]["11_scene_spine_screenshot"] = {
+
+                # 11c. Clickable-annotated focusless screenshot (annotate_clickable=True)
+                annot_shot_path = shot_dir / "annotated_clickable.png"
+                if annot_shot_path.exists():
+                    annot_shot_path.unlink()
+                annot_raw = await session.call_tool(
+                    "sts2_screenshot",
+                    {"path": str(annot_shot_path), "annotate_clickable": True, "return_image": True},
+                )
+                annot_env = parse_tool_json(annot_raw, "sts2_screenshot")
+                annotations = (annot_env.get("data") or {}).get("annotations") or []
+                if not annot_env.get("ok") or len(annotations) == 0:
+                    raise SuiteFailure(f"sts2_screenshot(annotate_clickable=True) returned no annotations: {annot_env}")
+                annot_imgs = [b for b in annot_raw.content if isinstance(b, ImageContent)]
+                if not annot_imgs or not base64.b64decode(annot_imgs[0].data).startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise SuiteFailure("Annotated sts2_screenshot did not return valid inline PNG ImageContent!")
+                annot_png = verify_png_non_blank(Path(annot_env["data"]["path"]))
+                log_step(
+                    "11C_ANNOTATED_SHOT",
+                    f"Verified annotate_clickable PNG ({annot_png['width']}x{annot_png['height']}, annotations={len(annotations)})",
+                )
+
+                # 11d. Perf telemetry + pause_tree + step_frames
+                perf_base_env = await call_json(
+                    session,
+                    "sts2_scene",
+                    {"mode": "perf", "reset_baseline": True, "diff_baseline": False},
+                    require_structured=True,
+                )
+                if not perf_base_env.get("ok") or int((perf_base_env["data"] or {}).get("node_count") or 0) <= 0:
+                    raise SuiteFailure(f"sts2_scene(mode='perf', reset_baseline=True) failed: {perf_base_env}")
+
+                p_on = await call_json(
+                    session,
+                    "sts2_debug",
+                    {"helper": "pause_tree", "params": {"paused": True}},
+                    require_structured=True,
+                )
+                if not p_on.get("ok"):
+                    raise SuiteFailure(f"pause_tree(paused=True) failed: {p_on}")
+                tree_paused = True
+
+                perf_paused_env = await call_json(
+                    session,
+                    "sts2_scene",
+                    {"mode": "perf", "diff_baseline": True},
+                    require_structured=True,
+                )
+                if not perf_paused_env.get("ok") or (perf_paused_env["data"] or {}).get("is_paused") is not True:
+                    raise SuiteFailure(f"Expected is_paused=True in sts2_scene(mode='perf') while paused: {perf_paused_env}")
+                if not isinstance((perf_paused_env["data"] or {}).get("delta"), dict):
+                    raise SuiteFailure(f"Expected perf delta dict after reset_baseline: {perf_paused_env}")
+
+                sf_env = await call_json(
+                    session,
+                    "sts2_debug",
+                    {"helper": "step_frames", "params": {"frames": 3}, "timeout_ms": 10000},
+                    require_structured=True,
+                )
+                if not sf_env.get("ok"):
+                    raise SuiteFailure(f"step_frames(frames=3) failed: {sf_env}")
+
+                p_off = await call_json(
+                    session,
+                    "sts2_debug",
+                    {"helper": "pause_tree", "params": {"paused": False}},
+                    require_structured=True,
+                )
+                if not p_off.get("ok"):
+                    raise SuiteFailure(f"pause_tree(paused=False) failed: {p_off}")
+                tree_paused = False
+
+                perf_resumed_env = await call_json(session, "sts2_scene", {"mode": "perf", "diff_baseline": True})
+                if not perf_resumed_env.get("ok") or (perf_resumed_env["data"] or {}).get("is_paused") is not False:
+                    raise SuiteFailure(f"Expected is_paused=False after unpausing: {perf_resumed_env}")
+                log_step(
+                    "11D_PERF_PAUSE_STEP",
+                    f"Verified sts2_scene(mode='perf', nodes={perf_resumed_env['data'].get('node_count')}, "
+                    f"orphans={perf_resumed_env['data'].get('orphan_node_count')}) + pause_tree + step_frames(3) + unpause",
+                )
+
+                summary["sections"]["11_scene_spine_screenshot_perf"] = {
                     "spine_node": target_spine["path"],
                     "animations_count": len(anim_list),
                     "switched_animation": next_anim,
                     "full_png": full_png,
                     "crop_png": crop_png,
+                    "annotated_count": len(annotations),
+                    "perf_nodes": perf_resumed_env["data"].get("node_count"),
+                    "perf_orphans": perf_resumed_env["data"].get("orphan_node_count"),
                 }
 
                 # ==========================================================
@@ -1489,6 +1938,12 @@ async def run_full_suite(args: argparse.Namespace) -> int:
                 return 1
 
             finally:
+                if tree_paused:
+                    try:
+                        await call_json(session, "sts2_debug", {"helper": "pause_tree", "params": {"paused": False}})
+                    except Exception:
+                        pass
+
                 if snapshot_created:
                     try:
                         await call_json(session, "sts2_snapshot", {"operation": "delete", "name": snapshot_name})
@@ -1515,7 +1970,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Comprehensive end-to-end live integration test suite for STS2 MCP Server v1.1 + C# Bridge."
+        description="Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.3.0 + C# Bridge (Protocol v1.2)."
     )
     parser.add_argument(
         "--renderer",

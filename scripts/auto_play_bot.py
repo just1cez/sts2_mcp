@@ -11,7 +11,7 @@ Always uses `should_save: false` for complete save-slot isolation.
 
 Usage (PowerShell, from repository root):
     .\server\.venv\Scripts\python.exe .\scripts\auto_play_bot.py `
-        --character IRONCLAD --seed AUTOBOT01 --max-floors 5 --timescale 4.0 --launch --stop-on-exit
+        --character IRONCLAD --seed AUTOBOT001 --max-floors 5 --timescale 4.0 --launch --stop-on-exit
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ if str(SERVER_SRC) not in sys.path:
 from sts2_mcp.bridge_client import BridgeClient
 from sts2_mcp.config import ServerConfig
 from sts2_mcp.process_manager import ProcessManager, is_pid_running
+from sts2_mcp.state_formatter import render_compact_state
 
 _NUMBER_RE = re.compile(r"\b(\d+)\b")
 _BRIDGE_ERROR_TOKENS = (
@@ -48,6 +49,9 @@ _BRIDGE_ERROR_TOKENS = (
     "statereader",
     "snapshotmanager",
     "moddiagnostics",
+    "eventrecorder",
+    "perfmonitor",
+    "bridgeruntimenode",
 )
 
 
@@ -71,9 +75,54 @@ class FloorTelemetry:
     potions_used: int = 0
     turns_taken: int = 0
     actions_taken: int = 0
+    events_count: int = 0
+    damage_dealt: int = 0
+    damage_taken: int = 0
+    damage_blocked: int = 0
+    block_gained: int = 0
+    energy_spent: int = 0
+    cards_drawn: int = 0
+    powers_applied: int = 0
+    kills: int = 0
     started_at: float = field(default_factory=time.monotonic)
     duration_s: float = 0.0
     notes: list[str] = field(default_factory=list)
+
+
+def accumulate_events(
+    entries: list[dict[str, Any]],
+    rec: FloorTelemetry,
+    player_char_id: str,
+) -> None:
+    """Aggregate structured GET /events combat telemetry into a FloorTelemetry record."""
+    char_l = (player_char_id or "").lower()
+    for ev in entries:
+        rec.events_count += 1
+        kind = str(ev.get("kind") or "").lower()
+        actor_id = str(ev.get("actor_id") or "")
+        actor_l = actor_id.lower()
+        is_player = actor_l.startswith("character.") or (bool(char_l) and actor_l == char_l)
+        details = ev.get("details") or {}
+
+        if kind == "damage_received":
+            total_dmg = int(details.get("damage") or 0)
+            blocked = int(details.get("blocked") or 0)
+            unblocked = int(details.get("unblocked") or 0)
+            if is_player:
+                rec.damage_taken += unblocked
+                rec.damage_blocked += blocked
+            else:
+                rec.damage_dealt += total_dmg if total_dmg > 0 else (unblocked + blocked)
+                if details.get("was_killed"):
+                    rec.kills += 1
+        elif kind == "block_gained" and is_player:
+            rec.block_gained += int(details.get("amount") or 0)
+        elif kind == "energy_spent":
+            rec.energy_spent += int(details.get("amount") or 0)
+        elif kind == "card_drawn":
+            rec.cards_drawn += 1
+        elif kind == "power_received":
+            rec.powers_applied += 1
 
 
 def _extract_first_int(text: str, default: int = 0) -> int:
@@ -775,9 +824,16 @@ async def run_bot(args: argparse.Namespace) -> int:
                 f"Bridge ready! PID={hdata.get('pid')} | screen={hdata.get('screen')} | mods={hdata.get('loaded_mods')}",
             )
 
-        # Capture baseline log cursor
+        # Capture baseline log & event cursors
         base_logs = await bridge.logs(since_seq=0, limit=1)
         baseline_seq = int(((base_logs.get("data") or {}).get("latest_seq")) or 0)
+        base_events = await bridge.events(since_seq=0, limit=1)
+        event_seq = int(((base_events.get("data") or {}).get("latest_seq")) or 0) if base_events.get("ok") else 0
+        events_available = bool(base_events.get("ok"))
+        compact_chars_total = 0
+        json_chars_total = 0
+        compact_renders = 0
+        last_state_version = 0
 
         # Set timescale if requested
         if args.timescale and abs(args.timescale - 1.0) > 1e-3:
@@ -813,9 +869,11 @@ async def run_bot(args: argparse.Namespace) -> int:
             log_bot("ERROR", f"start_run failed: {start_res.get('error')}")
             return 1
         started_run = True
+        last_state_version = int(start_res.get("state_version", 0))
         state = (start_res.get("data") or {}).get("state")
         if not state:
             state_env = await bridge.state(detail="standard")
+            last_state_version = int(state_env.get("state_version", last_state_version))
             state = state_env.get("data")
         if not state or not state.get("in_run"):
             log_bot("ERROR", f"Not in_run after start_run: {state}")
@@ -842,10 +900,28 @@ async def run_bot(args: argparse.Namespace) -> int:
         was_in_combat = False
         last_combat_round = 0
 
-        def _finalize_floor(cur_run: dict[str, Any]) -> None:
+        async def _drain_floor_events(rec: FloorTelemetry | None) -> None:
+            nonlocal event_seq
+            if not events_available or rec is None:
+                return
+            for _ in range(5):
+                ev_res = await bridge.events(since_seq=event_seq, limit=500)
+                if not ev_res.get("ok"):
+                    return
+                ev_data = ev_res.get("data") or {}
+                entries = ev_data.get("entries") or []
+                latest = int(ev_data.get("latest_seq") or event_seq)
+                if entries:
+                    accumulate_events(entries, rec, actual_char)
+                event_seq = max(event_seq, latest)
+                if not ev_data.get("has_more"):
+                    break
+
+        async def _finalize_floor(cur_run: dict[str, Any]) -> None:
             nonlocal current_floor_rec
             if current_floor_rec is None:
                 return
+            await _drain_floor_events(current_floor_rec)
             current_floor_rec.hp_end = int(cur_run.get("hp", current_floor_rec.hp_end))
             current_floor_rec.max_hp_end = int(cur_run.get("max_hp", current_floor_rec.max_hp_end))
             current_floor_rec.gold_end = int(cur_run.get("gold", current_floor_rec.gold_end))
@@ -857,7 +933,8 @@ async def run_bot(args: argparse.Namespace) -> int:
                 f"HP {current_floor_rec.hp_start}->{current_floor_rec.hp_end}/{current_floor_rec.max_hp_end} | "
                 f"Gold {current_floor_rec.gold_start}->{current_floor_rec.gold_end} | "
                 f"turns={current_floor_rec.turns_taken} cards={current_floor_rec.cards_played} "
-                f"actions={current_floor_rec.actions_taken} ({current_floor_rec.duration_s:.1f}s)",
+                f"dmg_dealt={current_floor_rec.damage_dealt} dmg_taken={current_floor_rec.damage_taken} "
+                f"blk={current_floor_rec.block_gained} ev={current_floor_rec.events_count} ({current_floor_rec.duration_s:.1f}s)",
             )
             current_floor_rec = None
 
@@ -896,7 +973,7 @@ async def run_bot(args: argparse.Namespace) -> int:
                 cur_room = str(run_obj.get("room_type") or screen)
                 if current_floor_rec is None or cur_floor != current_floor_rec.floor:
                     if current_floor_rec is not None:
-                        _finalize_floor(run_obj)
+                        await _finalize_floor(run_obj)
                     current_floor_rec = FloorTelemetry(
                         floor=cur_floor,
                         act_index=int(run_obj.get("act_index", 0)),
@@ -916,7 +993,7 @@ async def run_bot(args: argparse.Namespace) -> int:
 
             # Check terminal outcomes
             if screen in ("victory", "game_over"):
-                _finalize_floor(run_obj)
+                await _finalize_floor(run_obj)
                 outcome = "victory" if screen == "victory" else "defeat"
                 log_bot("DONE", f"Run ended ({outcome}) on floor {run_obj.get('floor')}.")
                 for _ in range(3):
@@ -927,14 +1004,14 @@ async def run_bot(args: argparse.Namespace) -> int:
                 break
 
             if not in_run and screen == "main_menu":
-                _finalize_floor(run_obj)
+                await _finalize_floor(run_obj)
                 outcome = "returned_to_menu"
                 log_bot("DONE", "Returned cleanly to main_menu.")
                 break
 
             # Target floor goal reached: stop cleanly once on map at floor >= max_floors
             if screen == "map" and in_run and int(run_obj.get("floor", 0)) >= args.max_floors:
-                _finalize_floor(run_obj)
+                await _finalize_floor(run_obj)
                 outcome = "target_floors_reached"
                 log_bot(
                     "GOAL",
@@ -1003,6 +1080,14 @@ async def run_bot(args: argparse.Namespace) -> int:
                     skipped_card_reward_this_floor,
                 )
 
+            if args.use_compact and action_name != "wait_idle":
+                compact_md = render_compact_state(state, state_version=last_state_version)
+                compact_chars_total += len(compact_md)
+                json_chars_total += len(json.dumps(state, ensure_ascii=False))
+                compact_renders += 1
+                if args.verbose:
+                    print(compact_md + "\n", flush=True)
+
             if args.verbose or action_name not in ("play_card", "wait_idle"):
                 log_bot(
                     f"STEP {step}",
@@ -1017,6 +1102,8 @@ async def run_bot(args: argparse.Namespace) -> int:
                 timeout_ms=15000,
                 return_state="standard",
             )
+            if res.get("state_version") is not None:
+                last_state_version = int(res.get("state_version", last_state_version))
             total_actions += 1
             if current_floor_rec is not None:
                 current_floor_rec.actions_taken += 1
@@ -1070,7 +1157,7 @@ async def run_bot(args: argparse.Namespace) -> int:
                 state = st_env.get("data") if st_env.get("ok") else None
 
         else:
-            _finalize_floor((state or {}).get("run") or {})
+            await _finalize_floor((state or {}).get("run") or {})
             outcome = "max_steps_reached"
             log_bot("DONE", f"Reached --max-steps ({args.max_steps}).")
 
@@ -1089,12 +1176,27 @@ async def run_bot(args: argparse.Namespace) -> int:
         ]
 
         elapsed_s = round(time.monotonic() - t_start, 2)
+        total_events = sum(f.events_count for f in floors)
+        total_dmg_dealt = sum(f.damage_dealt for f in floors)
+        total_dmg_taken = sum(f.damage_taken for f in floors)
+        total_dmg_blocked = sum(f.damage_blocked for f in floors)
+        total_block_gained = sum(f.block_gained for f in floors)
+        total_energy_spent = sum(f.energy_spent for f in floors)
+        total_kills = sum(f.kills for f in floors)
+        compact_savings_pct = (
+            round((1.0 - (compact_chars_total / json_chars_total)) * 100.0, 1)
+            if json_chars_total > 0
+            else None
+        )
         summary = {
             "character": actual_char,
             "seed": args.seed,
             "ascension": args.ascension,
             "max_floors": args.max_floors,
             "timescale": args.timescale,
+            "use_compact": args.use_compact,
+            "compact_renders": compact_renders,
+            "compact_char_savings_pct": compact_savings_pct,
             "outcome": outcome,
             "elapsed_s": elapsed_s,
             "floors_completed": len(floors),
@@ -1103,6 +1205,16 @@ async def run_bot(args: argparse.Namespace) -> int:
             "total_actions": total_actions,
             "total_cards_played": total_cards_played,
             "total_potions_used": total_potions_used,
+            "combat_events": {
+                "events_available": events_available,
+                "total_events": total_events,
+                "damage_dealt": total_dmg_dealt,
+                "damage_taken": total_dmg_taken,
+                "damage_blocked": total_dmg_blocked,
+                "block_gained": total_block_gained,
+                "energy_spent": total_energy_spent,
+                "kills": total_kills,
+            },
             "new_error_count": len(new_errors),
             "bridge_error_count": len(bridge_errors),
             "floors": [asdict(f) for f in floors],
@@ -1120,11 +1232,24 @@ async def run_bot(args: argparse.Namespace) -> int:
             f"Potions used: {total_potions_used} | Errors: {len(new_errors)} (bridge={len(bridge_errors)})",
             flush=True,
         )
+        print(
+            f"Combat Telemetry (/events): events={total_events} | dmg_dealt={total_dmg_dealt} | "
+            f"dmg_taken={total_dmg_taken} | dmg_blocked={total_dmg_blocked} | "
+            f"block_gained={total_block_gained} | energy_spent={total_energy_spent} | kills={total_kills}",
+            flush=True,
+        )
+        if args.use_compact and compact_savings_pct is not None:
+            print(
+                f"Compact State Telemetry: renders={compact_renders} | "
+                f"compact_chars={compact_chars_total} vs json_chars={json_chars_total} "
+                f"({compact_savings_pct:.1f}% smaller)",
+                flush=True,
+            )
         for f in floors:
             print(
                 f"  - Floor {f.floor:2d} [{f.room_type:10s}] HP {f.hp_start:3d}->{f.hp_end:3d}/{f.max_hp_end:<3d} "
                 f"Gold {f.gold_start:4d}->{f.gold_end:<4d} turns={f.turns_taken} cards={f.cards_played} "
-                f"actions={f.actions_taken} ({f.duration_s:.1f}s)",
+                f"dealt={f.damage_dealt} taken={f.damage_taken} blk={f.block_gained} ev={f.events_count} ({f.duration_s:.1f}s)",
                 flush=True,
             )
 
@@ -1252,9 +1377,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional output file path for structured JSON telemetry.",
     )
     parser.add_argument(
+        "--use-compact",
+        action="store_true",
+        help="Render token-efficient compact Markdown state view per step and record compact vs JSON size savings.",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Log every individual card play and wait step.",
+        help="Log every individual card play and wait step (and print compact Markdown state when --use-compact is set).",
     )
     return parser
 

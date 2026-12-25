@@ -1,15 +1,20 @@
-r"""Standalone character-mod regression harness for Slay the Spire 2.
+r"""Standalone character/mod card regression harness for Slay the Spire 2 (v0.3.0 / Protocol v1.2).
 
-Launches or reuses a live STS2 instance with `Sts2McpBridge`, runs `/mod/diagnose`
-localization audit, starts an unsaved combat (`should_save: false`), iterates through
-every custom card of the target mod (spawning into hand, refilling energy/stars,
-healing player & respawning combat if enemies die, resolving `hand_select`/`card_select`
-popups), asserts zero new runtime exceptions per card, inspects Spine animations &
-captures screenshots, and writes both Markdown and JSON reports.
+Runs offline `api-check` (via `Sts2Inspector.exe`), launches or reuses a live STS2
+instance with `Sts2McpBridge`, runs `/mod/diagnose` (localization + Harmony patch/conflict
+audit), captures a pre-test `/perf` baseline, starts an unsaved combat (`should_save: false`),
+iterates through every custom mod card (or vanilla character card pool when `--mod` is omitted),
+asserts zero new runtime exceptions per card, attaches per-card `/events` combat traces on
+failure, checks post-test `/perf` orphan-node leak delta, inspects Spine animations & captures
+screenshots, and writes both Markdown and JSON reports.
 
 Usage (PowerShell, from repository root):
+    # Test vanilla IRONCLAD card pool (first 15 cards):
+    .\server\.venv\Scripts\python.exe .\scripts\mod_card_tester.py --character IRONCLAD --max-cards 15
+
+    # Test a custom character mod:
     .\server\.venv\Scripts\python.exe .\scripts\mod_card_tester.py `
-        --mod MyCharacterMod --character CHARACTER.MY_CHARACTER
+        --mod SampleMod --character CHARACTER.SAMPLE_HERO
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ if str(SERVER_SRC) not in sys.path:
     sys.path.insert(0, str(SERVER_SRC))
 
 from sts2_mcp.bridge_client import BridgeClient
+from sts2_mcp.code_inspector import CodeInspector
 from sts2_mcp.config import ServerConfig
 from sts2_mcp.process_manager import ProcessManager, find_game_processes, is_pid_running
 
@@ -49,6 +55,9 @@ _BRIDGE_ERROR_TOKENS = (
     "statereader",
     "snapshotmanager",
     "moddiagnostics",
+    "eventrecorder",
+    "perfmonitor",
+    "bridgeruntimenode",
 )
 
 
@@ -72,6 +81,8 @@ class CardTestResult:
     unplayable_preventer: str | None = None
     message: str = ""
     new_errors: list[dict[str, Any]] = field(default_factory=list)
+    event_count: int = 0
+    events_trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 def verify_png_basic(path: Path) -> dict[str, Any]:
@@ -323,17 +334,22 @@ async def ensure_combat_ready(
 def render_markdown_report(report: dict[str, Any]) -> str:
     meta = report["meta"]
     diag = report.get("mod_diagnostics") or {}
+    api_check = report.get("api_check") or {}
+    perf = report.get("perf_telemetry") or {}
     counts = report["counts"]
     spine = report.get("spine_inspection") or {}
     shots = report.get("screenshots") or []
     cards = report.get("cards") or []
     loc_issues = diag.get("localization_issues") or []
+    harmony_patches = diag.get("harmony_patches") or []
 
+    target_label = meta.get("mod_id") or meta["character_id"]
     lines: list[str] = [
-        f"# STS2 Mod Card Regression Report — `{meta['mod_id']}`",
+        f"# STS2 Card Regression Report — `{target_label}`",
         "",
         f"- **Generated (UTC):** `{meta['generated_utc']}`",
         f"- **Game Version:** `{meta.get('game_version')}`",
+        f"- **Mod ID:** `{meta.get('mod_id') or 'vanilla'}`",
         f"- **Character ID:** `{meta['character_id']}`",
         f"- **Seed:** `{meta['seed']}`",
         f"- **Encounter:** `{meta['encounter_id']}`",
@@ -344,7 +360,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "| --- | ---: |",
-        f"| Total Mod Cards Discovered | {counts['total_discovered']} |",
+        f"| Total Cards Discovered | {counts['total_discovered']} |",
         f"| Cards Tested | {counts['tested']} |",
         f"| Passed | {counts['passed']} |",
         f"| Skipped (Unplayable by Design) | {counts['skipped_unplayable']} |",
@@ -352,11 +368,36 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"| Runtime Exceptions / Errors | {counts['error_cards']} |",
         f"| Bridge Errors | {counts['bridge_errors']} |",
         f"| Localization Issues (`/mod/diagnose`) | {counts['localization_issues']} |",
+        f"| Harmony Patches / Multi-Mod Conflicts | {counts['harmony_patches']} / {counts['harmony_conflicts']} |",
+        f"| Orphan-Node Delta (`/perf`) | {counts.get('orphan_node_delta', 'N/A')} |",
+        f"| Offline `api-check` Compatible | {counts.get('api_check_compatible', 'N/A')} |",
         "",
-        "## Mod Diagnostics (`/mod/diagnose`)",
+        "## Offline API-Drift Check (`Sts2Inspector api-check`)",
         "",
-        f"- **Healthy:** `{diag.get('healthy')}`",
     ]
+    if api_check.get("skipped"):
+        lines.append(f"- **Status:** Skipped (`{api_check.get('reason')}`)")
+    elif api_check.get("report"):
+        ar = api_check["report"]
+        lines.append(f"- **Target:** `{api_check.get('target')}`")
+        lines.append(f"- **Compatible:** `{ar.get('compatible')}`")
+        lines.append(f"- **Checked Refs:** `{ar.get('checked_refs_count')}` | **Checked Harmony Patches:** `{ar.get('checked_harmony_patches_count')}`")
+        lines.append(
+            f"- **Missing Types:** `{len(ar.get('missing_types') or [])}` | "
+            f"**Missing Members:** `{len(ar.get('missing_members') or [])}` | "
+            f"**Broken Harmony Patches:** `{len(ar.get('broken_harmony_patches') or [])}`"
+        )
+    else:
+        lines.append(f"- **Status:** `{api_check.get('message') or api_check.get('error_code') or 'unavailable'}`")
+
+    lines.extend(
+        [
+            "",
+            "## Mod Diagnostics (`/mod/diagnose`)",
+            "",
+            f"- **Healthy:** `{diag.get('healthy')}`",
+        ]
+    )
     for m in diag.get("mods") or []:
         lines.append(
             f"- **Mod `{m.get('id')}`** (`{m.get('version')}`): loaded=`{m.get('loaded')}`, "
@@ -379,6 +420,43 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             )
     else:
         lines.append("- **Localization Issues:** None (0)")
+
+    lines.extend(["", "### Harmony Patch & Conflict Audit", ""])
+    if harmony_patches:
+        lines.extend(
+            [
+                f"- **Patched Methods:** `{len(harmony_patches)}` | **Multi-Mod Conflicts:** `{diag.get('harmony_conflict_count', 0)}`",
+                "",
+                "| Target Type | Method | Owners | Pre/Post/Trans/Fin | Conflict |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for hp in harmony_patches[:100]:
+            owners = ", ".join(hp.get("owners") or [])
+            counts_s = f"{hp.get('prefix_count', 0)}/{hp.get('postfix_count', 0)}/{hp.get('transpiler_count', 0)}/{hp.get('finalizer_count', 0)}"
+            conflict_flag = "**YES**" if hp.get("has_multi_mod_conflict") else "no"
+            lines.append(
+                f"| `{hp.get('target_type')}` | `{hp.get('target_method')}` | {owners} | {counts_s} | {conflict_flag} |"
+            )
+    else:
+        lines.append("- **Harmony Patches Audited:** 0")
+
+    lines.extend(["", "## Runtime Performance & Leak Telemetry (`/perf`)", ""])
+    perf_base = perf.get("baseline") or {}
+    perf_post = perf.get("post") or {}
+    perf_delta = perf.get("delta") or {}
+    if perf_post:
+        lines.extend(
+            [
+                f"- **FPS:** `{perf_post.get('fps')}` | **Nodes:** `{perf_base.get('node_count')} -> {perf_post.get('node_count')}` (delta `{perf_delta.get('node_delta')}`)",
+                f"- **Orphan Nodes:** `{perf_base.get('orphan_node_count')} -> {perf_post.get('orphan_node_count')}` (delta `{perf_delta.get('orphan_node_delta')}`, threshold `{perf.get('max_orphan_delta')}`)",
+                f"- **GC Heap Delta:** `{perf_delta.get('gc_heap_delta_bytes')}` bytes | **Working Set Delta:** `{perf_delta.get('working_set_delta_bytes')}` bytes",
+            ]
+        )
+        if perf.get("orphan_leak_warning"):
+            lines.append(f"- **WARNING:** {perf['orphan_leak_warning']}")
+    else:
+        lines.append("- `/perf` telemetry not available.")
 
     lines.extend(
         [
@@ -409,8 +487,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             "## Per-Card Regression Results",
             "",
-            "| # | Card ID | Name | Type | Cost | Status | Overlays | Time (ms) | Notes |",
-            "| ---: | --- | --- | --- | --- | --- | --- | ---: | --- |",
+            "| # | Card ID | Name | Type | Cost | Status | Overlays | Events | Time (ms) | Notes |",
+            "| ---: | --- | --- | --- | --- | --- | --- | ---: | ---: | --- |",
         ]
     )
     for idx, c in enumerate(cards, start=1):
@@ -421,7 +499,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             note = f"ERROR: {first_err.get('exception_type') or first_err.get('level')}: {first_err.get('message', '')[:120]}".replace("|", "\\|")
         lines.append(
             f"| {idx} | `{c['card_id']}` | {c['name']} | {c['card_type']} | {c['cost']} | "
-            f"`{c['status']}` | {ovs} | {c['elapsed_ms']} | {note} |"
+            f"`{c['status']}` | {ovs} | {c.get('event_count', 0)} | {c['elapsed_ms']} | {note} |"
         )
 
     failed_cards = [c for c in cards if c["status"] in ("error", "spawn_failed", "play_failed")]
@@ -437,6 +515,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     lines.append("```text")
                     lines.append(str(err["stack_trace"])[:1500])
                     lines.append("```")
+            if fc.get("events_trace"):
+                lines.append("- **Combat Events Trace (`/events`):**")
+                for ev in fc["events_trace"][:30]:
+                    lines.append(f"  - `#{ev.get('seq')}` [R{ev.get('round')}] `{ev.get('kind')}` ({ev.get('actor_name')}): {ev.get('summary')}")
             lines.append("")
 
     return "\n".join(lines) + "\n"
@@ -458,7 +540,54 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
     started_run = False
     t0 = time.monotonic()
 
+    raw_mod = (args.mod or "").strip()
+    is_vanilla_mode = not raw_mod or raw_mod.lower() == "vanilla"
+    effective_mod_id = "" if is_vanilla_mode else raw_mod
+
     try:
+        # --------------------------------------------------------------
+        # 0. Offline API-Drift Check (Sts2Inspector api-check)
+        # --------------------------------------------------------------
+        api_check_data: dict[str, Any] = {"skipped": True, "reason": "skipped_by_flag"}
+        if not args.skip_api_check:
+            inspector = CodeInspector(cfg)
+            api_target = effective_mod_id or "Sts2McpBridge"
+            log_msg("API_CHECK", f"Running offline Sts2Inspector api-check on '{api_target}'...")
+            api_res = await inspector.inspect(mode="api_check", target=api_target)
+            if api_res.get("ok") and api_res.get("report"):
+                ar = api_res["report"]
+                api_check_data = {
+                    "skipped": False,
+                    "target": api_target,
+                    "dll_path": api_res.get("dll_path"),
+                    "compatible": bool(ar.get("compatible")),
+                    "elapsed_ms": api_res.get("elapsed_ms"),
+                    "report": ar,
+                }
+                log_msg(
+                    "API_CHECK",
+                    f"target={api_target} | compatible={ar.get('compatible')} | "
+                    f"refs={ar.get('checked_refs_count')} | harmony_patches={ar.get('checked_harmony_patches_count')} | "
+                    f"missing_types={len(ar.get('missing_types') or [])} | missing_members={len(ar.get('missing_members') or [])} | "
+                    f"broken_harmony={len(ar.get('broken_harmony_patches') or [])}",
+                )
+            elif api_res.get("error_code") == "TARGET_DLL_NOT_FOUND":
+                api_check_data = {
+                    "skipped": True,
+                    "target": api_target,
+                    "reason": api_res.get("message") or "no_dll_found",
+                }
+                log_msg("API_CHECK", f"Skipped api-check for '{api_target}': {api_check_data['reason']}")
+            else:
+                api_check_data = {
+                    "skipped": False,
+                    "target": api_target,
+                    "compatible": False,
+                    "error_code": api_res.get("error_code"),
+                    "message": api_res.get("message") or api_res.get("stderr"),
+                }
+                log_msg("WARN", f"Offline api-check returned error: {api_check_data}")
+
         # --------------------------------------------------------------
         # 1. Reuse Healthy Bridge or Launch SlayTheSpire2.exe
         # --------------------------------------------------------------
@@ -495,9 +624,9 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     enabled=True,
                     backup=False,
                 )
-                if args.mod and args.mod.lower() != "sts2mcpbridge":
+                if effective_mod_id and effective_mod_id.lower() != "sts2mcpbridge":
                     proc_mgr.ensure_mod_enabled(
-                        mod_id=args.mod,
+                        mod_id=effective_mod_id,
                         source=None,
                         enabled=True,
                         backup=False,
@@ -538,67 +667,108 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
         global_baseline_seq = int(((base_logs.get("data") or {}).get("latest_seq")) or 0)
 
         # --------------------------------------------------------------
-        # 2. Run /mod/diagnose Localization Audit
+        # 2. Run /mod/diagnose Localization & Harmony Patch Audit
         # --------------------------------------------------------------
-        log_msg("DIAGNOSE", f"Running /mod/diagnose for mod '{args.mod}'...")
-        diag_res = await call_mod_diagnose(bridge, args.mod)
+        log_msg("DIAGNOSE", f"Running /mod/diagnose for '{effective_mod_id or 'all loaded mods'}'...")
+        diag_res = await call_mod_diagnose(bridge, effective_mod_id)
         if not diag_res.get("ok"):
             log_msg("ERROR", f"/mod/diagnose failed: {diag_res.get('error')}")
             return 1
         diag_data = diag_res["data"]
         loc_issues = diag_data.get("localization_issues") or []
+        harmony_patches = diag_data.get("harmony_patches") or []
+        harmony_conflicts = int(diag_data.get("harmony_conflict_count") or 0)
         log_msg(
             "DIAGNOSE",
             f"healthy={diag_data.get('healthy')} | mods_checked={len(diag_data.get('mods') or [])} | "
-            f"localization_issues={len(loc_issues)} | summary={diag_data.get('summary')}",
+            f"localization_issues={len(loc_issues)} | harmony_patches={len(harmony_patches)} "
+            f"(conflicts={harmony_conflicts}) | summary={diag_data.get('summary')}",
         )
 
         # --------------------------------------------------------------
-        # 3. Discover Character, Mod Cards, and Combat Encounter
+        # 3. Discover Character, Target Cards, and Combat Encounter
         # --------------------------------------------------------------
-        mod_needle = args.mod.lower()
-
         chars_res = await bridge.catalog("characters", limit=200)
         if not chars_res.get("ok"):
             log_msg("ERROR", f"catalog(characters) failed: {chars_res.get('error')}")
             return 1
         all_chars = chars_res["data"]["items"]
 
-        if args.character:
-            character_id = args.character
-        else:
+        if is_vanilla_mode:
+            requested_char = (args.character or "IRONCLAD").strip()
+            q = requested_char.lower()
             matched_char = next(
                 (
                     c
                     for c in all_chars
-                    if mod_needle in f"{c.get('id','')} {c.get('mod_id','')} {c.get('type_name','')}".lower()
+                    if q == str(c.get("id") or "").lower()
+                    or q == str(c.get("entry") or "").lower()
+                    or q in f"{c.get('id','')} {c.get('entry','')} {c.get('name','')}".lower()
                 ),
                 None,
             )
             if matched_char is None:
-                log_msg("ERROR", f"Could not auto-discover character for mod '{args.mod}'. Pass --character explicitly.")
+                log_msg("ERROR", f"Character '{requested_char}' not found in catalog: {[c['id'] for c in all_chars]}")
                 return 1
             character_id = matched_char["id"]
+            char_entry = str(matched_char.get("entry") or character_id.split(".")[-1]).lower()
 
-        cards_res = await bridge.catalog("cards", mod_only=True, limit=1000)
-        if not cards_res.get("ok"):
-            log_msg("ERROR", f"catalog(cards, mod_only=true) failed: {cards_res.get('error')}")
-            return 1
-        all_mod_cards = cards_res["data"]["items"]
-        char_token = character_id.split(".")[-1].lower()
-        target_cards = [
-            c
-            for c in all_mod_cards
-            if (
-                mod_needle in str(c.get("mod_id") or "").lower()
-                or mod_needle in str(c.get("id") or "").lower()
-                or mod_needle in str(c.get("type_name") or "").lower()
-                or char_token in str((c.get("metadata") or {}).get("pool") or "").lower()
-            )
-        ]
-        if not target_cards:
-            log_msg("ERROR", f"No custom cards found for mod '{args.mod}' / character '{character_id}'!")
-            return 1
+            cards_res = await bridge.catalog("cards", character_id=character_id, mod_only=False, limit=1000)
+            if not cards_res.get("ok"):
+                log_msg("ERROR", f"catalog(cards, character_id={character_id}) failed: {cards_res.get('error')}")
+                return 1
+            target_cards = [c for c in (cards_res["data"]["items"] or []) if not c.get("is_modded")]
+            if not target_cards:
+                all_cards_res = await bridge.catalog("cards", mod_only=False, limit=1000)
+                if all_cards_res.get("ok"):
+                    target_cards = [
+                        c
+                        for c in (all_cards_res["data"]["items"] or [])
+                        if not c.get("is_modded")
+                        and char_entry in str((c.get("metadata") or {}).get("pool") or "").lower()
+                    ]
+            if not target_cards:
+                log_msg("ERROR", f"No vanilla cards found for character '{character_id}'!")
+                return 1
+            target_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", char_entry).lower()
+        else:
+            mod_needle = effective_mod_id.lower()
+            if args.character:
+                character_id = args.character
+            else:
+                matched_char = next(
+                    (
+                        c
+                        for c in all_chars
+                        if mod_needle in f"{c.get('id','')} {c.get('mod_id','')} {c.get('type_name','')}".lower()
+                    ),
+                    None,
+                )
+                if matched_char is None:
+                    log_msg("ERROR", f"Could not auto-discover character for mod '{effective_mod_id}'. Pass --character explicitly.")
+                    return 1
+                character_id = matched_char["id"]
+
+            cards_res = await bridge.catalog("cards", mod_only=True, limit=1000)
+            if not cards_res.get("ok"):
+                log_msg("ERROR", f"catalog(cards, mod_only=true) failed: {cards_res.get('error')}")
+                return 1
+            all_mod_cards = cards_res["data"]["items"]
+            char_token = character_id.split(".")[-1].lower()
+            target_cards = [
+                c
+                for c in all_mod_cards
+                if (
+                    mod_needle in str(c.get("mod_id") or "").lower()
+                    or mod_needle in str(c.get("id") or "").lower()
+                    or mod_needle in str(c.get("type_name") or "").lower()
+                    or char_token in str((c.get("metadata") or {}).get("pool") or "").lower()
+                )
+            ]
+            if not target_cards:
+                log_msg("ERROR", f"No custom cards found for mod '{effective_mod_id}' / character '{character_id}'!")
+                return 1
+            target_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", effective_mod_id).lower()
 
         total_discovered = len(target_cards)
         if args.max_cards and args.max_cards > 0:
@@ -674,7 +844,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
         screenshots_info: list[dict[str, Any]] = []
         spine_info: dict[str, Any] = {"spine_node_count": 0, "sample_node": None, "animation_switch_test": None}
 
-        full_shot_path = shots_dir / f"{args.mod.lower()}_combat_full.png"
+        full_shot_path = shots_dir / f"{target_slug}_combat_full.png"
         shot_res = await call_screenshot(bridge, path=str(full_shot_path))
         if shot_res.get("ok"):
             png_check = verify_png_basic(full_shot_path)
@@ -738,7 +908,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     }
                     if sw_res.get("ok"):
                         safe_anim = re.sub(r"[^A-Za-z0-9_-]+", "_", alt_anim)[:32]
-                        anim_shot_path = shots_dir / f"{args.mod.lower()}_spine_{safe_anim}.png"
+                        anim_shot_path = shots_dir / f"{target_slug}_spine_{safe_anim}.png"
                         as_res = await call_screenshot(bridge, path=str(anim_shot_path))
                         if as_res.get("ok"):
                             screenshots_info.append(
@@ -762,7 +932,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
             )
             if controls:
                 crop_target = controls[0]["path"]
-                crop_shot_path = shots_dir / f"{args.mod.lower()}_combat_crop.png"
+                crop_shot_path = shots_dir / f"{target_slug}_combat_crop.png"
                 cr_res = await call_screenshot(bridge, path=str(crop_shot_path), crop_node_path=crop_target)
                 if cr_res.get("ok"):
                     c_png = verify_png_basic(crop_shot_path)
@@ -777,7 +947,39 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     log_msg("SCREENSHOT", f"Cropped PNG ({crop_target}): {c_png}")
 
         # --------------------------------------------------------------
-        # 6. Iterate Through Every Custom Card
+        # 5b. Capture Pre-Test /perf Baseline for Leak Detection
+        # --------------------------------------------------------------
+        perf_baseline_res = await bridge.perf(reset_baseline=True, diff_baseline=False)
+        perf_baseline = perf_baseline_res.get("data") if perf_baseline_res.get("ok") else None
+        if perf_baseline:
+            log_msg(
+                "PERF",
+                f"Baseline captured: fps={perf_baseline.get('fps')} | nodes={perf_baseline.get('node_count')} | "
+                f"orphans={perf_baseline.get('orphan_node_count')} | gc_heap={perf_baseline.get('gc_heap_bytes')}",
+            )
+
+        async def _collect_card_events(ev_seq_before: int, keep_trace: bool) -> tuple[int, list[dict[str, Any]]]:
+            ev_res = await bridge.events(since_seq=ev_seq_before, limit=100)
+            if not ev_res.get("ok"):
+                return 0, []
+            entries = (ev_res.get("data") or {}).get("entries") or []
+            if not keep_trace and not args.record_all_events:
+                return len(entries), []
+            compact_trace = [
+                {
+                    "seq": e.get("seq"),
+                    "round": e.get("round"),
+                    "kind": e.get("kind"),
+                    "actor_id": e.get("actor_id"),
+                    "actor_name": e.get("actor_name"),
+                    "summary": e.get("summary"),
+                }
+                for e in entries
+            ]
+            return len(entries), compact_trace
+
+        # --------------------------------------------------------------
+        # 6. Iterate Through Target Cards
         # --------------------------------------------------------------
         card_results: list[CardTestResult] = []
         for idx, card_item in enumerate(target_cards, start=1):
@@ -792,6 +994,8 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
             card_t0 = time.monotonic()
             before_logs = await bridge.logs(since_seq=0, limit=1)
             seq_before = int(((before_logs.get("data") or {}).get("latest_seq")) or 0)
+            before_evs = await bridge.events(since_seq=0, limit=1)
+            ev_seq_before = int(((before_evs.get("data") or {}).get("latest_seq")) or 0) if before_evs.get("ok") else 0
 
             try:
                 state = await ensure_combat_ready(
@@ -811,6 +1015,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                 if not spawn_res.get("ok"):
                     after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
                     new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                    ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                     res_rec = CardTestResult(
                         card_id=c_id,
                         name=c_name,
@@ -822,6 +1027,8 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                         elapsed_ms=int((time.monotonic() - card_t0) * 1000),
                         message=f"spawn_card failed: {spawn_res.get('error')}",
                         new_errors=new_errs,
+                        event_count=ev_cnt,
+                        events_trace=ev_trace,
                     )
                     card_results.append(res_rec)
                     log_msg("CARD", f"[{idx}/{len(target_cards)}] {c_id} -> {res_rec.status}: {res_rec.message}")
@@ -836,6 +1043,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                 if spawned is None:
                     after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
                     new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                    ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                     res_rec = CardTestResult(
                         card_id=c_id,
                         name=c_name,
@@ -847,6 +1055,8 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                         elapsed_ms=int((time.monotonic() - card_t0) * 1000),
                         message="Spawned card not found in combat.hand",
                         new_errors=new_errs,
+                        event_count=ev_cnt,
+                        events_trace=ev_trace,
                     )
                     card_results.append(res_rec)
                     log_msg("CARD", f"[{idx}/{len(target_cards)}] {c_id} -> {res_rec.status}: not in hand")
@@ -932,6 +1142,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                         or "Played cleanly"
                     )
 
+                ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=(status != "passed"))
                 res_rec = CardTestResult(
                     card_id=c_id,
                     name=c_name,
@@ -944,17 +1155,20 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     overlays_resolved=resolved_ovs,
                     message=msg,
                     new_errors=new_errs,
+                    event_count=ev_cnt,
+                    events_trace=ev_trace,
                 )
                 card_results.append(res_rec)
                 log_msg(
                     "CARD",
                     f"[{idx}/{len(target_cards)}] {c_id} ({c_name}) -> {status} "
-                    f"({res_rec.elapsed_ms}ms, overlays={resolved_ovs or 'none'}, errors={len(new_errs)})",
+                    f"({res_rec.elapsed_ms}ms, overlays={resolved_ovs or 'none'}, events={ev_cnt}, errors={len(new_errs)})",
                 )
 
             except Exception as card_exc:
                 after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
                 new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                 res_rec = CardTestResult(
                     card_id=c_id,
                     name=c_name,
@@ -966,13 +1180,42 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     elapsed_ms=int((time.monotonic() - card_t0) * 1000),
                     message=f"Harness exception: {type(card_exc).__name__}: {card_exc}",
                     new_errors=new_errs,
+                    event_count=ev_cnt,
+                    events_trace=ev_trace,
                 )
                 card_results.append(res_rec)
                 log_msg("CARD", f"[{idx}/{len(target_cards)}] {c_id} -> ERROR: {res_rec.message}")
 
         # --------------------------------------------------------------
-        # 7. Final Log Audit & Write Markdown + JSON Reports
+        # 7. Post-Test /perf Leak Check, Final Log Audit & Reports
         # --------------------------------------------------------------
+        perf_post_res = await bridge.perf(reset_baseline=False, diff_baseline=True)
+        perf_post = perf_post_res.get("data") if perf_post_res.get("ok") else None
+        perf_delta = (perf_post or {}).get("delta") or {}
+        orphan_delta = perf_delta.get("orphan_node_delta")
+        orphan_leak_warning: str | None = None
+        if isinstance(orphan_delta, int) and orphan_delta > args.max_orphan_delta:
+            orphan_leak_warning = (
+                f"Orphan-node count increased by +{orphan_delta} (threshold {args.max_orphan_delta}); "
+                "possible Godot node leak in card VFX/UI."
+            )
+            log_msg("WARN", orphan_leak_warning)
+        elif perf_post:
+            log_msg(
+                "PERF",
+                f"Post-test: fps={perf_post.get('fps')} | orphans={perf_post.get('orphan_node_count')} "
+                f"(delta={orphan_delta}) | node_delta={perf_delta.get('node_delta')} | "
+                f"gc_heap_delta={perf_delta.get('gc_heap_delta_bytes')}",
+            )
+
+        perf_telemetry = {
+            "baseline": perf_baseline,
+            "post": perf_post,
+            "delta": perf_delta,
+            "max_orphan_delta": args.max_orphan_delta,
+            "orphan_leak_warning": orphan_leak_warning,
+        }
+
         final_logs = await bridge.logs(since_seq=global_baseline_seq, limit=500, level="error,exception")
         all_new_errors = (final_logs.get("data") or {}).get("entries", []) if final_logs.get("ok") else []
         bridge_errors = [
@@ -989,10 +1232,14 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
         play_fail_cnt = sum(1 for r in card_results if r.status in ("spawn_failed", "play_failed"))
         error_cnt = sum(1 for r in card_results if r.status == "error")
 
+        api_compatible = api_check_data.get("compatible") if not api_check_data.get("skipped") else None
+        api_ok = (api_compatible is not False) or (not args.strict_api_check)
+
         overall_passed = (
             error_cnt == 0
             and play_fail_cnt == 0
             and len(bridge_errors) == 0
+            and api_ok
             and (not args.strict_localization or len(loc_issues) == 0)
         )
 
@@ -1000,7 +1247,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
             "passed": overall_passed,
             "meta": {
                 "generated_utc": datetime.now(timezone.utc).isoformat(),
-                "mod_id": args.mod,
+                "mod_id": effective_mod_id or None,
                 "character_id": character_id,
                 "seed": args.seed,
                 "encounter_id": encounter_id,
@@ -1018,17 +1265,22 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                 "total_new_errors": len(all_new_errors),
                 "bridge_errors": len(bridge_errors),
                 "localization_issues": len(loc_issues),
+                "harmony_patches": len(harmony_patches),
+                "harmony_conflicts": harmony_conflicts,
+                "orphan_node_delta": orphan_delta,
+                "api_check_compatible": api_compatible,
             },
+            "api_check": api_check_data,
             "mod_diagnostics": diag_data,
+            "perf_telemetry": perf_telemetry,
             "spine_inspection": spine_info,
             "screenshots": screenshots_info,
             "bridge_errors": bridge_errors,
             "cards": [asdict(r) for r in card_results],
         }
 
-        safe_mod = re.sub(r"[^A-Za-z0-9_-]+", "_", args.mod).lower()
-        json_path = report_dir / f"{safe_mod}_card_report.json"
-        md_path = report_dir / f"{safe_mod}_card_report.md"
+        json_path = report_dir / f"{target_slug}_card_report.json"
+        md_path = report_dir / f"{target_slug}_card_report.md"
 
         json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         md_path.write_text(render_markdown_report(report), encoding="utf-8")
@@ -1042,7 +1294,9 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
             "RESULT",
             f"overall={'PASS' if overall_passed else 'FAIL'} | tested={len(card_results)}/{total_discovered} | "
             f"passed={passed_cnt} | unplayable={unplayable_cnt} | failed={play_fail_cnt} | "
-            f"errors={error_cnt} | bridge_errors={len(bridge_errors)} | loc_issues={len(loc_issues)}",
+            f"errors={error_cnt} | bridge_errors={len(bridge_errors)} | loc_issues={len(loc_issues)} | "
+            f"harmony={len(harmony_patches)} (conflicts={harmony_conflicts}) | orphan_delta={orphan_delta} | "
+            f"api_check={api_compatible}",
         )
         print(f"REPORT_MD={md_path}", flush=True)
         print(f"REPORT_JSON={json_path}", flush=True)
@@ -1085,17 +1339,21 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Standalone STS2 character-mod card regression harness (localization audit, per-card play, Spine & screenshot report)."
+        description=(
+            "Standalone STS2 character/mod card regression harness "
+            "(offline api-check, /mod/diagnose + Harmony audit, /perf orphan-node leak delta, "
+            "per-card play + /events traces, Spine & screenshot report)."
+        )
     )
     parser.add_argument(
         "--mod",
-        required=True,
-        help="Target mod ID to audit and test (e.g., MyCharacterMod).",
+        default=None,
+        help="Optional target mod ID to audit and test (e.g., SampleMod). Omit to test a vanilla character card pool.",
     )
     parser.add_argument(
         "--character",
         default=None,
-        help="Explicit character ID (default: auto-discovered from --mod).",
+        help="Explicit character ID or name (default: auto-discovered from --mod, or IRONCLAD when --mod is omitted).",
     )
     parser.add_argument(
         "--seed",
@@ -1106,7 +1364,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-cards",
         type=int,
         default=0,
-        help="Optional maximum number of custom cards to test (0 = all cards, default: 0).",
+        help="Optional maximum number of cards to test (0 = all discovered cards, default: 0).",
     )
     parser.add_argument(
         "--report-dir",
@@ -1121,7 +1379,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--upgraded",
         action="store_true",
-        help="Spawn and test upgraded (+) versions of each custom card.",
+        help="Spawn and test upgraded (+) versions of each card.",
     )
     parser.add_argument(
         "--timescale",
@@ -1130,9 +1388,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Engine timescale during card testing (default: 4.0).",
     )
     parser.add_argument(
+        "--skip-api-check",
+        action="store_true",
+        help="Skip offline Sts2Inspector api-check preflight.",
+    )
+    parser.add_argument(
+        "--strict-api-check",
+        action="store_true",
+        help="Fail with non-zero exit code if offline api-check reports incompatibility.",
+    )
+    parser.add_argument(
         "--strict-localization",
         action="store_true",
         help="Fail with non-zero exit code if /mod/diagnose reports any localization issues.",
+    )
+    parser.add_argument(
+        "--max-orphan-delta",
+        type=int,
+        default=50,
+        help="Warn if Godot orphan_node_count increases by more than this delta across the card run (default: 50).",
+    )
+    parser.add_argument(
+        "--record-all-events",
+        action="store_true",
+        help="Include per-card /events combat traces on passing cards too (default: failing cards only).",
     )
     parser.add_argument(
         "--renderer",
