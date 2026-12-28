@@ -319,7 +319,7 @@ sts2_mcp/
 | 场景分组 | 包含工具 | 权限属性 | 核心能力 |
 | --- | --- | --- | --- |
 | **状态观测与事件** | `sts2_state`、`sts2_events`、`sts2_logs`、`sts2_catalog` | 🟢 全只读 | `compact` Markdown / 增量 `diff`、17 类战斗事件流、在线+离线崩溃日志、`ModelDb.All` 动态目录 |
-| **动作执行与调试** | `sts2_act`、`sts2_debug`、`sts2_snapshot` | 🟠 状态变更 | 16 原生动作 + `wait_for`、18 调试助手 + `pause_tree`/`step_frames`、零落盘隔离快照 |
+| **动作执行与调试** | `sts2_act`、`sts2_debug`、`sts2_snapshot` | 🟠 状态变更 | 18 原生动作（含 `wait_for`/`undo_end_turn`/`vote_next_act`）、24 调试助手（含 `pause_tree`/`step_frames`/`coop_*`）、零落盘隔离快照 |
 | **场景视觉与性能** | `sts2_scene`、`sts2_screenshot` | 🟢/🟠 混合 | 短 `ref` 交互任意自定义 Mod UI、无焦点标注/裁剪截图、FPS/孤儿节点/GC 泄漏遥测 |
 | **Mod 闭环与离线分析** | `sts2_process`、`sts2_test_flow`、`sts2_inspect_code`、`sts2_assets` | 🟢/🟠 混合 | 编译部署与多实例启停、`rebuild_and_retest` 闭环、离线反编译/`api_check`/`callgraph`/`.pck` |
 

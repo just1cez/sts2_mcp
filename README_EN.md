@@ -250,7 +250,7 @@ flowchart TB
 
     subgraph GameLayer["In-Game C# Bridge Mod (bridge/, .NET 9, 127.0.0.1:15526+)"]
         Http["HttpBridgeServer (Protocol v1.3, 18 Routes)<br/>+ MainThreadDispatcher (CallDeferred) + Mutation Mutex"]
-        Core["StateReader · ActionExecutor (17 Actions / wait_for)<br/>EventRecorder (17 CombatHistory) · SnapshotManager · CoopLobbyManager"]
+        Core["StateReader · ActionExecutor (18 Actions / wait_for)<br/>EventRecorder (17 CombatHistory) · SnapshotManager · CoopLobbyManager"]
         Debug["SceneInspector (short ref / custom UI / annotated shots) · PerfMonitor<br/>ModDiagnostics (Harmony conflicts) · DevConsole (24 Helpers) & Frame Step"]
     end
 
@@ -278,7 +278,7 @@ sts2_mcp/
 │   ├── BridgeRuntimeNode.cs       # SceneTree.ProcessFrame controller (frame stepping + ENet tick)
 │   ├── CoopLobbyManager.cs        # Local ENet Co-op StartRunLobby host/join/ready lifecycle
 │   ├── StateReader.cs             # Full screen/Co-op/combat/overlay/map DTO builder
-│   ├── ActionExecutor.cs          # 17 native actions (incl. undo_end_turn, map voting, wait_for)
+│   ├── ActionExecutor.cs          # 18 native actions (incl. undo_end_turn, vote_next_act, map voting, wait_for)
 │   ├── EventRecorder.cs           # Thread-safe ring buffer (17 CombatHistory + lifecycle + MapPointHistory)
 │   ├── PerfMonitor.cs             # Godot Performance.GetMonitor + .NET GC + orphan-node deltas
 │   ├── SnapshotManager.cs         # Isolated run checkpoint save/load/list/delete
@@ -324,7 +324,7 @@ sts2_mcp/
 | Category | Tools | Annotations | Core Capabilities |
 | --- | --- | --- | --- |
 | **Observation & Events** | `sts2_state`, `sts2_events`, `sts2_logs`, `sts2_catalog` | Read-only | `compact` Markdown & incremental `diff`, 17 combat event types, live + offline crash logs, `ModelDb.All` catalog |
-| **Actions & Debugging** | `sts2_act`, `sts2_debug`, `sts2_snapshot` | Stateful / Destructive | 17 native actions + `wait_for` + `undo_end_turn`, 24 helpers (incl. `coop_*` & `step_frames`), isolated checkpoints |
+| **Actions & Debugging** | `sts2_act`, `sts2_debug`, `sts2_snapshot` | Stateful / Destructive | 18 native actions (incl. `wait_for`, `undo_end_turn`, `vote_next_act`), 24 helpers (incl. `pause_tree`, `step_frames`, `coop_*`), isolated checkpoints |
 | **Scene, Visuals & Perf** | `sts2_scene`, `sts2_screenshot` | Mixed | Short `ref` custom Mod UI control, focus-free cropped/annotated screenshots, FPS/orphan-node/GC leak telemetry |
 | **Mod QA & Offline Tools** | `sts2_process`, `sts2_test_flow`, `sts2_inspect_code`, `sts2_assets` | Mixed | Multi-instance build/deploy/launch, `run_scenarios` & `rebuild_and_retest`, offline `diff`/`api_check`/`callgraph`/`pck-audit` |
 
@@ -336,7 +336,7 @@ sts2_mcp/
 | 1 | `sts2_process` | `destructive` | Game process lifecycle, C# build/deploy & `settings.save`: `operation` (`status` / `launch` / `stop` / `restart` / `build_and_deploy` / `ensure_mod_enabled`), multi-instance `bridge_port`, structured MSBuild `file:line:col` diagnostics, `Context` progress |
 | 2 | `sts2_logs` | `read_only` | Live bridge log ring buffer + offline `godot.log` crash parser (`source`: `bridge` / `godot_file` / `both`, `since_seq`, `level`, `contains`, `category`, `errors_only`) |
 | 3 | `sts2_state` | `read_only` | Structured state snapshot & `legal_actions`: `detail` (`summary` / `standard` / `full`), `format` (`json` / `compact`), `diff=True`; covers orbs, Osty pet, incoming damage, enchantments/afflictions/stars, real `CardSelectorPrefs`, `coop_lobby`, and `run.multiplayer` |
-| 4 | `sts2_act` | `stateful` | Single or batched native actions (17): `start_run` (default `should_save: false`), `abandon_run`, `continue_run`, `play_card`, `use_potion`, `discard_potion`, `end_turn`, `undo_end_turn`, `choose_option`, `choose_cards` (`confirm`/`cancel`), `proceed`, `skip`, `map_move` (supports Co-op voting), `open_map`, `close_map`, `wait_idle`, `wait_for` (incl. `map_votes_count_gte`); supports `expected_state_version`, `return_state="compact"`, `return_diff=True` |
+| 4 | `sts2_act` | `stateful` | Single or batched native actions (18): `start_run` (default `should_save: false`), `abandon_run`, `continue_run`, `play_card`, `use_potion`, `discard_potion`, `end_turn`, `undo_end_turn` (Co-op), `choose_option`, `choose_cards` (`confirm`/`cancel`), `proceed`, `skip`, `map_move` (supports Co-op voting & `cancel_vote`), `vote_next_act` (Co-op), `open_map`, `close_map`, `wait_idle`, `wait_for` (incl. Co-op predicates such as `map_votes_count_gte`); supports `expected_state_version`, `return_state="compact"`, `return_diff=True` |
 | 5 | `sts2_debug` | `destructive` | Native `DevConsole` (`mode="console"`) and 24 debug helpers (`mode="helper"`): `set_timescale`, `spawn_card`, `spawn_relic`, `spawn_potion`, `set_hp`, `set_gold`, `set_energy`, `set_block`, `apply_power`, `kill_all_enemies`, `win_combat`, `start_encounter`, `open_room`, `draw_cards`, `heal_full`, `pause_tree`, `step_frames`, `coop_host`, `coop_join`, `coop_ready`, `coop_set_character`, `coop_disconnect`, `coop_status`, `list_helpers` |
 | 6 | `sts2_catalog` | `read_only` | Runtime `ModelDb.All` & loaded mods query (`kind`: `characters` / `cards` / `relics` / `potions` / `powers` / `encounters` / `events` / `monsters` / `acts` / `mods`, `mod_only`, `query`, `character_id`, `limit`, `offset`) |
 | 7 | `sts2_scene` | `stateful` | Godot `SceneTree` inspection, interaction & perf: `mode="inspect"` (`clickable_only`, `type_filter`, short `ref`, `global_rect`, Spine animations); `mode="set"` (by `path`/`ref`); `mode="click"\|"focus"\|"hover"\|"set_text"\|"invoke"`; `mode="perf"` (FPS, draw calls, orphan-node & GC deltas) |
