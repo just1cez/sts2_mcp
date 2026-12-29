@@ -154,6 +154,15 @@ class CodeInspector:
         timeout_s: float = 60.0,
     ) -> dict[str, Any]:
         """Compare two .NET assemblies offline via `Sts2Inspector.exe diff`."""
+        old_ref = str(old_dll or "").strip()
+        new_ref = str(new_dll or "sts2").strip()
+        if not old_ref:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": "diff requires a non-empty 'old_dll' (or 'compare_to') path or target name.",
+            }
+
         exe = self.config.inspector_exe_path
         if not exe.is_file():
             return {
@@ -163,15 +172,6 @@ class CodeInspector:
                     f"Sts2Inspector.exe not found at: {exe}. "
                     "Build it with `dotnet build tools/Sts2Inspector/Sts2Inspector.csproj -c Release`."
                 ),
-            }
-
-        old_ref = str(old_dll or "").strip()
-        new_ref = str(new_dll or "sts2").strip()
-        if not old_ref:
-            return {
-                "ok": False,
-                "error_code": "INVALID_ARGUMENT",
-                "message": "diff requires a non-empty 'old_dll' (or 'compare_to') path or target name.",
             }
 
         resolved_old = self.resolve_target_dll(old_ref)
@@ -420,6 +420,29 @@ class CodeInspector:
                 timeout_s=max(timeout_s, 60.0),
             )
 
+        # Validate pure arguments BEFORE checking whether Sts2Inspector binary exists
+        mod_ref = ""
+        batch_items: list[str] = []
+        cleaned_query = query.strip()
+        if norm_mode == "api_check":
+            mod_ref = cleaned_query if cleaned_query else target.strip()
+            if not mod_ref or mod_ref.lower() in {"sts2", "sts2.dll", "game"}:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": "mode='api_check' requires a mod DLL name or path via 'target' or 'query'.",
+                }
+        else:
+            batch_items = [q.strip() for q in (queries or []) if q and q.strip()]
+            if not batch_items and not cleaned_query:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": "Provide non-empty 'query' or 'queries'.",
+                }
+            if not batch_items:
+                batch_items = [cleaned_query]
+
         exe = self.config.inspector_exe_path
         if not exe.is_file():
             return {
@@ -433,13 +456,6 @@ class CodeInspector:
 
         # Special mode: offline Mod API-Drift & Harmony Patch verifier
         if norm_mode == "api_check":
-            mod_ref = (query.strip() if query.strip() else target.strip())
-            if not mod_ref or mod_ref.lower() in {"sts2", "sts2.dll", "game"}:
-                return {
-                    "ok": False,
-                    "error_code": "INVALID_ARGUMENT",
-                    "message": "mode='api_check' requires a mod DLL name or path via 'target' or 'query'.",
-                }
             mod_dll = self.resolve_target_dll(mod_ref)
             if mod_dll is None or not mod_dll.is_file():
                 return {
@@ -490,18 +506,6 @@ class CodeInspector:
                 "output": output,
                 "stderr": stderr_text or None,
             }
-
-        # Collect single or batch queries
-        batch_items = [q.strip() for q in (queries or []) if q and q.strip()]
-        cleaned_query = query.strip()
-        if not batch_items and not cleaned_query:
-            return {
-                "ok": False,
-                "error_code": "INVALID_ARGUMENT",
-                "message": "Provide non-empty 'query' or 'queries'.",
-            }
-        if not batch_items:
-            batch_items = [cleaned_query]
 
         dll_path = self.resolve_target_dll(target)
         if dll_path is None or not dll_path.is_file():
@@ -645,6 +649,15 @@ class CodeInspector:
                 timeout_s=max(timeout_s, 45.0),
             )
 
+        # Validate pure required arguments BEFORE checking whether Sts2Inspector binary exists
+        res_path = path.strip() or query.strip()
+        if norm_mode == "search" and not query.strip():
+            return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='search' requires non-empty 'query'."}
+        if norm_mode == "read_text" and not res_path:
+            return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='read_text' requires 'path' (e.g. 'res://localization/eng/cards.json')."}
+        if norm_mode == "localization" and not query.strip():
+            return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='localization' requires non-empty 'query'."}
+
         exe = self.config.inspector_exe_path
         if not exe.is_file():
             return {
@@ -683,20 +696,13 @@ class CodeInspector:
                 cmd.append(query.strip())
             cmd.append(str(max(1, min(int(max_results), 2000))))
         elif norm_mode == "search":
-            if not query.strip():
-                return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='search' requires non-empty 'query'."}
             cmd.extend(["pck-search", query.strip()])
             if extensions.strip():
                 cmd.extend(["--ext", extensions.strip()])
             cmd.append(str(max(1, min(int(max_results), 500))))
         elif norm_mode == "read_text":
-            res_path = path.strip() or query.strip()
-            if not res_path:
-                return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='read_text' requires 'path' (e.g. 'res://localization/eng/cards.json')."}
             cmd.extend(["pck-read", res_path, str(max(1000, min(int(max_chars), 200000)))])
         elif norm_mode == "localization":
-            if not query.strip():
-                return {"ok": False, "error_code": "INVALID_ARGUMENT", "message": "mode='localization' requires non-empty 'query'."}
             cmd.extend(["pck-loc", query.strip()])
             if lang.strip():
                 cmd.extend(["--lang", lang.strip()])

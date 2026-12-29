@@ -77,7 +77,11 @@ async def test_code_inspector_real_sts2_dll_find_members_decompile() -> None:
 
 
 async def test_code_inspector_validation_and_missing_target(tmp_path: Path) -> None:
-    cfg = ServerConfig(game_dir=tmp_path / "no_game")
+    # Explicitly test with a missing Sts2Inspector binary (matching CI python-checks runners)
+    cfg = ServerConfig(
+        game_dir=tmp_path / "no_game",
+        inspector_exe_override=tmp_path / "missing_Sts2Inspector",
+    )
     inspector = CodeInspector(cfg)
 
     r_bad_mode = await inspector.inspect(mode="bogus", query="Foo")
@@ -88,9 +92,47 @@ async def test_code_inspector_validation_and_missing_target(tmp_path: Path) -> N
     assert r_empty["ok"] is False
     assert r_empty["error_code"] == "INVALID_ARGUMENT"
 
-    r_missing = await inspector.inspect(mode="find", query="Foo", target="NonExistentModXYZ")
-    assert r_missing["ok"] is False
-    assert r_missing["error_code"] in {"TARGET_DLL_NOT_FOUND", "INSPECTOR_NOT_FOUND"}
+    r_api_base = await inspector.inspect(mode="api_check", target="sts2")
+    assert r_api_base["ok"] is False
+    assert r_api_base["error_code"] == "INVALID_ARGUMENT"
+
+    r_diff_no_cmp = await inspector.inspect(mode="diff", target="sts2")
+    assert r_diff_no_cmp["ok"] is False
+    assert r_diff_no_cmp["error_code"] == "INVALID_ARGUMENT"
+
+    r_diff_empty = await inspector.diff(old_dll="   ", new_dll="sts2")
+    assert r_diff_empty["ok"] is False
+    assert r_diff_empty["error_code"] == "INVALID_ARGUMENT"
+
+    r_bad_asset_mode = await inspector.inspect_assets(mode="bogus")
+    assert r_bad_asset_mode["ok"] is False
+    assert r_bad_asset_mode["error_code"] == "INVALID_ARGUMENT"
+
+    r_asset_search_empty = await inspector.inspect_assets(mode="search", query="   ")
+    assert r_asset_search_empty["ok"] is False
+    assert r_asset_search_empty["error_code"] == "INVALID_ARGUMENT"
+
+    r_asset_read_empty = await inspector.inspect_assets(mode="read_text", path="", query=" ")
+    assert r_asset_read_empty["ok"] is False
+    assert r_asset_read_empty["error_code"] == "INVALID_ARGUMENT"
+
+    r_asset_loc_empty = await inspector.inspect_assets(mode="localization", query="  ")
+    assert r_asset_loc_empty["ok"] is False
+    assert r_asset_loc_empty["error_code"] == "INVALID_ARGUMENT"
+
+    r_missing_exe = await inspector.inspect(mode="find", query="Foo", target="NonExistentModXYZ")
+    assert r_missing_exe["ok"] is False
+    assert r_missing_exe["error_code"] == "INSPECTOR_NOT_FOUND"
+
+    # With an existing inspector binary, a missing target DLL returns TARGET_DLL_NOT_FOUND
+    dummy_exe = tmp_path / "Sts2Inspector.exe"
+    dummy_exe.write_bytes(b"MZ")
+    inspector_with_exe = CodeInspector(
+        ServerConfig(game_dir=tmp_path / "no_game", inspector_exe_override=dummy_exe)
+    )
+    r_missing_target = await inspector_with_exe.inspect(mode="find", query="Foo", target="NonExistentModXYZ")
+    assert r_missing_target["ok"] is False
+    assert r_missing_target["error_code"] == "TARGET_DLL_NOT_FOUND"
 
 
 def test_resolve_target_dll_finds_bridge_without_tfm_dir(tmp_path: Path) -> None:
