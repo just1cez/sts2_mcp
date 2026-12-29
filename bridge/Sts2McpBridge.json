@@ -1,9 +1,9 @@
 {
   "id": "Sts2McpBridge",
   "name": "STS2 MCP Bridge",
-  "author": "sts2_mcp",
-  "description": "In-game HTTP bridge mod for Model Context Protocol (MCP) testing and automation",
-  "version": "0.4.0",
+  "author": "just1cez",
+  "description": "Local loopback (127.0.0.1:15526) HTTP bridge mod for Model Context Protocol (MCP) testing and automation — open-source MIT: https://github.com/just1cez/sts2_mcp",
+  "version": "0.4.1",
   "min_game_version": "0.111.1",
   "has_pck": false,
   "has_dll": true,

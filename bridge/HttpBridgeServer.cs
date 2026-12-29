@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -148,6 +150,8 @@ public sealed class HttpBridgeServer : IDisposable
     private readonly Func<long> _stateVersionProvider;
     private readonly Dictionary<(string Method, string Path), Func<BridgeRequestContext, Task<RouteResult>>> _routes = new();
     private readonly SemaphoreSlim _concurrencyGate = new(16, 16);
+    private readonly ConcurrentDictionary<long, Task> _inFlightTasks = new();
+    private long _nextRequestId;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -228,6 +232,19 @@ public sealed class HttpBridgeServer : IDisposable
             // Ignore shutdown wait errors
         }
 
+        var inFlight = _inFlightTasks.Values.ToArray();
+        if (inFlight.Length > 0)
+        {
+            try
+            {
+                Task.WhenAll(inFlight).Wait(TimeSpan.FromSeconds(3));
+            }
+            catch
+            {
+                // Ignore shutdown drain errors
+            }
+        }
+
         _logBuffer.Info("HTTP bridge stopped.", "HttpBridgeServer");
     }
 
@@ -236,8 +253,16 @@ public sealed class HttpBridgeServer : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
-        _cts?.Dispose();
-        _concurrencyGate.Dispose();
+        var cts = Interlocked.Exchange(ref _cts, null);
+        cts?.Dispose();
+        try
+        {
+            _concurrencyGate.Dispose();
+        }
+        catch
+        {
+            // Ignore dispose race if a timed-out task still holds a reference
+        }
     }
 
     private void SafeCloseListener()
@@ -292,7 +317,22 @@ public sealed class HttpBridgeServer : IDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleRequestSafelyAsync(context, ct), CancellationToken.None);
+            var requestId = Interlocked.Increment(ref _nextRequestId);
+            var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handlerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await startGate.Task.ConfigureAwait(false);
+                    await HandleRequestSafelyAsync(context, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _inFlightTasks.TryRemove(requestId, out _);
+                }
+            }, CancellationToken.None);
+            _inFlightTasks[requestId] = handlerTask;
+            startGate.TrySetResult();
         }
     }
 
@@ -301,24 +341,30 @@ public sealed class HttpBridgeServer : IDisposable
         var acquired = false;
         try
         {
-            acquired = await _concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), serverCt).ConfigureAwait(false);
-            if (!acquired)
-            {
-                await WriteJsonAsync(
-                    httpContext.Response,
-                    503,
-                    new BridgeEnvelopeDto(
-                        Ok: false,
-                        Data: null,
-                        StateVersion: SafeGetStateVersion(),
-                        Error: new BridgeErrorDto("NOT_READY", "Too many concurrent bridge requests.")))
-                    .ConfigureAwait(false);
-                return;
-            }
-
             var req = httpContext.Request;
             var method = (req.HttpMethod ?? "GET").ToUpperInvariant();
             var path = NormalizePath(req.Url?.AbsolutePath ?? "/");
+
+            // Exempt fast diagnostic endpoints (GET /health and GET /logs) from the mutating/general
+            // concurrency gate so 16 queued mutating calls can never starve health or log inspection.
+            var bypassConcurrencyGate = method == "GET" && (path == "/health" || path == "/logs");
+            if (!bypassConcurrencyGate)
+            {
+                acquired = await _concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), serverCt).ConfigureAwait(false);
+                if (!acquired)
+                {
+                    await WriteJsonAsync(
+                        httpContext.Response,
+                        503,
+                        new BridgeEnvelopeDto(
+                            Ok: false,
+                            Data: null,
+                            StateVersion: SafeGetStateVersion(),
+                            Error: new BridgeErrorDto("NOT_READY", "Too many concurrent bridge requests.")))
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
 
             // Browser CSRF / cross-origin defense: local-only bridge never serves browser origins.
             var origin = req.Headers["Origin"];
@@ -329,11 +375,25 @@ public sealed class HttpBridgeServer : IDisposable
             }
 
             var secFetchSite = req.Headers["Sec-Fetch-Site"];
-            if (!string.IsNullOrWhiteSpace(secFetchSite) &&
-                string.Equals(secFetchSite.Trim(), "cross-site", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(secFetchSite))
             {
-                throw BridgeException.Forbidden(
-                    "Cross-site browser requests (Sec-Fetch-Site: cross-site) are forbidden on the local bridge.");
+                var site = secFetchSite.Trim();
+                if (string.Equals(site, "cross-site", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw BridgeException.Forbidden(
+                        "Cross-site browser requests (Sec-Fetch-Site: cross-site) are forbidden on the local bridge.");
+                }
+
+                var isMutatingRequest =
+                    method == "POST" ||
+                    method == "DELETE" ||
+                    (method == "GET" && path == "/perf" && IsTruthyQueryFlag(req.QueryString["reset_baseline"]));
+                if (isMutatingRequest &&
+                    string.Equals(site, "same-site", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw BridgeException.Forbidden(
+                        "Same-site browser requests (Sec-Fetch-Site: same-site) are forbidden on mutating local bridge endpoints.");
+                }
             }
 
             if (method == "OPTIONS")
@@ -405,6 +465,10 @@ public sealed class HttpBridgeServer : IDisposable
         {
             await SafeWriteErrorAsync(httpContext.Response, 504, "TIMEOUT", "Request was cancelled.", null, null)
                 .ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            // Server is shutting down; ignore disposed gate/listener errors
         }
         catch (Exception ex)
         {
@@ -527,6 +591,12 @@ public sealed class HttpBridgeServer : IDisposable
         {
             return 0;
         }
+    }
+
+    private static bool IsTruthyQueryFlag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        return raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
     }
 
     private static string NormalizePath(string path)

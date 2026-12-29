@@ -24,12 +24,37 @@ public sealed class SceneInspector
 {
     private static readonly HashSet<string> DeniedInvokeMethodNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "free", "queuefree", "queue_free", "dispose", "execute", "createprocess", "create_process",
-        "shellopen", "shell_open", "kill", "delete", "deletefile", "delete_file", "remove",
-        "removeabsolute", "remove_absolute", "removechild", "remove_child", "replaceby", "replace_by",
-        "quit", "crash", "exit", "set", "setdeferred", "set_deferred", "setindexed", "set_indexed",
-        "setscript", "set_script", "setprocess", "set_process", "setphysicsprocess", "set_physics_process",
-        "setprocessmode", "set_process_mode", "setowner", "set_owner", "setscenefilepath", "set_scene_file_path",
+        // Godot lifecycle overrides (also blocked by leading '_' check)
+        "_notification", "_exittree", "_exit_tree", "_entertree", "_enter_tree",
+        "_ready", "_process", "_physicsprocess", "_physics_process",
+        "_input", "_unhandledinput", "_unhandled_input",
+        "_unhandledkeyinput", "_unhandled_key_input", "_guiinput", "_gui_input",
+        "_shortcutinput", "_shortcut_input",
+        // Dangerous NGame / Node / Window / OS / IO methods (matched both verbatim and underscore-stripped)
+        "free", "queuefree", "queue_free", "dispose", "execute",
+        "createprocess", "create_process", "shellopen", "shell_open",
+        "kill", "delete", "deletefile", "delete_file", "remove",
+        "removeabsolute", "remove_absolute", "removechild", "remove_child",
+        "replaceby", "replace_by", "reparent",
+        "quit", "crash", "exit",
+        "returntomainmenu", "return_to_main_menu",
+        "reloadmainmenu", "reload_main_menu",
+        "gototimeline", "go_to_timeline",
+        "hide", "setmode", "set_mode",
+        "set", "setdeferred", "set_deferred", "setindexed", "set_indexed",
+        "setscript", "set_script", "setname", "set_name",
+        "setblocksignals", "set_block_signals",
+        "setmeta", "set_meta", "removemeta", "remove_meta",
+        "setprocess", "set_process",
+        "setprocessinternal", "set_process_internal",
+        "setphysicsprocess", "set_physics_process",
+        "setphysicsprocessinternal", "set_physics_process_internal",
+        "setprocessmode", "set_process_mode",
+        "setprocessinput", "set_process_input",
+        "setprocessunhandledinput", "set_process_unhandled_input",
+        "setprocessunhandledkeyinput", "set_process_unhandled_key_input",
+        "setprocessshortcutinput", "set_process_shortcut_input",
+        "setowner", "set_owner", "setscenefilepath", "set_scene_file_path",
         "call", "callv", "calldeferred", "call_deferred",
         "calldeferredthreadgroup", "call_deferred_thread_group",
         "callgroup", "call_group", "callgroupflags", "call_group_flags",
@@ -728,7 +753,18 @@ public sealed class SceneInspector
     private static void ValidateSafeInvokeMethodName(string methodName)
     {
         var normalized = methodName.Trim();
-        if (DeniedInvokeMethodNames.Contains(normalized))
+
+        // Block ALL Godot underscore lifecycle overrides (_Notification, _ExitTree, _EnterTree,
+        // _Ready, _Process, _PhysicsProcess, _Input, _UnhandledInput, etc.).
+        if (normalized.StartsWith("_", StringComparison.Ordinal))
+        {
+            throw BridgeException.Forbidden(
+                $"Godot underscore lifecycle/internal method '{normalized}' is denied by the bridge safety policy.",
+                new { method = normalized });
+        }
+
+        var compact = normalized.Replace("_", string.Empty);
+        if (DeniedInvokeMethodNames.Contains(normalized) || DeniedInvokeMethodNames.Contains(compact))
         {
             throw BridgeException.Forbidden(
                 $"Method '{normalized}' is denied by the bridge safety policy.",
@@ -743,8 +779,9 @@ public sealed class SceneInspector
             lower.StartsWith("abandon", StringComparison.Ordinal) ||
             lower.StartsWith("free", StringComparison.Ordinal) ||
             lower.StartsWith("dispose", StringComparison.Ordinal) ||
-            lower.Contains("shell") || lower.Contains("process") || lower.Contains("delete") ||
-            lower.Contains("remove_dir") || lower.Contains("queue_free") || lower.Contains("queuefree"))
+            lower.Contains("shell") || lower.Contains("delete") ||
+            lower.Contains("remove_dir") || lower.Contains("queue_free") || lower.Contains("queuefree") ||
+            lower.Contains("createprocess") || lower.Contains("create_process"))
         {
             throw BridgeException.Forbidden(
                 $"Method '{normalized}' is denied by the bridge safety policy.",
@@ -764,6 +801,7 @@ public sealed class SceneInspector
 
         foreach (var mi in candidates)
         {
+            ValidateSafeInvokeMethodName(mi.Name);
             var declaringNs = mi.DeclaringType?.Namespace ?? string.Empty;
             if (DeniedNamespacePrefixes.Any(p => declaringNs.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
             {
@@ -1113,6 +1151,11 @@ public sealed class SceneInspector
         if (!string.IsNullOrWhiteSpace(requestedPath))
         {
             var trimmed = requestedPath.Trim();
+            if (trimmed.Contains('\0'))
+            {
+                throw BridgeException.InvalidArgument("Screenshot path contains an invalid null character.");
+            }
+
             if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
                 trimmed.StartsWith("//", StringComparison.Ordinal) ||
                 trimmed.StartsWith(@"\/", StringComparison.Ordinal) ||
@@ -1122,12 +1165,34 @@ public sealed class SceneInspector
                     $"Screenshot path '{trimmed}' cannot be a UNC or Windows device path.");
             }
 
+            // Reject any '..' traversal segment upfront (both relative and explicit paths)
+            var rawSegments = trimmed.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            if (rawSegments.Any(seg => string.Equals(seg, "..", StringComparison.Ordinal)))
+            {
+                throw BridgeException.InvalidArgument(
+                    $"Screenshot path '{trimmed}' must not contain '..' path traversal segments.");
+            }
+
+            // Reject NTFS Alternate Data Streams (e.g. 'file.png:stream') on Windows
+            if (OperatingSystem.IsWindows())
+            {
+                var colonIdx = trimmed.IndexOf(':');
+                var hasDrivePrefix = trimmed.Length >= 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':';
+                if ((hasDrivePrefix && trimmed.IndexOf(':', 2) >= 0) || (!hasDrivePrefix && colonIdx >= 0))
+                {
+                    throw BridgeException.InvalidArgument(
+                        $"Screenshot path '{trimmed}' contains an invalid ':' character.");
+                }
+            }
+
             string expanded;
+            bool isExplicitAbsolute;
             try
             {
                 if (Path.IsPathFullyQualified(trimmed))
                 {
                     expanded = Path.GetFullPath(trimmed);
+                    isExplicitAbsolute = true;
                 }
                 else if (Path.IsPathRooted(trimmed))
                 {
@@ -1137,19 +1202,14 @@ public sealed class SceneInspector
                 else
                 {
                     var baseDir = Path.GetFullPath(_config.DefaultScreenshotDir);
-                    var baseDirWithSep =
-                        baseDir.EndsWith(Path.DirectorySeparatorChar) || baseDir.EndsWith(Path.AltDirectorySeparatorChar)
-                            ? baseDir
-                            : baseDir + Path.DirectorySeparatorChar;
                     expanded = Path.GetFullPath(Path.Combine(baseDir, trimmed));
-                    var comparison = OperatingSystem.IsWindows()
-                        ? StringComparison.OrdinalIgnoreCase
-                        : StringComparison.Ordinal;
-                    if (!expanded.StartsWith(baseDirWithSep, comparison))
+                    if (!IsPathUnderDirectory(expanded, baseDir))
                     {
                         throw BridgeException.InvalidArgument(
                             $"Relative screenshot path '{trimmed}' escapes the default screenshot directory.");
                     }
+
+                    isExplicitAbsolute = false;
                 }
             }
             catch (BridgeException)
@@ -1168,23 +1228,149 @@ public sealed class SceneInspector
                     $"Screenshot path '{trimmed}' cannot resolve to a UNC or device path.");
             }
 
-            if (string.IsNullOrWhiteSpace(Path.GetFileName(expanded)))
+            var fileName = Path.GetFileName(expanded);
+            if (string.IsNullOrWhiteSpace(fileName))
             {
                 throw BridgeException.InvalidArgument(
                     $"Screenshot path '{trimmed}' must specify a file name.");
             }
 
-            if (!expanded.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            // Enforce .png extension safely (reject non-.png extensions such as .exe/.dll/.save/.bat)
+            var ext = Path.GetExtension(expanded);
+            if (string.IsNullOrEmpty(ext))
             {
                 expanded += ".png";
+            }
+            else if (!string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase))
+            {
+                throw BridgeException.InvalidArgument(
+                    $"Screenshot path '{trimmed}' must end with '.png' (got '{ext}').");
+            }
+
+            if (isExplicitAbsolute && !IsAllowedExplicitScreenshotPath(expanded))
+            {
+                throw BridgeException.Forbidden(
+                    $"Screenshot path '{trimmed}' is outside allowed screenshot directories (STS2_MCP_SCREENSHOT_DIR, temp directory, or workspace screenshots/reports directory).",
+                    new { path = trimmed });
             }
 
             return expanded;
         }
 
         Directory.CreateDirectory(_config.DefaultScreenshotDir);
-        var fileName = $"sts2_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_fff}.png";
-        return Path.Combine(_config.DefaultScreenshotDir, fileName);
+        var fileNameDefault = $"sts2_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_fff}.png";
+        return Path.Combine(_config.DefaultScreenshotDir, fileNameDefault);
+    }
+
+    private bool IsAllowedExplicitScreenshotPath(string fullPath)
+    {
+        // 1. Always allow within configured STS2_MCP_SCREENSHOT_DIR
+        try
+        {
+            var configuredDir = Path.GetFullPath(_config.DefaultScreenshotDir);
+            if (IsPathUnderDirectory(fullPath, configuredDir))
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        // 2. Always allow within OS temp directory
+        try
+        {
+            var tempDir = Path.GetFullPath(Path.GetTempPath());
+            if (IsPathUnderDirectory(fullPath, tempDir))
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        // 3. Reject system, game-executable, and STS2 save/appdata directories
+        if (IsUnderBlockedScreenshotDirectory(fullPath))
+        {
+            return false;
+        }
+
+        // 4. Allow explicit workspace paths under a 'screenshots' or 'reports' directory
+        var parentDir = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(parentDir))
+        {
+            return false;
+        }
+
+        var parentSegments = parentDir.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        return parentSegments.Any(seg =>
+            string.Equals(seg, "screenshots", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(seg, "reports", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsUnderBlockedScreenshotDirectory(string fullPath)
+    {
+        var blockedRoots = new List<string>();
+
+        static void AddIfNonEmpty(List<string> list, string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            try
+            {
+                list.Add(Path.GetFullPath(candidate));
+            }
+            catch { }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.Windows));
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.System));
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.SystemX86));
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.ProgramFiles));
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.ProgramFilesX86));
+            AddIfNonEmpty(blockedRoots, System.Environment.GetFolderPath(System.Environment.SpecialFolder.CommonApplicationData));
+
+            var appData = System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData);
+            if (!string.IsNullOrWhiteSpace(appData))
+            {
+                AddIfNonEmpty(blockedRoots, Path.Combine(appData, "SlayTheSpire2"));
+            }
+
+            var localAppData = System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
+            {
+                AddIfNonEmpty(blockedRoots, Path.Combine(localAppData, "SlayTheSpire2"));
+            }
+        }
+        else
+        {
+            foreach (var unixSys in new[] { "/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/var", "/System", "/Library" })
+            {
+                AddIfNonEmpty(blockedRoots, unixSys);
+            }
+        }
+
+        AddIfNonEmpty(blockedRoots, System.Environment.GetEnvironmentVariable("STS2_APPDATA_DIR"));
+        AddIfNonEmpty(blockedRoots, System.Environment.GetEnvironmentVariable("STS2_GAME_DIR"));
+        AddIfNonEmpty(blockedRoots, AppContext.BaseDirectory);
+
+        foreach (var root in blockedRoots)
+        {
+            if (IsPathUnderDirectory(fullPath, root))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPathUnderDirectory(string candidateFullPath, string baseDirectoryFullPath)
+    {
+        var baseNormalized = baseDirectoryFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var baseWithSep = baseNormalized + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return candidateFullPath.StartsWith(baseWithSep, comparison);
     }
 
     private static Node? ResolveNode(Node root, string? path)

@@ -600,7 +600,12 @@ public sealed class DevConsoleBridge
 
                 var (oldPaused, frame) = await _dispatcher.RunAsync(() =>
                 {
-                    BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                    var runtimeNode = BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                    if (!paused)
+                    {
+                        runtimeNode.ClearPendingPause();
+                    }
+
                     var tree = BridgeRuntimeNode.GetSceneTreeOnMainThread()
                         ?? throw BridgeException.NotReady("Godot SceneTree is not initialized yet.");
                     var prev = tree.Paused;
@@ -624,10 +629,10 @@ public sealed class DevConsoleBridge
             {
                 var frames = Math.Clamp(ParamHelpers.GetInt(p, "frames") ?? 1, 1, 120);
 
-                var stepTask = await _dispatcher.RunAsync<Task<long>>(() =>
+                var (runtimeNode, stepTask) = await _dispatcher.RunAsync<(BridgeRuntimeNode, Task<long>)>(() =>
                 {
-                    var runtimeNode = BridgeRuntimeNode.EnsureAttachedOnMainThread();
-                    return runtimeNode.StartStepFramesOnMainThread(frames, rePauseAfter: true);
+                    var node = BridgeRuntimeNode.EnsureAttachedOnMainThread();
+                    return (node, node.StartStepFramesOnMainThread(frames, rePauseAfter: true));
                 }, timeoutMs, ct).ConfigureAwait(false);
 
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -636,13 +641,9 @@ public sealed class DevConsoleBridge
                     .ConfigureAwait(false);
                 if (completed != stepTask)
                 {
-                    await _dispatcher.RunAsync(() =>
-                    {
-                        var runtimeNode = BridgeRuntimeNode.EnsureAttachedOnMainThread();
-                        runtimeNode.CancelPendingStep();
-                        var tree = BridgeRuntimeNode.GetSceneTreeOnMainThread();
-                        if (tree is not null) tree.Paused = true;
-                    }, 2000, CancellationToken.None).ConfigureAwait(false);
+                    // Cancel lock-protected pending step directly without a doomed main-thread dispatch
+                    // (which would also time out if Godot's main thread is stalled) and schedule re-pause on next frame.
+                    runtimeNode.CancelPendingStep(pauseOnNextFrame: true);
                     throw BridgeException.Timeout($"step_frames ({frames}) timed out after {timeoutMs}ms.");
                 }
 
@@ -690,9 +691,12 @@ public sealed class DevConsoleBridge
                 var characterId = ParamHelpers.GetString(p, "character_id");
                 var shouldSave = ParamHelpers.GetBool(p, "should_save") ?? false;
 
+                // Give outer RunTaskAsync +2000ms headroom over JoinLobbyAsync's internal timeoutCts
+                // so JoinFlow.CancelToken cancels and disconnects cleanly on timeout.
+                var outerTimeoutMs = Math.Min(timeoutMs + 2000, 65000);
                 var lobbyState = await _dispatcher.RunTaskAsync(
                     () => CoopLobbyManager.Instance.JoinLobbyAsync(host, port, netId, characterId, shouldSave, timeoutMs, ct),
-                    timeoutMs,
+                    outerTimeoutMs,
                     ct).ConfigureAwait(false);
 
                 return MakeHelperResult(

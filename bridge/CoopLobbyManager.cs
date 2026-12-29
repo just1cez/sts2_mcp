@@ -32,6 +32,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
     private StateVersionTracker? _versionTracker;
 
     private StartRunLobby? _lobby;
+    private long _lobbyGeneration;
     private string _role = "none";
     private ushort? _port;
     private string? _host;
@@ -151,6 +152,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
 
             lock (_lock)
             {
+                _lobbyGeneration++;
                 _lobby = lobby;
                 _role = "host";
                 _port = port;
@@ -296,6 +298,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
 
             lock (_lock)
             {
+                _lobbyGeneration++;
                 _lobby = lobby;
                 _role = "client";
                 _port = port;
@@ -540,6 +543,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
     {
         StartRunLobby? lobby;
         bool shouldSave;
+        long generation;
         lock (_lock)
         {
             lobby = _lobby;
@@ -551,6 +555,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
 
             _isBeginningRun = true;
             _lastError = null;
+            generation = _lobbyGeneration;
         }
 
         _logBuffer?.Info(
@@ -558,7 +563,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
             "CoopLobbyManager");
         _versionTracker?.Bump();
 
-        TaskHelper.RunSafely(BeginRunInternalAsync(lobby, shouldSave, seed, acts, modifiers));
+        TaskHelper.RunSafely(BeginRunInternalAsync(lobby, generation, shouldSave, seed, acts, modifiers));
     }
 
     public void LocalPlayerDisconnected(NetErrorInfo info)
@@ -569,6 +574,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
         StartRunLobby? lobby;
         lock (_lock)
         {
+            _lobbyGeneration++;
             lobby = _lobby;
             _lobby = null;
             _role = "none";
@@ -601,6 +607,7 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
 
     private async Task BeginRunInternalAsync(
         StartRunLobby lobby,
+        long generation,
         bool shouldSave,
         string seed,
         List<ActModel> acts,
@@ -608,6 +615,29 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
     {
         try
         {
+            lock (_lock)
+            {
+                if (_lobbyGeneration != generation || !ReferenceEquals(_lobby, lobby))
+                {
+                    _logBuffer?.Info("Aborted stale Co-op BeginRun (lobby was disconnected or replaced).", "CoopLobbyManager");
+                    return;
+                }
+            }
+
+            if (lobby.NetService is null || !lobby.NetService.IsConnected)
+            {
+                lock (_lock)
+                {
+                    if (_lobbyGeneration == generation)
+                    {
+                        _isBeginningRun = false;
+                        _lastError = "Co-op lobby NetService disconnected before run start.";
+                    }
+                }
+
+                return;
+            }
+
             var ngame = NGame.Instance
                 ?? throw new InvalidOperationException("NGame.Instance is null during Co-op BeginRun.");
 
@@ -621,11 +651,11 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
                 seed,
                 lobby.Ascension);
 
-            lobby.CleanUp(disconnectSession: false);
-
+            bool superseded;
             lock (_lock)
             {
-                if (ReferenceEquals(_lobby, lobby))
+                superseded = _lobbyGeneration != generation || !ReferenceEquals(_lobby, lobby);
+                if (!superseded)
                 {
                     _lobby = null;
                     _role = "none";
@@ -633,37 +663,67 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
                     _host = null;
                     _netId = null;
                     _tickErrorLogged = false;
+                    _isBeginningRun = false;
                 }
-
-                _isBeginningRun = false;
             }
+
+            if (superseded)
+            {
+                _logBuffer?.Warn("Co-op lobby was disconnected while StartNewMultiplayerRun was in flight; cleaning up superseded run.", "CoopLobbyManager");
+                try { lobby.CleanUp(disconnectSession: false); } catch { }
+                try
+                {
+                    if (RunManager.Instance.IsInProgress && ReferenceEquals(RunManager.Instance.NetService, lobby.NetService))
+                    {
+                        RunManager.Instance.CleanUp();
+                    }
+                }
+                catch { }
+
+                _versionTracker?.Bump();
+                return;
+            }
+
+            lobby.CleanUp(disconnectSession: false);
 
             _logBuffer?.Info($"Co-op multiplayer run started (seed={seed}).", "CoopLobbyManager");
             _versionTracker?.Bump();
         }
         catch (Exception ex)
         {
-            _logBuffer?.Error("Failed to start Co-op multiplayer run", ex, "CoopLobbyManager");
-            try
-            {
-                lobby.CleanUp(disconnectSession: true, NetError.InternalError);
-            }
-            catch { }
-
+            var isCurrent = false;
             lock (_lock)
             {
-                if (ReferenceEquals(_lobby, lobby))
+                isCurrent = _lobbyGeneration == generation;
+                if (isCurrent)
                 {
-                    _lobby = null;
-                    _role = "none";
-                    _port = null;
-                    _host = null;
-                    _netId = null;
-                    _tickErrorLogged = false;
-                }
+                    if (ReferenceEquals(_lobby, lobby))
+                    {
+                        _lobby = null;
+                        _role = "none";
+                        _port = null;
+                        _host = null;
+                        _netId = null;
+                        _tickErrorLogged = false;
+                    }
 
-                _isBeginningRun = false;
-                _lastError = $"{ex.GetType().Name}: {ex.Message}";
+                    _isBeginningRun = false;
+                    _lastError = $"{ex.GetType().Name}: {ex.Message}";
+                }
+            }
+
+            if (isCurrent)
+            {
+                _logBuffer?.Error("Failed to start Co-op multiplayer run", ex, "CoopLobbyManager");
+                try
+                {
+                    lobby.CleanUp(disconnectSession: true, NetError.InternalError);
+                }
+                catch { }
+            }
+            else
+            {
+                _logBuffer?.Warn($"Superseded Co-op BeginRun failed after disconnect: {ex.Message}", "CoopLobbyManager");
             }
 
             _versionTracker?.Bump();
@@ -690,9 +750,12 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
     private void DisconnectInternal(bool clearLastError)
     {
         StartRunLobby? lobby;
+        bool wasBeginningRun;
         lock (_lock)
         {
+            _lobbyGeneration++;
             lobby = _lobby;
+            wasBeginningRun = _isBeginningRun;
             _lobby = null;
             _role = "none";
             _port = null;
@@ -704,6 +767,11 @@ public sealed class CoopLobbyManager : IStartRunLobbyListener
             {
                 _lastError = null;
             }
+        }
+
+        if (wasBeginningRun)
+        {
+            _logBuffer?.Info("Disconnect called while Co-op BeginRun was in flight; invalidated stale run start.", "CoopLobbyManager");
         }
 
         if (lobby is not null)

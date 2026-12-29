@@ -83,11 +83,21 @@ public sealed class SnapshotManager
 
             var rs = RunManager.Instance.DebugOnlyGetState()
                 ?? throw BridgeException.IllegalAction("RunState is null.");
+            var netService = RunManager.Instance.NetService;
+            if (rs.Players.Count > 1 ||
+                (netService is not null && netService.Type != NetGameType.Singleplayer && netService.Type != NetGameType.None))
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot save isolated run snapshot during a multiplayer run.");
+            }
+
             var me = LocalContext.GetMe(rs)
                 ?? throw BridgeException.IllegalAction("Local player not found.");
 
-            // Snapshot at room-entry boundary using STS2's own SerializableRun format
-            var save = RunManager.Instance.ToSave(preFinishedRoom: null);
+            // Pass the real pre-finished room (e.g. finished CombatRoom or finished Ancient EventRoom)
+            // matching RunManager/SaveManager semantics so reloading restores the exact room state.
+            var preFinishedRoom = rs.CurrentRoom is { IsPreFinished: true } currentRoom ? currentRoom : null;
+            var save = RunManager.Instance.ToSave(preFinishedRoom);
             var json = JsonSerializationUtility.ToJson(save);
             var inCombat = CombatManager.Instance.IsInProgress;
 
@@ -203,8 +213,26 @@ public sealed class SnapshotManager
             }
 
             var save = parsed.SaveData;
-            var runState = RunState.FromSerializable(save);
+            if (save.Players is { Count: > 1 })
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot load a multiplayer snapshot via isolated singleplayer snapshot loader.");
+            }
+
             var rm = RunManager.Instance;
+            if (rm.IsInProgress)
+            {
+                var activeRs = rm.DebugOnlyGetState();
+                var activeNet = rm.NetService;
+                if ((activeRs?.Players?.Count ?? 1) > 1 ||
+                    (activeNet is not null && activeNet.Type != NetGameType.Singleplayer && activeNet.Type != NetGameType.None))
+                {
+                    throw BridgeException.IllegalAction(
+                        "Cannot load isolated run snapshot during an active multiplayer run. Abandon the multiplayer run first.");
+                }
+            }
+
+            var runState = RunState.FromSerializable(save);
 
             // Validate all 4 required RunManager reflection members BEFORE cleaning up any active run
             // so a missing member never leaves the active run destroyed before throwing.
@@ -218,42 +246,57 @@ public sealed class SnapshotManager
             var initSaved = rmType.GetMethod("InitializeSavedRun", NonPublicInstance)
                 ?? throw new InvalidOperationException("RunManager.InitializeSavedRun method not found.");
 
+            // Cleanly disconnect any active Co-op lobby before switching to a singleplayer snapshot
+            if (CoopLobbyManager.Instance.IsActive)
+            {
+                CoopLobbyManager.Instance.Disconnect();
+            }
+
             // Clean up any currently active run first
             rm.CleanUp();
 
             // CRITICAL: Replicate SetUpSavedSingleplayer WITHOUT SaveManager.IncrementNumReloads
             // and WITH shouldSave = false so the user's real current_run.save is NEVER touched!
-            stateProp.SetValue(rm, runState);
-
-            INetGameService net = new NetSingleplayerGameService();
-            var sync = new PeerInputSynchronizer(net);
-
-            initShared.Invoke(rm, new object?[]
+            // Clean up RunManager.State if any initialization step throws so partial state is never leaked.
+            try
             {
-                net,
-                sync,
-                false, // shouldSave: false -> complete save isolation!
-                save.DailyTime,
-                save.StartTime,
-                save.RunTime,
-                save.WinTime,
-                save.NumReloads
-            });
+                stateProp.SetValue(rm, runState);
 
-            var lobbyPlayers = new List<RunLobbyPlayer>
-            {
-                new()
+                INetGameService net = new NetSingleplayerGameService();
+                var sync = new PeerInputSynchronizer(net);
+
+                initShared.Invoke(rm, new object?[]
                 {
-                    id = net.NetId,
-                    isModded = net.LocalVersion.IsModded()
-                }
-            };
+                    net,
+                    sync,
+                    false, // shouldSave: false -> complete save isolation!
+                    save.DailyTime,
+                    save.StartTime,
+                    save.RunTime,
+                    save.WinTime,
+                    save.NumReloads
+                });
 
-            initLobby.Invoke(rm, new object?[] { net, runState, lobbyPlayers });
-            initSaved.Invoke(rm, new object?[] { save });
+                var lobbyPlayers = new List<RunLobbyPlayer>
+                {
+                    new()
+                    {
+                        id = net.NetId,
+                        isModded = net.LocalVersion.IsModded()
+                    }
+                };
 
-            ngame.ReactionContainer.InitializeNetworking(new NetSingleplayerGameService());
-            return FinishLoadRunAsync(ngame, runState, save.PreFinishedRoom);
+                initLobby.Invoke(rm, new object?[] { net, runState, lobbyPlayers });
+                initSaved.Invoke(rm, new object?[] { save });
+
+                ngame.ReactionContainer.InitializeNetworking(new NetSingleplayerGameService());
+                return FinishLoadRunAsync(ngame, runState, save.PreFinishedRoom, stateProp);
+            }
+            catch
+            {
+                CleanupPartialLoad(rm, stateProp);
+                throw;
+            }
         }, timeoutMs, ct).ConfigureAwait(false);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -382,12 +425,45 @@ public sealed class SnapshotManager
         };
     }
 
-    private static async Task FinishLoadRunAsync(NGame ngame, RunState runState, SerializableRoom? preFinishedRoom)
+    private static async Task FinishLoadRunAsync(
+        NGame ngame,
+        RunState runState,
+        SerializableRoom? preFinishedRoom,
+        PropertyInfo stateProp)
     {
-        await ngame.LoadRun(runState, preFinishedRoom);
-        if (ngame.Transition is not null)
+        try
         {
-            await ngame.Transition.FadeIn();
+            await ngame.LoadRun(runState, preFinishedRoom);
+            if (ngame.Transition is not null)
+            {
+                await ngame.Transition.FadeIn();
+            }
+        }
+        catch
+        {
+            CleanupPartialLoad(RunManager.Instance, stateProp);
+            throw;
+        }
+    }
+
+    private static void CleanupPartialLoad(RunManager rm, PropertyInfo stateProp)
+    {
+        try
+        {
+            rm.CleanUp();
+        }
+        catch
+        {
+            // Ignore cleanup errors on partially initialized run
+        }
+
+        try
+        {
+            stateProp.SetValue(rm, null);
+        }
+        catch
+        {
+            // Ignore fallback State reset errors
         }
     }
 

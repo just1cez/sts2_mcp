@@ -174,10 +174,30 @@ public static class ModEntry
         server.Map("POST", "/debug/helper", async ctx =>
         {
             var req = ctx.ParseJsonBody<DebugHelperRequest>(HttpBridgeServer.JsonOptions);
+            var helperName = req.Helper ?? string.Empty;
+
+            // Allow pause_tree(paused: false) to bypass MutationGate so an unpause command
+            // can never deadlock behind an in-flight mutating call waiting on a paused SceneTree.
+            var isUnpauseEscapeHatch =
+                string.Equals(helperName.Trim(), "pause_tree", StringComparison.OrdinalIgnoreCase) &&
+                ParamHelpers.GetBool(req.Params, "paused") == false;
+
+            if (isUnpauseEscapeHatch)
+            {
+                var result = await _devConsole!.ExecuteHelperAsync(
+                    helperName,
+                    req.Params,
+                    req.WaitForIdle,
+                    req.TimeoutMs,
+                    (ms, ct) => _actionExecutor!.WaitForIdleAsync(ms, ct),
+                    ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(result);
+            }
+
             return await RunMutatingAsync(ctx.CancellationToken, async () =>
             {
                 var result = await _devConsole!.ExecuteHelperAsync(
-                    req.Helper,
+                    helperName,
                     req.Params,
                     req.WaitForIdle,
                     req.TimeoutMs,
@@ -225,10 +245,14 @@ public static class ModEntry
         server.Map("POST", "/scene/set", async ctx =>
         {
             var req = ctx.ParseJsonBody<SceneSetRequest>(HttpBridgeServer.JsonOptions);
-            var data = await _dispatcher!.RunAsync(
-                () => _sceneInspector!.SetNodeProperty(req.Path, req.Ref, req.Property, req.Value),
-                cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(data);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var data = await _dispatcher!.RunAsync(
+                    () => _sceneInspector!.SetNodeProperty(req.Path, req.Ref, req.Property, req.Value),
+                    cancellationToken: ctx.CancellationToken).ConfigureAwait(false);
+                _versionTracker!.Bump();
+                return new RouteResult(data);
+            }).ConfigureAwait(false);
         });
 
         // 4.9b POST /scene/action (v1.2: click, focus, hover, set_text, safe invoke)
@@ -270,8 +294,11 @@ public static class ModEntry
         server.Map("POST", "/snapshot/save", async ctx =>
         {
             var req = ctx.ParseJsonBody<SnapshotSaveRequest>(HttpBridgeServer.JsonOptions);
-            var data = await _snapshotManager!.SaveAsync(req, ctx.CancellationToken).ConfigureAwait(false);
-            return new RouteResult(data);
+            return await RunMutatingAsync(ctx.CancellationToken, async () =>
+            {
+                var data = await _snapshotManager!.SaveAsync(req, ctx.CancellationToken).ConfigureAwait(false);
+                return new RouteResult(data);
+            }).ConfigureAwait(false);
         });
 
         server.Map("POST", "/snapshot/load", async ctx =>
@@ -290,11 +317,14 @@ public static class ModEntry
             return Task.FromResult(new RouteResult(data));
         });
 
-        server.Map("DELETE", "/snapshot", ctx =>
+        server.Map("DELETE", "/snapshot", async ctx =>
         {
             var name = ctx.GetQuery("name");
-            var data = _snapshotManager!.Delete(name);
-            return Task.FromResult(new RouteResult(data));
+            return await RunMutatingAsync(ctx.CancellationToken, () =>
+            {
+                var data = _snapshotManager!.Delete(name);
+                return Task.FromResult(new RouteResult(data));
+            }).ConfigureAwait(false);
         });
 
         // 4.12 GET /mod/diagnose (with v1.2 Harmony patches & conflict audit)

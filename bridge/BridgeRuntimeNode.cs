@@ -18,6 +18,7 @@ public sealed class BridgeRuntimeNode
     private SceneTree? _attachedTree;
     private int _remainingStepFrames;
     private bool _pauseAfterStep;
+    private bool _pauseOnNextFrame;
     private TaskCompletionSource<long>? _stepTcs;
 
     private BridgeRuntimeNode()
@@ -116,12 +117,19 @@ public sealed class BridgeRuntimeNode
         {
             lock (_lock)
             {
+                if (_pauseOnNextFrame)
+                {
+                    _pauseOnNextFrame = false;
+                    shouldPause = true;
+                    attachedTree = _attachedTree;
+                }
+
                 if (_remainingStepFrames > 0)
                 {
                     _remainingStepFrames--;
                     if (_remainingStepFrames == 0)
                     {
-                        shouldPause = _pauseAfterStep;
+                        shouldPause = shouldPause || _pauseAfterStep;
                         attachedTree = _attachedTree;
                         toComplete = _stepTcs;
                         _stepTcs = null;
@@ -129,19 +137,19 @@ public sealed class BridgeRuntimeNode
                 }
             }
 
+            if (shouldPause)
+            {
+                var tree = (attachedTree is not null && GodotObject.IsInstanceValid(attachedTree))
+                    ? attachedTree
+                    : GetSceneTreeOnMainThread();
+                if (tree is not null && GodotObject.IsInstanceValid(tree))
+                {
+                    tree.Paused = true;
+                }
+            }
+
             if (toComplete is not null)
             {
-                if (shouldPause)
-                {
-                    var tree = (attachedTree is not null && GodotObject.IsInstanceValid(attachedTree))
-                        ? attachedTree
-                        : GetSceneTreeOnMainThread();
-                    if (tree is not null && GodotObject.IsInstanceValid(tree))
-                    {
-                        tree.Paused = true;
-                    }
-                }
-
                 var frameNumber = (long)Engine.GetProcessFrames();
                 toComplete.TrySetResult(frameNumber);
             }
@@ -183,18 +191,32 @@ public sealed class BridgeRuntimeNode
             _stepTcs = tcs;
             _remainingStepFrames = clampedFrames + 1;
             _pauseAfterStep = rePauseAfter;
+            _pauseOnNextFrame = false;
         }
 
         tree.Paused = false;
         return tcs.Task;
     }
 
-    public void CancelPendingStep()
+    public void ClearPendingPause()
+    {
+        lock (_lock)
+        {
+            _pauseOnNextFrame = false;
+        }
+    }
+
+    public void CancelPendingStep(bool pauseOnNextFrame = false)
     {
         TaskCompletionSource<long>? toCancel;
         lock (_lock)
         {
             _remainingStepFrames = 0;
+            if (pauseOnNextFrame)
+            {
+                _pauseOnNextFrame = true;
+            }
+
             toCancel = _stepTcs;
             _stepTcs = null;
         }

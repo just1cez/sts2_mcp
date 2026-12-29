@@ -63,6 +63,11 @@ public sealed class StateReader
         typeof(NPlayerHand).GetField("_selectedCards", PrivateInstance);
     private static readonly FieldInfo? HandSelectConfirmButtonField =
         typeof(NPlayerHand).GetField("_selectModeConfirmButton", PrivateInstance);
+    private static readonly FieldInfo? HandSelectionFilterField =
+        typeof(NPlayerHand).GetField("_currentSelectionFilter", PrivateInstance);
+
+    private static readonly FieldInfo? GameOverHistoryField =
+        typeof(NGameOverScreen).GetField("_history", PrivateInstance);
 
     private static readonly FieldInfo? GridScreenGridField =
         typeof(NCardGridSelectionScreen).GetField("_grid", PrivateInstance);
@@ -83,6 +88,8 @@ public sealed class StateReader
         typeof(NTreasureRoom).GetField("_chestButton", PrivateInstance);
     private static readonly FieldInfo? TreasureHasOpenedField =
         typeof(NTreasureRoom).GetField("_hasChestBeenOpened", PrivateInstance);
+    private static readonly FieldInfo? TreasureIsRelicCollectionOpenField =
+        typeof(NTreasureRoom).GetField("_isRelicCollectionOpen", PrivateInstance);
     private static readonly FieldInfo? TreasureRelicCollectionField =
         typeof(NTreasureRoom).GetField("_relicCollection", PrivateInstance);
     private static readonly FieldInfo? TreasureRelicHoldersInUseField =
@@ -271,6 +278,30 @@ public sealed class StateReader
                 {
                     return false;
                 }
+
+                // While NTreasureRoom.OpenChest() is awaiting DoNormalRewards/DoExtraRewardsIfNeeded
+                // (before _relicCollection.InitializeRelics() & _isRelicCollectionOpen = true), OR while
+                // AnimateRelicAwards() is running after CurrentRelics has been cleared, keep is_idle = false
+                // so callers cleanly wait for relic holders or the Proceed button to settle.
+                if (currentRunState?.CurrentRoom is TreasureRoom &&
+                    overlayCount == 0 &&
+                    !(IsValid(mapScreen) && mapScreen.IsOpen))
+                {
+                    var treasureRoom = IsValid(NRun.Instance) ? NRun.Instance.TreasureRoom : null;
+                    if (IsValid(treasureRoom))
+                    {
+                        var hasOpened = TreasureHasOpenedField?.GetValue(treasureRoom) is bool ho && ho;
+                        var isCollectionOpen = IsTreasureRelicCollectionOpen(treasureRoom);
+                        var chestBtn = GetTreasureChestButton(treasureRoom);
+                        var chestMidOpen = !hasOpened && !isCollectionOpen && IsValid(chestBtn) && !chestBtn.IsEnabled;
+                        var syncRelics = RunManager.Instance.TreasureRoomRelicSynchronizer?.CurrentRelics;
+                        var awardingRelics = isCollectionOpen && (syncRelics is null || syncRelics.Count == 0);
+                        if (chestMidOpen || awardingRelics)
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
 
             return true;
@@ -347,11 +378,9 @@ public sealed class StateReader
                 var overlayPath = SafeNodePath(topOverlay as Node);
                 switch (topOverlay)
                 {
-                    case NGameOverScreen:
+                    case NGameOverScreen gameOverScreen:
                     {
-                        var rs = RunManager.Instance.DebugOnlyGetState();
-                        var me = rs is not null ? LocalContext.GetMe(rs) : null;
-                        var isVictory = me?.Creature is { IsAlive: true } && rs?.IsGameOver == true;
+                        var isVictory = IsGameOverScreenVictory(gameOverScreen);
                         return (isVictory ? "victory" : "game_over", overlayPath);
                     }
                     case NCardRewardSelectionScreen:
@@ -986,8 +1015,8 @@ public sealed class StateReader
             list.Add(new Dictionary<string, object?>
             {
                 ["index"] = list.Count,
-                ["id"] = c.Monster?.Id.ToString() ?? c.ModelId?.ToString() ?? $"ALLY_{list.Count}",
-                ["name"] = c.Name ?? c.Monster?.Id.Entry ?? $"Ally {list.Count}",
+                ["id"] = c.Player?.Character?.Id.ToString() ?? c.Monster?.Id.ToString() ?? c.ModelId?.ToString() ?? $"ALLY_{list.Count}",
+                ["name"] = c.Name ?? c.Player?.Character?.Id.Entry ?? c.Monster?.Id.Entry ?? $"Ally {list.Count}",
                 ["hp"] = c.CurrentHp,
                 ["max_hp"] = c.MaxHp,
                 ["block"] = c.Block,
@@ -1140,7 +1169,7 @@ public sealed class StateReader
         return new Dictionary<string, object?>
         {
             ["index"] = index,
-            ["instance_id"] = $"card_{index}_{card.GetHashCode():x}",
+            ["instance_id"] = GameHelpers.GetCardInstanceId(card),
             ["id"] = card.Id.ToString(),
             ["name"] = title,
             ["type"] = GameHelpers.ToSnakeCase(card.Type.ToString()),
@@ -1283,9 +1312,16 @@ public sealed class StateReader
         {
             ["current_coord"] = currentCoord,
             ["is_open"] = IsValid(mapScreen) && mapScreen.IsOpen,
+            ["is_travel_enabled"] = IsMapTravelEnabled(),
             ["available_nodes"] = availableDtos,
             ["nodes"] = allNodes
         };
+    }
+
+    public static bool IsMapTravelEnabled()
+    {
+        var mapScreen = NMapScreen.Instance;
+        return IsValid(mapScreen) && (mapScreen.IsTravelEnabled || mapScreen.IsDebugTravelEnabled);
     }
 
     public static List<MapPoint> GetAvailableMapPoints(RunState rs)
@@ -1294,13 +1330,18 @@ public sealed class StateReader
         if (rs.Map is null) return points;
 
         var mapScreen = NMapScreen.Instance;
-        if (IsValid(mapScreen) && mapScreen.IsDebugTravelEnabled)
+        if (!IsValid(mapScreen) || (!mapScreen.IsTravelEnabled && !mapScreen.IsDebugTravelEnabled))
+        {
+            return points;
+        }
+
+        if (mapScreen.IsDebugTravelEnabled)
         {
             points.AddRange(rs.Map.GetAllMapPoints());
             return points.OrderBy(p => p.coord.row).ThenBy(p => p.coord.col).ToList();
         }
 
-        if (IsValid(mapScreen) && mapScreen.IsOpen)
+        if (mapScreen.IsOpen)
         {
             var enabledUiPoints = GameHelpers.FindAll<NMapPoint>(mapScreen)
                 .Where(mp => mp.IsEnabled && mp.Point is not null)
@@ -1413,15 +1454,48 @@ public sealed class StateReader
         };
     }
 
+    public static CardSelectorPrefs? GetHandSelectionPrefs(NPlayerHand hand)
+    {
+        return HandPrefsField?.GetValue(hand) is CardSelectorPrefs prefs ? prefs : null;
+    }
+
+    public static List<NHandCardHolder> GetSelectableHandHolders(NPlayerHand hand)
+    {
+        var filter = HandSelectionFilterField?.GetValue(hand) as Func<CardModel, bool>;
+        var isPeeking = hand.PeekButton is { } peek && IsValid(peek) && peek.IsPeeking;
+        var result = new List<NHandCardHolder>();
+
+        foreach (var holder in hand.ActiveHolders)
+        {
+            if (!IsValid(holder)) continue;
+            var card = holder.CardModel;
+            if (card is null) continue;
+            if (!isPeeking && !holder.Visible) continue;
+            if (filter is not null)
+            {
+                try
+                {
+                    if (!filter(card)) continue;
+                }
+                catch
+                {
+                    continue;
+                }
+            }
+
+            result.Add(holder);
+        }
+
+        return result;
+    }
+
     private static Dictionary<string, object?> BuildHandSelectOverlay(NPlayerHand hand, string detail)
     {
-        var holders = hand.ActiveHolders;
+        var holders = GetSelectableHandHolders(hand);
         var opts = new List<Dictionary<string, object?>>();
         for (var i = 0; i < holders.Count; i++)
         {
-            if (!IsValid(holders[i])) continue;
-            var card = holders[i].CardModel;
-            if (card is null) continue;
+            var card = holders[i].CardModel!;
             opts.Add(MakeOption(
                 i,
                 card.Id.ToString(),
@@ -1437,7 +1511,7 @@ public sealed class StateReader
         var maxSelect = Math.Max(1, opts.Count);
         var prompt = string.Empty;
         var canCancel = false;
-        if (HandPrefsField?.GetValue(hand) is CardSelectorPrefs prefs)
+        if (GetHandSelectionPrefs(hand) is { } prefs)
         {
             minSelect = prefs.MinSelect;
             maxSelect = prefs.MaxSelect;
@@ -1676,9 +1750,7 @@ public sealed class StateReader
 
             case NGameOverScreen gameOverScreen:
             {
-                var rs = RunManager.Instance.DebugOnlyGetState();
-                var me = rs is not null ? LocalContext.GetMe(rs) : null;
-                var isVictory = me?.Creature is { IsAlive: true } && rs?.IsGameOver == true;
+                var isVictory = IsGameOverScreenVictory(gameOverScreen);
                 return MakeOverlay(
                     isVictory ? "victory" : "game_over",
                     isVictory ? "Victory" : "Run Ended",
@@ -1776,6 +1848,55 @@ public sealed class StateReader
             selectedIndices: selectedIndices,
             requireConfirmation: requireConfirmation,
             canCancel: canCancel || hasCloseBtn);
+    }
+
+    public static CardSelectorPrefs? GetGridSelectionPrefs(NCardGridSelectionScreen gridScreen)
+    {
+        var prefsField = gridScreen.GetType().GetField("_prefs", PrivateInstance);
+        return prefsField?.GetValue(gridScreen) is CardSelectorPrefs prefs ? prefs : null;
+    }
+
+    public static int GetGridSelectedCount(NCardGridSelectionScreen gridScreen)
+    {
+        var selected = gridScreen.GetType().GetField("_selectedCards", PrivateInstance)?.GetValue(gridScreen)
+            as IEnumerable<CardModel>;
+        return selected?.Count() ?? 0;
+    }
+
+    private static bool IsGameOverScreenVictory(NGameOverScreen gameOverScreen)
+    {
+        try
+        {
+            if (GameOverHistoryField?.GetValue(gameOverScreen) is RunHistory screenHistory)
+            {
+                return screenHistory.Win;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (RunManager.Instance.History is { } runHistory)
+            {
+                return runHistory.Win;
+            }
+        }
+        catch { }
+
+        try
+        {
+            var rs = RunManager.Instance.DebugOnlyGetState();
+            if (rs?.CurrentRoom?.IsVictoryRoom == true)
+            {
+                return true;
+            }
+
+            return rs is not null && !rs.IsGameOver;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static List<NGridCardHolder> GetDisplayedGridHolders(NCardGridSelectionScreen gridScreen)
@@ -1963,10 +2084,13 @@ public sealed class StateReader
         if (!IsValid(room)) return null;
 
         var opts = new List<Dictionary<string, object?>>();
-        var relicHolders = GetActiveTreasureRelicHolders(room);
+        var hasOpened = TreasureHasOpenedField?.GetValue(room) is bool ho && ho;
+        var isCollectionOpen = IsTreasureRelicCollectionOpen(room);
         var syncRelics = RunManager.Instance.TreasureRoomRelicSynchronizer?.CurrentRelics;
+        var relicHolders = isCollectionOpen ? GetActiveTreasureRelicHolders(room) : [];
+        var hasRelics = isCollectionOpen && relicHolders.Count > 0 && syncRelics is { Count: > 0 };
 
-        if (relicHolders.Count > 0)
+        if (hasRelics)
         {
             for (var i = 0; i < relicHolders.Count; i++)
             {
@@ -1981,36 +2105,32 @@ public sealed class StateReader
                     true));
             }
         }
-        else if (syncRelics is { Count: > 0 })
+        else if (!hasOpened && !isCollectionOpen)
         {
-            for (var i = 0; i < syncRelics.Count; i++)
-            {
-                var model = syncRelics[i];
-                opts.Add(MakeOption(
-                    i,
-                    model.Id.ToString(),
-                    GameHelpers.SafeLoc(model.Title, model.Id.Entry),
-                    SafeRelicDesc(model),
-                    "treasure_relic",
-                    null,
-                    true));
-            }
-        }
-        else
-        {
-            var hasOpened = TreasureHasOpenedField?.GetValue(room) is bool b && b;
             var chest = GetTreasureChestButton(room);
-            if (!hasOpened && IsValid(chest) && chest.IsVisibleInTree() && chest.IsEnabled)
+            if (IsValid(chest) && chest.IsVisibleInTree() && chest.IsEnabled)
             {
                 opts.Add(MakeOption(0, "open_chest", "Open Chest", "Open the treasure chest.", "treasure_chest", null, true));
             }
         }
 
-        var hasRelics = relicHolders.Count > 0 || syncRelics is { Count: > 0 };
         var isMultiplayer = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
         var canProceed = IsValid(room.ProceedButton) && room.ProceedButton.IsEnabled && room.ProceedButton.IsVisibleInTree();
         var canSkip = hasRelics && (isMultiplayer || (canProceed && room.ProceedButton.IsSkip));
         return MakeOverlay("treasure", "Treasure Room", string.Empty, 0, 1, canSkip, canProceed, opts);
+    }
+
+    public static bool IsTreasureRelicCollectionOpen(NTreasureRoom room)
+    {
+        return IsValid(room) && TreasureIsRelicCollectionOpenField?.GetValue(room) is bool open && open;
+    }
+
+    public static bool IsTreasureRelicCollectionReady(NTreasureRoom room)
+    {
+        if (!IsTreasureRelicCollectionOpen(room)) return false;
+        var syncRelics = RunManager.Instance.TreasureRoomRelicSynchronizer?.CurrentRelics;
+        if (syncRelics is not { Count: > 0 }) return false;
+        return GetActiveTreasureRelicHolders(room).Count > 0;
     }
 
     public static NClickableControl? GetTreasureChestButton(NTreasureRoom room)
@@ -2148,7 +2268,10 @@ public sealed class StateReader
 
         if (screen == "map" && mapDict is not null)
         {
-            if (mapDict.TryGetValue("available_nodes", out var nodesObj) && nodesObj is List<Dictionary<string, object?>> nodes)
+            var travelEnabled = IsMapTravelEnabled();
+            if (travelEnabled &&
+                mapDict.TryGetValue("available_nodes", out var nodesObj) &&
+                nodesObj is List<Dictionary<string, object?>> nodes)
             {
                 foreach (var node in nodes)
                 {

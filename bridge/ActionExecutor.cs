@@ -68,8 +68,15 @@ public sealed class ActionExecutor
 
     private static readonly FieldInfo? HandSelectConfirmButtonField =
         typeof(NPlayerHand).GetField("_selectModeConfirmButton", PrivateInstance);
+    private static readonly FieldInfo? HandSelectedCardsField =
+        typeof(NPlayerHand).GetField("_selectedCards", PrivateInstance);
     private static readonly MethodInfo? HandCancelSelectionMethod =
         typeof(NPlayerHand).GetMethod("CancelHandSelectionIfNecessary", PrivateInstance | BindingFlags.Public);
+
+    private static readonly FieldInfo? ActChangeReadyPlayersField =
+        typeof(ActChangeSynchronizer).GetField("_readyPlayers", PrivateInstance);
+    private static readonly FieldInfo? ActChangeLastTransitionField =
+        typeof(ActChangeSynchronizer).GetField("_lastTransitioningActIndex", PrivateInstance);
 
     private static readonly FieldInfo? MainMenuContinueButtonField =
         typeof(NMainMenu).GetField("_continueButton", PrivateInstance);
@@ -747,15 +754,10 @@ public sealed class ActionExecutor
             GameHelpers.EnsureGameStartupComplete();
             var ngame = NGame.Instance!;
 
-            if (RunManager.Instance.IsInProgress)
+            if (RunManager.Instance.IsInProgress && !force)
             {
-                if (!force)
-                {
-                    throw BridgeException.IllegalAction(
-                        "A run is already in progress. Pass force=true or call abandon_run first.");
-                }
-
-                RunManager.Instance.CleanUp();
+                throw BridgeException.IllegalAction(
+                    "A run is already in progress. Pass force=true or call abandon_run first.");
             }
 
             var character = GameHelpers.ResolveModel<CharacterModel>(
@@ -770,6 +772,16 @@ public sealed class ActionExecutor
                 throw BridgeException.NotFound(
                     $"Character '{charQuery}' not found in ModelDb.",
                     new { requested = charQuery, available_characters = available });
+            }
+
+            if (CoopLobbyManager.Instance.IsActive)
+            {
+                CoopLobbyManager.Instance.Disconnect();
+            }
+
+            if (RunManager.Instance.IsInProgress)
+            {
+                RunManager.Instance.CleanUp();
             }
 
             var seedStr = string.IsNullOrWhiteSpace(seedInput) ? SeedHelper.GetRandomSeed() : seedInput.Trim();
@@ -825,6 +837,11 @@ public sealed class ActionExecutor
 
             if (RunManager.Instance.IsInProgress)
             {
+                if (CoopLobbyManager.Instance.IsActive)
+                {
+                    CoopLobbyManager.Instance.Disconnect();
+                }
+
                 RunManager.Instance.CleanUp();
                 return AbandonToMainMenuAsync(ngame);
             }
@@ -880,6 +897,11 @@ public sealed class ActionExecutor
             if (!SaveManager.Instance.HasRunSave)
             {
                 throw BridgeException.IllegalAction("No saved run available to continue.");
+            }
+
+            if (CoopLobbyManager.Instance.IsActive)
+            {
+                CoopLobbyManager.Instance.Disconnect();
             }
 
             if (ngame.MainMenu is not null && GodotObject.IsInstanceValid(ngame.MainMenu))
@@ -955,14 +977,8 @@ public sealed class ActionExecutor
         }
         else if (!string.IsNullOrWhiteSpace(instanceId))
         {
-            for (var i = 0; i < hand.Count; i++)
-            {
-                if (string.Equals($"card_{i}_{hand[i].GetHashCode():x}", instanceId, StringComparison.OrdinalIgnoreCase))
-                {
-                    card = hand[i];
-                    break;
-                }
-            }
+            card = hand.FirstOrDefault(c =>
+                string.Equals(GameHelpers.GetCardInstanceId(c), instanceId, StringComparison.OrdinalIgnoreCase));
         }
         else if (!string.IsNullOrWhiteSpace(cardId))
         {
@@ -1182,7 +1198,9 @@ public sealed class ActionExecutor
             {
                 if (!CombatManager.Instance.IsInProgress)
                 {
-                    return (Done: true, WaitingForTeammates: false);
+                    // Wait until post-combat transition settles (e.g., NRewardsScreen or NGameOverScreen
+                    // pushed onto NOverlayStack) rather than settling prematurely mid-transition.
+                    return (Done: _stateReader.IsIdleOnMainThread(), WaitingForTeammates: false);
                 }
 
                 var rs = RunManager.Instance.DebugOnlyGetState();
@@ -1191,7 +1209,7 @@ public sealed class ActionExecutor
                 var pcs = me?.PlayerCombatState;
                 if (me is null || cs is null)
                 {
-                    return (Done: true, WaitingForTeammates: false);
+                    return (Done: _stateReader.IsIdleOnMainThread(), WaitingForTeammates: false);
                 }
 
                 var turnAdvanced = cs.RoundNumber > roundNumber || (pcs is not null && pcs.TurnNumber > turnNumber);
@@ -1339,18 +1357,68 @@ public sealed class ActionExecutor
             throw BridgeException.IllegalAction("Cannot vote_next_act: no active run.");
         }
 
+        if (CombatManager.Instance.IsInProgress)
+        {
+            throw BridgeException.IllegalAction("Cannot vote_next_act while combat is still in progress.");
+        }
+
         var rs = RunManager.Instance.DebugOnlyGetState()
             ?? throw BridgeException.IllegalAction("RunState is null.");
         var me = LocalContext.GetMe(rs)
             ?? throw BridgeException.IllegalAction("Local player not found.");
 
+        // Match NRewardsScreen.OnProceedButtonPressed + ActChangeSynchronizer:
+        // Only allow act transition vote after a boss room has completed (and not the first boss
+        // of a double-boss act) or in a non-final-act victory room.
+        var currentRoom = rs.CurrentRoom;
+        var isCompletedBoss = currentRoom is CombatRoom { RoomType: RoomType.Boss, IsPreFinished: true };
+        var isFirstOfDoubleBoss =
+            rs.Map?.SecondBossMapPoint is not null &&
+            rs.CurrentMapCoord == rs.Map.BossMapPoint?.coord;
+        var isNonFinalVictoryRoom =
+            currentRoom is { IsVictoryRoom: true } &&
+            rs.CurrentActIndex < rs.Acts.Count - 1;
+
+        if ((!isCompletedBoss || isFirstOfDoubleBoss) && !isNonFinalVictoryRoom)
+        {
+            throw BridgeException.IllegalAction(
+                "Cannot vote_next_act: no act transition is available in the current room.",
+                new
+                {
+                    act_index = rs.CurrentActIndex,
+                    room_type = currentRoom?.RoomType.ToString(),
+                    is_pre_finished = currentRoom?.IsPreFinished ?? false
+                });
+        }
+
+        var actSync = RunManager.Instance.ActChangeSynchronizer
+            ?? throw BridgeException.IllegalAction("ActChangeSynchronizer is not available.");
+
         var actIndex = rs.CurrentActIndex;
+        if (!(currentRoom?.IsVictoryRoom ?? false) &&
+            ActChangeLastTransitionField?.GetValue(actSync) is int lastTransitionIdx &&
+            actIndex <= lastTransitionIdx)
+        {
+            throw BridgeException.IllegalAction(
+                $"Act transition from act index {actIndex} has already been triggered.");
+        }
+
+        if (ActChangeReadyPlayersField?.GetValue(actSync) is List<bool> readyPlayers)
+        {
+            var slotIdx = rs.GetPlayerSlotIndex(me);
+            if (slotIdx >= 0 && slotIdx < readyPlayers.Count && readyPlayers[slotIdx])
+            {
+                throw BridgeException.IllegalAction(
+                    $"Local player has already voted to move to the next act from act index {actIndex}.");
+            }
+        }
+
         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new VoteToMoveToNextActAction(me, actIndex));
 
         var waiting = false;
         try
         {
-            waiting = RunManager.Instance.ActChangeSynchronizer?.IsWaitingForOtherPlayers() ?? false;
+            waiting = actSync.IsWaitingForOtherPlayers();
         }
         catch { }
 
@@ -1425,7 +1493,7 @@ public sealed class ActionExecutor
 
             // 3. Overlay stack screens
             var topOverlay = NOverlayStack.Instance?.Peek();
-            if (topOverlay is not null)
+            if (topOverlay is not null && (topOverlay is not GodotObject topOverlayObj || GodotObject.IsInstanceValid(topOverlayObj)))
             {
                 switch (topOverlay)
                 {
@@ -1532,7 +1600,47 @@ public sealed class ActionExecutor
                         GameHelpers.FindFirst<NConfirmButton>(bundleScreen)?.ForceClick();
                         return Task.FromResult(new ActionDispatchResult("Selected card bundle.", true, true));
                     }
+
+                    case NGameOverScreen:
+                        throw BridgeException.IllegalAction(
+                            "Cannot choose_option on game_over/victory screen; call 'proceed' to return to main menu.");
+
+                    case NCardGridSelectionScreen or NChooseACardSelectionScreen:
+                        throw BridgeException.IllegalAction(
+                            $"Active card selection overlay '{topOverlay.GetType().Name}' requires 'choose_cards', 'skip', or 'proceed', not 'choose_option'.");
+
+                    default:
+                    {
+                        // Match StateReader's default overlay_button listing; NEVER fall through to room controls underneath!
+                        if (topOverlay is Node overlayNode && GodotObject.IsInstanceValid(overlayNode))
+                        {
+                            var btns = GameHelpers.FindAll<NClickableControl>(overlayNode)
+                                .Where(b => b.IsVisibleInTree() && b.IsEnabled)
+                                .Take(20)
+                                .ToList();
+                            if (btns.Count > 0)
+                            {
+                                var chosen = PickOption(btns, index, id, label,
+                                    b => b.Name.ToString(),
+                                    b => StateReader.ExtractNodeText(b) ?? b.Name.ToString());
+                                chosen.ForceClick();
+                                return Task.FromResult(new ActionDispatchResult(
+                                    $"Clicked overlay button '{chosen.Name}' on {topOverlay.GetType().Name}.",
+                                    true, true));
+                            }
+                        }
+
+                        throw BridgeException.IllegalAction(
+                            $"Active overlay '{topOverlay.GetType().Name}' has no selectable buttons for choose_option.");
+                    }
                 }
+            }
+
+            // 3b. In-combat hand card selection must never fall through to room controls
+            if (NPlayerHand.Instance is { IsInCardSelection: true } activeHand && GodotObject.IsInstanceValid(activeHand))
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot choose_option while hand card selection is active; use 'choose_cards', 'skip', or 'proceed'.");
             }
 
             // 4. Event Room (Co-op shared event voting via EventSynchronizer.ChooseLocalOption)
@@ -1667,40 +1775,27 @@ public sealed class ActionExecutor
             var treasureRoom = NRun.Instance?.TreasureRoom;
             if (treasureRoom is not null && GodotObject.IsInstanceValid(treasureRoom))
             {
-                var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
-                var syncRelics = treasureSync?.CurrentRelics;
-                var relicHolders = StateReader.GetActiveTreasureRelicHolders(treasureRoom);
-
-                if (relicHolders.Count > 0 || syncRelics is { Count: > 0 })
+                // Gate relic picking strictly on _isRelicCollectionOpen && initialized _holdersInUse && CurrentRelics > 0
+                // so PickRelicLocally is NEVER invoked before NTreasureRoom.OpenChest() finishes InitializeRelics().
+                if (StateReader.IsTreasureRelicCollectionReady(treasureRoom))
                 {
+                    var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+                    var relicHolders = StateReader.GetActiveTreasureRelicHolders(treasureRoom);
+
                     if (TreasureRelicCollectionField?.GetValue(treasureRoom) is NTreasureRoomRelicCollection coll &&
                         TreasureRelicOpenedTicksField is not null)
                     {
                         TreasureRelicOpenedTicksField.SetValue(coll, 0UL);
                     }
 
-                    int relicIndex;
-                    string relicId;
-                    if (relicHolders.Count > 0)
-                    {
-                        var chosen = PickOption(relicHolders, index, id, label,
-                            h => h.Relic?.Model?.Id.ToString() ?? "",
-                            h => h.Relic?.Model is { } m ? GameHelpers.SafeLoc(m.Title, m.Id.Entry) : "");
-                        relicIndex = chosen.Index;
-                        relicId = chosen.Relic?.Model?.Id.ToString() ?? $"treasure_relic_{relicIndex}";
-                    }
-                    else
-                    {
-                        var relicsList = syncRelics!.ToList();
-                        var chosen = PickOption(relicsList, index, id, label,
-                            r => r.Id.ToString(),
-                            r => GameHelpers.SafeLoc(r.Title, r.Id.Entry));
-                        relicIndex = relicsList.IndexOf(chosen);
-                        relicId = chosen.Id.ToString();
-                    }
+                    var chosen = PickOption(relicHolders, index, id, label,
+                        h => h.Relic?.Model?.Id.ToString() ?? "",
+                        h => h.Relic?.Model is { } m ? GameHelpers.SafeLoc(m.Title, m.Id.Entry) : "");
+                    var relicIndex = chosen.Index;
+                    var relicId = chosen.Relic?.Model?.Id.ToString() ?? $"treasure_relic_{relicIndex}";
 
                     var isMp = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
-                    if (treasureSync is not null && syncRelics is { Count: > 0 })
+                    if (treasureSync is not null && treasureSync.CurrentRelics is { Count: > 0 })
                     {
                         treasureSync.PickRelicLocally(relicIndex);
                         return Task.FromResult(new ActionDispatchResult(
@@ -1714,12 +1809,7 @@ public sealed class ActionExecutor
                                 : null));
                     }
 
-                    if (relicHolders.Count > 0)
-                    {
-                        var chosenHolder = relicHolders.FirstOrDefault(h => h.Index == relicIndex) ?? relicHolders[0];
-                        chosenHolder.ForceClick();
-                    }
-
+                    chosen.ForceClick();
                     return Task.FromResult(new ActionDispatchResult($"Claimed treasure relic '{relicId}'.", true, true));
                 }
 
@@ -1728,6 +1818,12 @@ public sealed class ActionExecutor
                 {
                     chest.ForceClick();
                     return Task.FromResult(new ActionDispatchResult("Opened treasure chest.", true, true));
+                }
+
+                if (!StateReader.IsTreasureRelicCollectionOpen(treasureRoom) && chest is not null && !chest.IsEnabled)
+                {
+                    throw BridgeException.NotIdle(
+                        "Treasure chest is currently opening; wait for relic collection to finish initializing.");
                 }
             }
 
@@ -1787,6 +1883,13 @@ public sealed class ActionExecutor
 
         var indices = ParamHelpers.GetIntList(p, "indices")
             ?? throw BridgeException.InvalidArgument("'params.indices' (int[]) is required for choose_cards (unless cancel=true).");
+        if (indices.Count != indices.Distinct().Count())
+        {
+            throw BridgeException.ValidationError(
+                "Duplicate indices are not allowed in choose_cards.",
+                new { indices });
+        }
+
         var confirm = ParamHelpers.GetBool(p, "confirm") ?? true;
 
         var (message, needsConfirm) = await _dispatcher.RunAsync(() =>
@@ -1800,16 +1903,17 @@ public sealed class ActionExecutor
             }
 
             // 1. In-combat hand card selection (not on NOverlayStack!)
-            // CRITICAL: Capture NHandCardHolder references UPFRONT because each click removes the holder from ActiveHolders!
+            // CRITICAL: Capture selectable NHandCardHolder references UPFRONT (honoring holder.Visible
+            // and _currentSelectionFilter) because each click removes the holder from ActiveHolders!
             if (NPlayerHand.Instance is { IsInCardSelection: true } hand && GodotObject.IsInstanceValid(hand))
             {
-                var holders = hand.ActiveHolders.ToList();
+                var holders = StateReader.GetSelectableHandHolders(hand);
                 var chosenHolders = new List<NHandCardHolder>(indices.Count);
                 foreach (var idx in indices)
                 {
                     if (idx < 0 || idx >= holders.Count)
                     {
-                        throw BridgeException.ValidationError($"Hand card index {idx} out of range (count {holders.Count}).");
+                        throw BridgeException.ValidationError($"Hand card index {idx} out of range (selectable count {holders.Count}).");
                     }
 
                     chosenHolders.Add(holders[idx]);
@@ -1918,9 +2022,16 @@ public sealed class ActionExecutor
                 "Cannot cancel card selection while the map screen is open and covering overlays. Call close_map first.");
         }
 
-        if (NPlayerHand.Instance?.IsInCardSelection == true)
+        if (NPlayerHand.Instance is { IsInCardSelection: true } hand && GodotObject.IsInstanceValid(hand))
         {
-            HandCancelSelectionMethod?.Invoke(NPlayerHand.Instance, null);
+            var canCancel = StateReader.GetHandSelectionPrefs(hand)?.Cancelable ?? false;
+            if (!canCancel)
+            {
+                throw BridgeException.IllegalAction(
+                    "Active hand card selection cannot be cancelled (_prefs.Cancelable is false).");
+            }
+
+            HandCancelSelectionMethod?.Invoke(hand, null);
             return "Cancelled hand card selection.";
         }
 
@@ -1936,7 +2047,7 @@ public sealed class ActionExecutor
 
             var closeBtn = screenNode.GetNodeOrNull<NClickableControl>("%Close")
                 ?? GameHelpers.FindAll<NBackButton>(screenNode).FirstOrDefault(b => b.IsVisibleInTree() && b.IsEnabled);
-            if (closeBtn is { IsEnabled: true })
+            if (closeBtn is { IsEnabled: true } && closeBtn.IsVisibleInTree())
             {
                 closeBtn.ForceClick();
                 return "Cancelled card selection screen.";
@@ -2305,13 +2416,59 @@ public sealed class ActionExecutor
                 closeBtn.ForceClick();
                 return new ActionDispatchResult("Clicked back/cancel button.", true, true);
             }
+
+            // NSimpleCardSelectScreen (and any NCardGridSelectionScreen with MinSelect == 0 and no close/skip button):
+            // skipping confirms 0 selected cards via the enabled confirm button.
+            if (topOverlay is NCardGridSelectionScreen gridScreen)
+            {
+                var prefs = StateReader.GetGridSelectionPrefs(gridScreen);
+                var selectedCount = StateReader.GetGridSelectedCount(gridScreen);
+                if (prefs is { MinSelect: 0 } && selectedCount == 0)
+                {
+                    var confirmBtn = FindBestEnabledConfirmButton(gridScreen);
+                    if (confirmBtn is not null)
+                    {
+                        confirmBtn.ForceClick();
+                        return new ActionDispatchResult(
+                            $"Skipped card selection (confirmed 0 cards on {gridScreen.GetType().Name}).",
+                            true, true);
+                    }
+                }
+            }
+        }
+
+        // In-combat hand card selection skip (matches legal_actions: minSelect == 0 or canCancel)
+        if (NPlayerHand.Instance is { IsInCardSelection: true } hand && GodotObject.IsInstanceValid(hand))
+        {
+            var prefs = StateReader.GetHandSelectionPrefs(hand);
+            var selectedCount = (HandSelectedCardsField?.GetValue(hand) as ICollection<CardModel>)?.Count ?? 0;
+
+            if (prefs is { MinSelect: 0 } && selectedCount == 0)
+            {
+                var confirmBtn = HandSelectConfirmButtonField?.GetValue(hand) as NConfirmButton;
+                if (confirmBtn is not null && GodotObject.IsInstanceValid(confirmBtn) && confirmBtn.IsEnabled)
+                {
+                    confirmBtn.ForceClick();
+                    return new ActionDispatchResult("Skipped hand card selection (confirmed 0 cards).", true, true);
+                }
+            }
+
+            if (prefs is { Cancelable: true })
+            {
+                HandCancelSelectionMethod?.Invoke(hand, null);
+                return new ActionDispatchResult("Cancelled hand card selection.", true, true);
+            }
+
+            throw BridgeException.IllegalAction(
+                "Active hand card selection cannot be skipped or cancelled.");
         }
 
         // Treasure Room relic skip (Co-op & singleplayer via TreasureRoomRelicSynchronizer.SkipRelicLocally)
+        // Strictly gated on IsTreasureRelicCollectionReady so SkipRelicLocally never races OpenChest().
         var treasureRoom = NRun.Instance?.TreasureRoom;
         var treasureSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
         if (treasureRoom is not null && GodotObject.IsInstanceValid(treasureRoom) &&
-            treasureSync is not null && treasureSync.CurrentRelics is { Count: > 0 })
+            treasureSync is not null && StateReader.IsTreasureRelicCollectionReady(treasureRoom))
         {
             var isMp = (RunManager.Instance.DebugOnlyGetState()?.Players?.Count ?? 1) > 1;
             treasureSync.SkipRelicLocally();
@@ -2362,6 +2519,19 @@ public sealed class ActionExecutor
 
             if (cancelVote)
             {
+                if (!isMultiplayer)
+                {
+                    throw BridgeException.IllegalAction(
+                        "map_move(cancel_vote=true) is only valid in multiplayer runs.");
+                }
+
+                var hasActiveVote = RunManager.Instance.MapSelectionSynchronizer?.GetVote(me).HasValue == true;
+                if (!StateReader.IsMapTravelEnabled() && !hasActiveVote)
+                {
+                    throw BridgeException.IllegalAction(
+                        "Cannot cancel map vote: map travel is not enabled and no active map vote exists.");
+                }
+
                 var source = new MapLocation(rs.CurrentMapCoord, rs.CurrentActIndex);
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(
                     new VoteForMapCoordAction(me, source, null));
@@ -2384,6 +2554,12 @@ public sealed class ActionExecutor
                     StartCoord: startCoord,
                     StartFloor: startFloor,
                     Message: "Cancelled map vote.");
+            }
+
+            if (!StateReader.IsMapTravelEnabled())
+            {
+                throw BridgeException.IllegalAction(
+                    "Cannot move on map: map travel is not enabled right now (finish the current room/combat first).");
             }
 
             var col = ParamHelpers.GetInt(p, "col");

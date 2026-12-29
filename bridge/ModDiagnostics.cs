@@ -45,7 +45,10 @@ public sealed class ModDiagnostics
         }
         else
         {
-            targetMods = allMods;
+            // Audit only Loaded mods when mod_id is omitted so disabled mods do not falsely fail healthy
+            targetMods = allMods
+                .Where(m => m.state == ModLoadState.Loaded)
+                .ToList();
         }
 
         // Group all non-mock models by mod_id (or null for vanilla)
@@ -142,6 +145,9 @@ public sealed class ModDiagnostics
         // Audit live Harmony patches and detect multi-mod overlaps (warning-only; does not fail healthy)
         var (harmonyPatches, harmonyConflictCount) = AuditHarmonyPatches(filter, targetMods);
 
+        // Run bridge private reflection self-check probe against loaded sts2.dll (additive, backward compatible)
+        var reflectionAudit = ReflectionAudit.Run();
+
         var healthy = totalLoadErrors == 0 && issues.Count == 0 && allTargetModsLoaded;
         if (filter is not null && targetMods.Count == 0)
         {
@@ -156,6 +162,7 @@ public sealed class ModDiagnostics
             ["localization_issues"] = issues,
             ["harmony_patches"] = harmonyPatches,
             ["harmony_conflict_count"] = harmonyConflictCount,
+            ["bridge_reflection_audit"] = reflectionAudit,
             ["issue_count"] = issues.Count,
             ["summary"] = new Dictionary<string, object?>
             {

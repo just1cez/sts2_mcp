@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using Godot;
 
 namespace Sts2McpBridge;
@@ -47,8 +46,7 @@ public sealed class PerfMonitor
         long workingSetBytes = 0;
         try
         {
-            using var proc = Process.GetCurrentProcess();
-            workingSetBytes = proc.WorkingSet64;
+            workingSetBytes = System.Environment.WorkingSet;
         }
         catch { }
 

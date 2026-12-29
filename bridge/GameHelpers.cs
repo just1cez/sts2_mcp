@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Godot;
@@ -223,7 +224,9 @@ public static class GameHelpers
     public static string NormalizeIdentifier(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return string.Empty;
-        Span<char> buf = stackalloc char[value.Length];
+        Span<char> buf = value.Length <= 256
+            ? stackalloc char[value.Length]
+            : new char[value.Length];
         var len = 0;
         foreach (var ch in value)
         {
@@ -234,6 +237,15 @@ public static class GameHelpers
         }
 
         return new string(buf[..len]);
+    }
+
+    /// <summary>
+    /// Returns a reference-identity-stable card instance identifier that does not shift when
+    /// earlier cards leave the hand during batch play_card sequences.
+    /// </summary>
+    public static string GetCardInstanceId(CardModel card)
+    {
+        return $"card_0x{RuntimeHelpers.GetHashCode(card):x}";
     }
 
     public static T? FindFirst<T>(Node? root) where T : class
