@@ -1,7 +1,7 @@
-r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.4.0 + C# Bridge (Protocol v1.3).
+r"""Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.4.1 + C# Bridge (Protocol v1.3).
 
 Connects to the REAL `sts2-mcp.exe` server over MCP stdio (`mcp.client.stdio`) and
-exercises EVERY v0.4.0 MCP tool (13 tools + ToolAnnotations + structuredContent),
+exercises EVERY v0.4.1 MCP tool (13 tools + ToolAnnotations + structuredContent),
 all 8 resources, all 4 prompts, CLI `doctor --json` / `init-config` / `setup --dry-run`,
 offline `sts2_assets` (`list`/`localization`/`read_text`/`audit`) & `sts2_inspect_code`
 (`find`/`members`/`decompile`/`callgraph`/`api_check`/`diff`), compact+diff state,
@@ -2055,7 +2055,7 @@ async def run_full_suite(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.3.0 + C# Bridge (Protocol v1.2)."
+        description="Comprehensive end-to-end live integration test suite for STS2 MCP Server v0.4.1 + C# Bridge (Protocol v1.3)."
     )
     parser.add_argument(
         "--renderer",

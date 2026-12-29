@@ -36,63 +36,133 @@ jobs:
       - name: Install Python test & build dependencies
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install -e "./server[dev]" build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run sanitization, syntax, and unit test gates
+      - name: Run sanitization gate
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python scripts/check_sanitization.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Python unit & stdio tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           pytest server/tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Syntax-check scripts with -W error
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $scripts = Get-ChildItem ./scripts/*.py | ForEach-Object FullName
           python -W error -m py_compile @scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Resolve release version
+      - name: Run Sts2Inspector C# unit tests (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test ./tools/Sts2Inspector.Tests/Sts2Inspector.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Resolve release version & verify Tag-vs-Repo consistency
         id: meta
         shell: pwsh
         env:
           INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $bridgeVer = (Get-Content ./bridge/Sts2McpBridge.json -Raw | ConvertFrom-Json).version.Trim()
+          $pyprojectText = Get-Content ./server/pyproject.toml -Raw
+          if ($pyprojectText -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') {
+            Write-Error "Could not extract version from server/pyproject.toml"
+            exit 1
+          }
+          $serverVer = $Matches[1].Trim()
+
+          if ($bridgeVer -ne $serverVer) {
+            Write-Error "Repo version mismatch: bridge/Sts2McpBridge.json=$bridgeVer vs server/pyproject.toml=$serverVer"
+            exit 1
+          }
+
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $tag = $env:GITHUB_REF_NAME
             $ver = $tag.TrimStart("v")
+            if ($ver -ne $bridgeVer -or $ver -ne $serverVer) {
+              Write-Error "Tag version ($tag -> $ver) does not match repo versions (bridge=$bridgeVer, server=$serverVer). Update versions before tagging."
+              exit 1
+            }
           } elseif ($env:INPUT_VERSION_OVERRIDE -and $env:INPUT_VERSION_OVERRIDE.Trim() -ne "") {
             $ver = $env:INPUT_VERSION_OVERRIDE.Trim().TrimStart("v")
             $tag = "v$ver"
+            if ($ver -ne $bridgeVer) {
+              Write-Warning "Dry-run version_override ($ver) differs from repo version ($bridgeVer)."
+            }
           } else {
-            $ver = (Get-Content ./bridge/Sts2McpBridge.json | ConvertFrom-Json).version
+            $ver = $bridgeVer
             $tag = "v$ver"
           }
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Resolved release tag=$tag version=$ver"
+          Write-Host "Resolved release tag=$tag version=$ver (bridge=$bridgeVer, server=$serverVer)"
 
       - name: Build Python sdist and wheel
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path ./dist/release | Out-Null
           python -m build ./server --outdir ./dist/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build & package Sts2Inspector (framework-dependent net9 + win-x64 self-contained)
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:RELEASE_VERSION
 
           # 1. Framework-dependent net9.0 archive via package_release.py
           python scripts/package_release.py --skip-bridge --version "$ver" --output-dir ./dist/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 2. Self-contained win-x64 archive
+          # 2. Self-contained win-x64 archive wrapped in root Sts2Inspector/ directory matching -net9.zip
           $pubDir = "./dist/publish/Sts2Inspector-win-x64"
+          if (Test-Path $pubDir) { Remove-Item -Recurse -Force $pubDir }
           dotnet publish ./tools/Sts2Inspector/Sts2Inspector.csproj `
             -c Release -r win-x64 --self-contained true `
             -o $pubDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Get-ChildItem -Path $pubDir -Filter "*.pdb" -Recurse | Remove-Item -Force
-          Compress-Archive -Path "$pubDir/*" -DestinationPath "./dist/release/Sts2Inspector-v$ver-win-x64.zip" -Force
+          python -c "import os, zipfile; from pathlib import Path; ver = os.environ['RELEASE_VERSION']; src = Path('dist/publish/Sts2Inspector-win-x64'); dst = Path(f'dist/release/Sts2Inspector-v{ver}-win-x64.zip'); files = sorted(p for p in src.rglob('*') if p.is_file()); assert files, 'No published files found'; zf = zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9); [zf.write(p, f'Sts2Inspector/{p.relative_to(src).as_posix()}') for p in files]; zf.close(); print(f'Packaged {dst} ({len(files)} files under Sts2Inspector/)')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          python -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from package_release import write_sha256sums; out = Path('dist/release').resolve(); sums = write_sha256sums(out, []); print(sums.read_text(encoding='utf-8'))"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -c "import os, sys; from pathlib import Path; sys.path.insert(0, 'scripts'); from package_release import write_sha256sums; out = Path('dist/release').resolve(); sums = write_sha256sums(out, [], version=os.environ['RELEASE_VERSION']); print(sums.read_text(encoding='utf-8'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Extract release notes from CHANGELOG.md
         shell: bash
@@ -119,15 +189,18 @@ jobs:
               "\n\n---\n\n"
               "### In-Game Bridge Mod (`Sts2McpBridge.dll`)\n\n"
               "`Sts2McpBridge` compiles against the proprietary `sts2.dll`, `GodotSharp.dll`, and `0Harmony.dll` "
-              "from a local Slay the Spire 2 installation, so GitHub Actions cannot compile it in CI.\n\n"
+              "from a local Slay the Spire 2 installation, so GitHub Actions cannot compile it in CI. "
+              "This release is created as a **draft** so the maintainer can attach `Sts2McpBridge-v"
+              f"{ver}.zip` and refresh `SHA256SUMS.txt` before publishing.\n\n"
               "- **Build & deploy locally:**\n"
               "  ```powershell\n"
               "  dotnet build .\\bridge\\Sts2McpBridge.csproj -c Release -p:DeployToGame=true\n"
               "  ```\n"
-              "- **Maintainers attaching the bridge zip to this release:**\n"
+              "- **Maintainer checklist before publishing this draft release:**\n"
               "  ```powershell\n"
-              "  python scripts/package_release.py\n"
-              f"  gh release upload {tag} dist/release/Sts2McpBridge-v{ver}.zip\n"
+              f"  python scripts/package_release.py --version {ver}\n"
+              f"  gh release upload {tag} dist/release/Sts2McpBridge-v{ver}.zip dist/release/SHA256SUMS.txt --clobber\n"
+              f"  gh release edit {tag} --draft=false\n"
               "  ```\n"
           )
 
@@ -146,14 +219,14 @@ jobs:
             dist/release/SHA256SUMS.txt
             dist/release/RELEASE_NOTES.md
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (Draft)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "STS2 MCP ${{ steps.meta.outputs.tag }}"
           body_path: dist/release/RELEASE_NOTES.md
-          draft: false
+          draft: true
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           files: |
             dist/release/*.zip

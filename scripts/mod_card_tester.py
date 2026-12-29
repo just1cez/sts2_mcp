@@ -1,4 +1,4 @@
-r"""Standalone character/mod card regression harness for Slay the Spire 2 (v0.4.0 / Protocol v1.3).
+r"""Standalone character/mod card regression harness for Slay the Spire 2 (v0.4.1 / Protocol v1.3).
 
 Runs offline `api-check` & `pck-audit` (via `Sts2Inspector.exe`), launches or reuses a live STS2
 instance with `Sts2McpBridge`, runs `/mod/diagnose` (localization + Harmony patch/conflict
@@ -59,6 +59,28 @@ _BRIDGE_ERROR_TOKENS = (
     "perfmonitor",
     "bridgeruntimenode",
 )
+
+
+def _extract_log_errors(logs_res: dict[str, Any], context: str) -> list[dict[str, Any]]:
+    """Extract error entries from GET /logs; record an explicit error if GET /logs failed."""
+    if not logs_res.get("ok"):
+        return [
+            {
+                "category": "Sts2McpBridge.LogAudit",
+                "level": "error",
+                "message": f"GET /logs audit failed ({context}): {logs_res.get('error') or 'unknown error'}",
+            }
+        ]
+    entries = (logs_res.get("data") or {}).get("entries")
+    if not isinstance(entries, list):
+        return [
+            {
+                "category": "Sts2McpBridge.LogAudit",
+                "level": "error",
+                "message": f"GET /logs returned malformed response ({context}): missing entries list.",
+            }
+        ]
+    return entries
 
 
 def log_msg(tag: str, msg: str) -> None:
@@ -1072,7 +1094,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                 )
                 if not spawn_res.get("ok"):
                     after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
-                    new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                    new_errs = _extract_log_errors(after_errs, f"spawn_card:{c_id}")
                     ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                     res_rec = CardTestResult(
                         card_id=c_id,
@@ -1100,7 +1122,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
 
                 if spawned is None:
                     after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
-                    new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                    new_errs = _extract_log_errors(after_errs, f"spawn_missing:{c_id}")
                     ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                     res_rec = CardTestResult(
                         card_id=c_id,
@@ -1132,7 +1154,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
 
                 if not spawned.get("playable"):
                     after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
-                    new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                    new_errs = _extract_log_errors(after_errs, f"unplayable:{c_id}")
                     res_rec = CardTestResult(
                         card_id=c_id,
                         name=c_name,
@@ -1184,7 +1206,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
                     after_state, resolved_ovs = await resolve_active_overlays(bridge, after_state)
 
                 after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
-                new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                new_errs = _extract_log_errors(after_errs, f"play_card:{c_id}")
 
                 if new_errs:
                     status = "error"
@@ -1225,7 +1247,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
 
             except Exception as card_exc:
                 after_errs = await bridge.logs(since_seq=seq_before, limit=100, level="error,exception")
-                new_errs = (after_errs.get("data") or {}).get("entries", []) if after_errs.get("ok") else []
+                new_errs = _extract_log_errors(after_errs, f"card_exception:{c_id}")
                 ev_cnt, ev_trace = await _collect_card_events(ev_seq_before, keep_trace=True)
                 res_rec = CardTestResult(
                     card_id=c_id,
@@ -1275,7 +1297,7 @@ async def run_mod_card_tester(args: argparse.Namespace) -> int:
         }
 
         final_logs = await bridge.logs(since_seq=global_baseline_seq, limit=500, level="error,exception")
-        all_new_errors = (final_logs.get("data") or {}).get("entries", []) if final_logs.get("ok") else []
+        all_new_errors = _extract_log_errors(final_logs, "final_audit")
         bridge_errors = [
             e
             for e in all_new_errors

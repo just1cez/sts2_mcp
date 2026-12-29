@@ -67,7 +67,7 @@ _FORBIDDEN_DIR_SEGMENTS = frozenset(
     }
 )
 
-_FORBIDDEN_EXTENSIONS = frozenset({".png", ".log"})
+_FORBIDDEN_EXTENSIONS = frozenset({".png", ".log", ".dll", ".exe", ".pck", ".zip", ".whl", ".pdb"})
 
 _WALK_SKIP_DIRS = frozenset(
     {
@@ -95,6 +95,10 @@ _MAC_HOME_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/" + "Users" + r"/(" + _USER_SE
 
 _WORKSPACE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z]:" + _SEP + r"(?:workspace|workspaces|projects|code|repos|dev)" + _SEP + r"[A-Za-z0-9._\\/-]+",
+    re.IGNORECASE,
+)
+_STEAM_DRIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]:" + _SEP + "SteamLibrary" + _SEP + r"[^\s'\"`<>|]+|[D-Zd-z]:" + _SEP + "Steam" + _SEP + r"steamapps[^\s'\"`<>|]*)",
     re.IGNORECASE,
 )
 _CONDA_PATH_RE = re.compile(
@@ -267,6 +271,18 @@ def scan_file_content(full_path: Path, rel_posix: str) -> list[Violation]:
                     message=f"Hardcoded local workspace path detected: '{match.group(0)}'",
                 )
             )
+
+        # 2b. Hardcoded non-workspace Steam drive paths (allow multi-drive MSBuild Exists() probes in Sts2McpBridge.csproj)
+        if not (rel_posix == "bridge/Sts2McpBridge.csproj" and "Condition=" in line and "Exists(" in line):
+            for match in _STEAM_DRIVE_PATH_RE.finditer(line):
+                violations.append(
+                    Violation(
+                        rule="hardcoded_steam_path",
+                        path=rel_posix,
+                        line=lineno,
+                        message=f"Hardcoded Steam library drive path detected: '{match.group(0)}'",
+                    )
+                )
 
         # 3. Conda / Python user-install paths
         for match in _CONDA_PATH_RE.finditer(line):

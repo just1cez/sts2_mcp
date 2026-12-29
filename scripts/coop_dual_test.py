@@ -1,4 +1,4 @@
-r"""Automated dual-instance local ENet Co-op end-to-end verification script (v0.4.0 / Protocol v1.3).
+r"""Automated dual-instance local ENet Co-op end-to-end verification script (v0.4.1 / Protocol v1.3).
 
 Launches two isolated Slay the Spire 2 instances on separate localhost bridge ports
 (default: Host on 15526, Client on 15527) — or attaches with `--no-launch` — and verifies:
@@ -178,6 +178,88 @@ async def _ensure_instance(
     return ready["data"], pid
 
 
+def _extract_log_errors(logs_res: dict[str, Any], source: str) -> list[dict[str, Any]]:
+    """Extract error entries from GET /logs, recording an explicit error if the audit call itself failed."""
+    if not logs_res.get("ok"):
+        return [
+            {
+                "category": "Sts2McpBridge.LogAudit",
+                "level": "error",
+                "message": f"{source} GET /logs audit failed: {logs_res.get('error') or 'unknown error'}",
+            }
+        ]
+    entries = (logs_res.get("data") or {}).get("entries")
+    if not isinstance(entries, list):
+        return [
+            {
+                "category": "Sts2McpBridge.LogAudit",
+                "level": "error",
+                "message": f"{source} GET /logs returned malformed response (missing entries list).",
+            }
+        ]
+    return entries
+
+
+async def _resolve_card_select_overlay(bridge: BridgeClient, label: str, state: dict[str, Any]) -> dict[str, Any]:
+    """Resolve any active hand_select / card_select / card_choice overlay cleanly."""
+    cur = state
+    for _ in range(3):
+        overlay = cur.get("overlay") or {}
+        ov_type = overlay.get("type")
+        if ov_type not in ("hand_select", "card_select", "card_choice"):
+            break
+        options = [o for o in (overlay.get("options") or []) if o.get("enabled", True)]
+        min_sel = max(0, int(overlay.get("min_select") or 0))
+        max_sel = max(min_sel, int(overlay.get("max_select") or max(1, min_sel)))
+        selected = {int(i) for i in (overlay.get("selected_indices") or [])}
+
+        if options:
+            target_n = min(max(1, min_sel), max_sel, len(options))
+            if len(selected) >= target_n:
+                res = await bridge.act(
+                    action="choose_cards",
+                    params={"indices": [], "confirm": True},
+                    wait_for_idle=True,
+                    timeout_ms=10000,
+                    return_state="standard",
+                )
+            else:
+                remaining = [o for o in options if int(o["index"]) not in selected] or options
+                need = max(1, target_n - len(selected))
+                pick_indices = [int(o["index"]) for o in remaining[:need]]
+                log_coop("OVERLAY", f"{label} resolving {ov_type}: choose_cards({pick_indices})")
+                res = await bridge.act(
+                    action="choose_cards",
+                    params={"indices": pick_indices, "confirm": True},
+                    wait_for_idle=True,
+                    timeout_ms=10000,
+                    return_state="standard",
+                )
+        elif overlay.get("can_proceed"):
+            res = await bridge.act(action="proceed", wait_for_idle=True, timeout_ms=10000, return_state="standard")
+        elif overlay.get("can_skip"):
+            res = await bridge.act(action="skip", wait_for_idle=True, timeout_ms=10000, return_state="standard")
+        elif overlay.get("can_cancel"):
+            res = await bridge.act(
+                action="choose_cards",
+                params={"indices": [], "cancel": True},
+                wait_for_idle=True,
+                timeout_ms=10000,
+                return_state="standard",
+            )
+        else:
+            break
+
+        next_st = (res.get("data") or {}).get("state") if res.get("ok") else None
+        if next_st is None:
+            st_env = await bridge.state(detail="standard")
+            next_st = st_env.get("data") if st_env.get("ok") else None
+        if not next_st:
+            break
+        cur = next_st
+    return cur
+
+
 async def _advance_single_peer_to_map(bridge: BridgeClient, label: str, state: dict[str, Any]) -> None:
     """Perform one safe step on a peer to progress through Neow/event/dialogue toward the map."""
     screen = state.get("screen") or "unknown"
@@ -195,7 +277,14 @@ async def _advance_single_peer_to_map(bridge: BridgeClient, label: str, state: d
         await bridge.act(action="proceed", wait_for_idle=True, timeout_ms=10000, return_state="none")
         return
 
-    if ov_type in ("card_select", "hand_select", "card_choice", "card_reward"):
+    if ov_type in ("hand_select", "card_select", "card_choice"):
+        if overlay.get("can_skip") and int(overlay.get("min_select") or 0) == 0:
+            await bridge.act(action="skip", wait_for_idle=True, timeout_ms=10000, return_state="none")
+        else:
+            await _resolve_card_select_overlay(bridge, label, state)
+        return
+
+    if ov_type == "card_reward":
         if overlay.get("can_skip"):
             await bridge.act(action="skip", wait_for_idle=True, timeout_ms=10000, return_state="none")
         elif options:
@@ -252,9 +341,11 @@ async def _advance_single_peer_to_map(bridge: BridgeClient, label: str, state: d
 
 
 async def _play_one_playable_card(bridge: BridgeClient, label: str) -> dict[str, Any]:
-    """Attempt to play one legal card in combat; returns summary dict."""
+    """Attempt to play one legal card in combat (resolving any triggered hand_select overlay)."""
     st_env = await bridge.state(detail="standard")
     st = st_env.get("data") if st_env.get("ok") else {}
+    if (st.get("overlay") or {}).get("type") in ("hand_select", "card_select", "card_choice"):
+        st = await _resolve_card_select_overlay(bridge, label, st)
     legal = st.get("legal_actions") or []
     play_acts = [a for a in legal if a.get("action") == "play_card"]
     if not play_acts:
@@ -271,6 +362,12 @@ async def _play_one_playable_card(bridge: BridgeClient, label: str) -> dict[str,
     )
     ok = bool(res.get("ok"))
     log_coop("COMBAT", f"{label} play_card({params}) -> ok={ok}")
+    after_state = (res.get("data") or {}).get("state") if ok else None
+    if after_state is None and ok:
+        poll = await bridge.state(detail="standard")
+        after_state = poll.get("data") if poll.get("ok") else None
+    if after_state and (after_state.get("overlay") or {}).get("type") in ("hand_select", "card_select", "card_choice"):
+        await _resolve_card_select_overlay(bridge, label, after_state)
     return {"played": ok, "params": params, "label": pick.get("label")}
 
 
@@ -480,14 +577,14 @@ async def run_coop_dual_test(args: argparse.Namespace) -> int:
         w_host, w_client = await asyncio.gather(
             host_bridge.act(
                 action="wait_for",
-                params={"in_run": True, "timeout_ms": 25000},
+                params={"in_run": True, "is_idle": True, "timeout_ms": 25000},
                 wait_for_idle=False,
                 timeout_ms=30000,
                 return_state="standard",
             ),
             client_bridge.act(
                 action="wait_for",
-                params={"in_run": True, "timeout_ms": 25000},
+                params={"in_run": True, "is_idle": True, "timeout_ms": 25000},
                 wait_for_idle=False,
                 timeout_ms=30000,
                 return_state="standard",
@@ -793,8 +890,8 @@ async def run_coop_dual_test(args: argparse.Namespace) -> int:
             host_bridge.logs(since_seq=host_baseline_seq, limit=300, level="error,exception"),
             client_bridge.logs(since_seq=client_baseline_seq, limit=300, level="error,exception"),
         )
-        h_errs = (h_logs.get("data") or {}).get("entries", []) if h_logs.get("ok") else []
-        c_errs = (c_logs.get("data") or {}).get("entries", []) if c_logs.get("ok") else []
+        h_errs = _extract_log_errors(h_logs, "Host")
+        c_errs = _extract_log_errors(c_logs, "Client")
         errs_ok = len(h_errs) == 0 and len(c_errs) == 0
         record(
             "zero_errors_both_peers",

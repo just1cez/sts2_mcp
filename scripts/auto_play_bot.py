@@ -1165,7 +1165,26 @@ async def run_bot(args: argparse.Namespace) -> int:
         # 4. Log Audit & Telemetry Summary
         # --------------------------------------------------------------
         logs_res = await bridge.logs(since_seq=baseline_seq, limit=300, level="error,exception")
-        new_errors = (logs_res.get("data") or {}).get("entries", []) if logs_res.get("ok") else []
+        if not logs_res.get("ok"):
+            new_errors = [
+                {
+                    "category": "Sts2McpBridge.LogAudit",
+                    "level": "error",
+                    "message": f"GET /logs audit failed: {logs_res.get('error') or 'unknown error'}",
+                }
+            ]
+        else:
+            raw_entries = (logs_res.get("data") or {}).get("entries")
+            if isinstance(raw_entries, list):
+                new_errors = raw_entries
+            else:
+                new_errors = [
+                    {
+                        "category": "Sts2McpBridge.LogAudit",
+                        "level": "error",
+                        "message": "GET /logs returned malformed response (missing entries list).",
+                    }
+                ]
         bridge_errors = [
             e
             for e in new_errors

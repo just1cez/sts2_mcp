@@ -67,5 +67,8 @@ jobs:
       - name: Build Sts2Inspector (Release)
         run: dotnet build ./tools/Sts2Inspector/Sts2Inspector.csproj -c Release
 
+      - name: Run Sts2Inspector unit tests (Release)
+        run: dotnet test ./tools/Sts2Inspector.Tests/Sts2Inspector.Tests.csproj -c Release
+
       - name: Smoke-test Sts2Inspector --help
         run: dotnet ./tools/Sts2Inspector/bin/Release/net9.0/Sts2Inspector.dll --help

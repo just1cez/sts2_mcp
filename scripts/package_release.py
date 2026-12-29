@@ -90,9 +90,11 @@ def build_bridge_readme(version: str, protocol_version: str) -> str:
         "====================================================\n\n"
         "Installation\n"
         "------------\n"
-        "1. Extract the contents of this archive into:\n"
-        "     <STS2_GAME_DIR>/mods/Sts2McpBridge/\n"
-        "   So that Sts2McpBridge.dll and Sts2McpBridge.json sit side-by-side inside that folder.\n\n"
+        "1. Extract this archive into:\n"
+        "     <STS2_GAME_DIR>/mods/\n"
+        "   The archive already contains a top-level `Sts2McpBridge/` folder so\n"
+        "   `Sts2McpBridge.dll` and `Sts2McpBridge.json` land side-by-side inside\n"
+        "   `<STS2_GAME_DIR>/mods/Sts2McpBridge/`.\n\n"
         "2. Enable mods in Slay the Spire 2 (or run `sts2-mcp setup` / `sts2-mcp doctor`).\n\n"
         "3. Launch Slay the Spire 2. The bridge binds strictly to localhost loopback\n"
         "   (default: http://127.0.0.1:15526, configurable via STS2_MCP_PORT).\n\n"
@@ -163,22 +165,43 @@ def package_inspector(
     return zip_path
 
 
-def write_sha256sums(output_dir: Path, artifact_paths: list[Path]) -> Path:
-    """Write SHA256SUMS.txt for all archive files in output_dir."""
+def _matches_release_version(name: str, version: str) -> bool:
+    """Return True if an archive filename belongs strictly to the specified release version."""
+    v = re.escape(version.lstrip("v").strip())
+    return bool(
+        re.fullmatch(rf"Sts2McpBridge-v{v}\.zip", name)
+        or re.fullmatch(
+            rf"Sts2Inspector-v{v}-(?:net\d+|win-x64|win-arm64|linux-x64|osx-x64|osx-arm64)\.zip",
+            name,
+        )
+        or re.fullmatch(rf"sts2[_-]mcp-{v}(?:\.tar\.gz|-[^.]+\.whl)", name)
+    )
+
+
+def write_sha256sums(
+    output_dir: Path,
+    artifact_paths: list[Path],
+    *,
+    version: str | None = None,
+) -> Path:
+    """Write SHA256SUMS.txt covering only the current release version's archives in output_dir."""
+    norm_ver = version.lstrip("v").strip() if version else None
+    discovered = [
+        p
+        for p in output_dir.iterdir()
+        if p.is_file()
+        and p.name != "SHA256SUMS.txt"
+        and (
+            p.name.endswith(".zip")
+            or p.name.endswith(".whl")
+            or p.name.endswith(".tar.gz")
+        )
+        and (norm_ver is None or _matches_release_version(p.name, norm_ver))
+    ]
     all_archives = sorted(
         {
-            *artifact_paths,
-            *(
-                p
-                for p in output_dir.iterdir()
-                if p.is_file()
-                and p.name != "SHA256SUMS.txt"
-                and (
-                    p.name.endswith(".zip")
-                    or p.name.endswith(".whl")
-                    or p.name.endswith(".tar.gz")
-                )
-            ),
+            *(p.resolve() for p in artifact_paths if p.is_file()),
+            *(p.resolve() for p in discovered),
         },
         key=lambda p: p.name,
     )
@@ -271,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
             print("[package] Nothing selected to package.", file=sys.stderr)
             return 1
 
-        sums_path = write_sha256sums(output_dir, produced)
+        sums_path = write_sha256sums(output_dir, produced, version=version)
 
         print(f"\n[package] Release v{version} artifacts written to: {output_dir}")
         for artifact in produced:

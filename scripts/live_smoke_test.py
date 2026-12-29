@@ -1,7 +1,7 @@
 r"""End-to-end live smoke test for Slay the Spire 2 MCP Server + In-Game C# Bridge.
 
 Connects to the REAL `sts2-mcp.exe` server over MCP stdio (`mcp.client.stdio`)
-and exercises v0.3.0 / Protocol v1.2 capabilities against a live Slay the Spire 2 (`v0.111.1`)
+and exercises v0.4.1 / Protocol v1.3 capabilities against a live Slay the Spire 2 (`v0.111.1`)
 instance without polluting the user's save profile (`should_save: false`).
 
 Usage (PowerShell, from repository root):

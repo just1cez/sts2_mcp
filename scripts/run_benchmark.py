@@ -97,6 +97,19 @@ def _approx_tokens(char_count: int) -> int:
     return (char_count + 3) // 4 if char_count > 0 else 0
 
 
+def _build_incremental_diff_payload(diff_obj: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Attach concise current legal_actions to an incremental diff so agents can act without full state."""
+    payload = dict(diff_obj)
+    payload["legal_actions"] = [
+        {
+            "action": a.get("action"),
+            "params": a.get("params") or {},
+        }
+        for a in (state.get("legal_actions") or [])
+    ]
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Policy Abstraction & Built-in Implementations
 # ---------------------------------------------------------------------------
@@ -754,8 +767,12 @@ class OpenAICompatiblePolicy(BasePolicy):
         use_diff = bool(context.get("use_diff", False))
 
         if use_diff and diff_obj is not None and not diff_obj.get("full_refresh", True):
-            obs = "Incremental state diff since last turn:\n" + json.dumps(diff_obj, ensure_ascii=False)
-            obs += "\n\nCurrent compact snapshot:\n" + compact_text
+            diff_payload = (
+                diff_obj
+                if "legal_actions" in diff_obj
+                else _build_incremental_diff_payload(diff_obj, state)
+            )
+            obs = "Incremental state diff since last turn:\n" + json.dumps(diff_payload, ensure_ascii=False)
         elif use_compact:
             obs = compact_text
         else:
@@ -819,11 +836,18 @@ def load_policy(spec: str) -> BasePolicy:
     if target.endswith(".py") or target_path.is_file():
         if not target_path.is_file():
             raise FileNotFoundError(f"Policy file not found: {target_path}")
-        mod_spec = importlib.util.spec_from_file_location("_sts2_bench_plugin", target_path)
+        resolved_target = target_path.resolve()
+        module_name = f"_sts2_bench_plugin_{abs(hash(str(resolved_target)))}"
+        mod_spec = importlib.util.spec_from_file_location(module_name, resolved_target)
         if mod_spec is None or mod_spec.loader is None:
-            raise RuntimeError(f"Unable to load Python module from {target_path}")
+            raise RuntimeError(f"Unable to load Python module from {resolved_target}")
         module = importlib.util.module_from_spec(mod_spec)
-        mod_spec.loader.exec_module(module)
+        sys.modules[module_name] = module
+        try:
+            mod_spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
     else:
         module = importlib.import_module(target)
 
@@ -1092,17 +1116,22 @@ async def run_single_seed(
                 rec.notes.append(f"Deadlock at step {step} (screen={screen}, ov={ov_type}, floor={run_obj.get('floor')})")
                 break
 
-            # Always measure JSON vs compact vs compact+diff payload size
+            # Always measure JSON vs compact vs compact+diff payload size (including legal_actions on incremental diffs)
             json_payload = json.dumps(state, ensure_ascii=False)
             compact_md = format_compact_state(state, state_version=state_ver)
-            diff_obj = compute_state_diff(
+            raw_diff_obj = compute_state_diff(
                 prev_state,
                 state,
                 from_version=prev_state_ver,
                 to_version=state_ver,
             )
+            is_full_refresh = bool(raw_diff_obj.get("full_refresh", True))
+            diff_obj = (
+                raw_diff_obj
+                if is_full_refresh
+                else _build_incremental_diff_payload(raw_diff_obj, state)
+            )
             diff_json = json.dumps(diff_obj, ensure_ascii=False)
-            is_full_refresh = bool(diff_obj.get("full_refresh", True))
 
             rec.steps_measured += 1
             rec.json_chars_total += len(json_payload)
@@ -1208,7 +1237,30 @@ async def run_single_seed(
 
     await _drain_events()
     logs_res = await bridge.logs(since_seq=baseline_log_seq, limit=300, level="error,exception")
-    new_errors = (logs_res.get("data") or {}).get("entries", []) if logs_res.get("ok") else []
+    if not logs_res.get("ok"):
+        err_msg = f"GET /logs audit failed: {logs_res.get('error') or 'unknown error'}"
+        rec.notes.append(err_msg)
+        new_errors = [
+            {
+                "category": "Sts2McpBridge.LogAudit",
+                "level": "error",
+                "message": err_msg,
+            }
+        ]
+    else:
+        raw_entries = (logs_res.get("data") or {}).get("entries")
+        if isinstance(raw_entries, list):
+            new_errors = raw_entries
+        else:
+            err_msg = "GET /logs returned malformed response (missing entries list)."
+            rec.notes.append(err_msg)
+            new_errors = [
+                {
+                    "category": "Sts2McpBridge.LogAudit",
+                    "level": "error",
+                    "message": err_msg,
+                }
+            ]
     bridge_errs = [
         e
         for e in new_errors

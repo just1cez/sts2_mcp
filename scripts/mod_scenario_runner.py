@@ -105,13 +105,14 @@ async def execute_suite_with_options(
     *,
     fail_fast: bool,
     quiet: bool,
+    tag_filtered: bool = False,
 ) -> dict[str, Any]:
     """Run a loaded suite (optionally stopping after the first failing case when --fail-fast)."""
     cases = list(suite.get("cases") or [])
     if not cases:
         return {
             "ok": True,
-            "passed": True,
+            "passed": bool(tag_filtered),
             "suite_name": suite.get("suite_name") or "unnamed_suite",
             "character": suite.get("character"),
             "seed": suite.get("seed"),
@@ -120,7 +121,7 @@ async def execute_suite_with_options(
             "total_cases": 0,
             "passed_cases": 0,
             "failed_cases": 0,
-            "skipped_by_tag_filter": True,
+            "skipped_by_tag_filter": bool(tag_filtered),
             "elapsed_ms": 0,
             "cases": [],
         }
@@ -252,7 +253,16 @@ async def run_cli(args: argparse.Namespace) -> int:
 
         for sf, suite in loaded_suites:
             log_cli("RUN", f"Suite '{suite.get('suite_name')}' ({sf.name}) | cases={len(suite.get('cases') or [])}", quiet=quiet)
-            res = await execute_suite_with_options(bridge, suite, fail_fast=args.fail_fast, quiet=quiet)
+            suite_ts = suite.get("timescale")
+            if suite_ts is not None and abs(float(suite_ts) - 1.0) > 1e-3 and (suite.get("cases") or []):
+                timescale_changed = True
+            res = await execute_suite_with_options(
+                bridge,
+                suite,
+                fail_fast=args.fail_fast,
+                quiet=quiet,
+                tag_filtered=bool(raw_tags),
+            )
             res["source_file"] = str(sf)
             suite_reports.append(res)
             markdown_sections.append(render_scenario_markdown(res))
@@ -262,11 +272,21 @@ async def run_cli(args: argparse.Namespace) -> int:
         total_cases = sum(int(r.get("total_cases", 0)) for r in suite_reports)
         passed_cases = sum(int(r.get("passed_cases", 0)) for r in suite_reports)
         failed_cases = sum(int(r.get("failed_cases", 0)) for r in suite_reports)
-        all_passed = failed_cases == 0 and total_cases > 0 and all(bool(r.get("passed")) for r in suite_reports)
+        all_skipped_by_tag = (
+            bool(suite_reports)
+            and total_cases == 0
+            and all(bool(r.get("skipped_by_tag_filter")) for r in suite_reports)
+        )
+        all_passed = (
+            failed_cases == 0
+            and (total_cases > 0 or all_skipped_by_tag)
+            and all(bool(r.get("passed")) for r in suite_reports)
+        )
 
         combined_report = {
             "ok": True,
             "passed": all_passed,
+            "skipped_by_tag_filter": all_skipped_by_tag,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "game_version": hdata.get("game_version"),
             "tag_filter": raw_tags,
