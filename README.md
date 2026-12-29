@@ -10,7 +10,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/Slay_the_Spire_2-v0.111.1-c84b31?style=flat-square" alt="Slay the Spire 2 v0.111.1" />
-  <img src="https://img.shields.io/badge/Version-v0.4.0-2563eb?style=flat-square" alt="Version v0.4.0" />
+  <img src="https://img.shields.io/badge/Version-v0.4.1-2563eb?style=flat-square" alt="Version v0.4.1" />
   <img src="https://img.shields.io/badge/MCP_SDK-v2_(stdio_%7C_HTTP)-7c3aed?style=flat-square" alt="MCP SDK v2" />
   <img src="https://img.shields.io/badge/Protocol-v1.3_(18_Routes)-0891b2?style=flat-square" alt="HTTP Protocol v1.3" />
   <img src="https://img.shields.io/badge/.NET-9.0-512bd4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 9" />
@@ -20,7 +20,7 @@
 
 <p>
   <a href="#为什么选择-sts2-mcp">核心优势</a> •
-  <a href="#3-步快速上手">快速上手</a> •
+  <a href="#快速上手">快速上手</a> •
   <a href="#连接-mcp-客户端">客户端配置</a> •
   <a href="#实战-prompt-示例">实战 Prompt</a> •
   <a href="#系统架构">系统架构</a> •
@@ -60,65 +60,98 @@
    纯 `.NET 9` 离线引擎 `Sts2Inspector.exe`（无需 `ilspycmd` 或 GDRE Tools）支持反编译、调用图、**跨版本 `sts2.dll` Breaking Changes `diff`**（含 `--mod` 影响面交集）、`api-check` 漂移检测，以及 **`pck-audit` 资产完整性审计**（`.tscn`/`.tres` 大小写/缺图、Spine 三件套、`.import`/`.remap`、本地化 JSON 与 DLL `res://` 引用）；配合 **`scenario_runner`** 支持 JSON/YAML 声明式数值与事件顺序断言。
 3. **无焦点视觉标注、帧步进与本地 ENet Co-op 联机闭环**
    支持 `clickable_only` + 短句柄 `ref` 交互任意自定义 Mod UI、`annotate_clickable=True` 离屏标注截图、`pause_tree` / `step_frames` 逐帧调试、`perf` 孤儿节点泄漏监控，以及完整的 **本地 ENet Co-op 闭环**（零落盘建房/加入/就绪、地图投票与取消、共享事件/宝箱遗物投票、`undo_end_turn`、`vote_next_act`、`run.multiplayer` 实时同步状态）。
-4. **克制而完备的 MCP SDK v2 与开源工程体验**
-   坚持 **13 Tools / 8 Resources / 4 Prompts** 零膨胀工具面；全量声明 MCP v2 `ToolAnnotations`、`structuredContent` 与 `Context` 进度流；提供 `sts2-mcp setup`（支持本地构建或 `--from-zip` / `--release-tag` 免编译部署）、`sts2-mcp doctor`、`sts2-mcp init-config`，以及 GitHub Actions CI/Release 与 `check_sanitization.py` 脱敏门禁。
+4. **克制而完备的 MCP SDK v2、Steam 创意工坊合规与开源工程体验**
+   坚持 **13 Tools / 8 Resources / 4 Prompts** 零膨胀工具面；全量声明 MCP v2 `ToolAnnotations`、`structuredContent` 与 `Context` 进度流；`Sts2McpBridge` 通过 Mega Crit Steam 创意工坊合规审计（纯 C# DLL、零外部进程、零 P/Invoke），配合 `sts2-mcp setup`（支持本地构建或 `--release-tag` / `--from-zip` + SHA-256 校验免编译部署）、8 项体检 `sts2-mcp doctor`、`sts2-mcp init-config`、[`scripts/package_workshop.py`](./scripts/package_workshop.py) 以及 GitHub Actions CI/Release 与 `check_sanitization.py` 脱敏门禁。
 
 > [!IMPORTANT]
 > **安全与存档隔离承诺**
 > - **绝不污染真实存档**：`start_run` 默认 `should_save: false`；检查点快照独立保存在 `STS2_MCP_SNAPSHOT_DIR` 并以零落盘方式恢复；在主菜单调用 `abandon_run` 默认拒绝删除真实存档（除非显式传入 `delete_save: true`）。
-> - **仅本机回环监听 + CSRF 防护**：游戏内 Bridge 强制仅绑定回环地址（默认 `127.0.0.1:15526`），拒绝带 `Origin` / 跨站头的浏览器请求，并对 `POST /scene/action` 实施危险方法与关键属性拦截。
+> - **仅本机回环监听 + CSRF 防护**：游戏内 Bridge 强制仅绑定回环地址（默认 `127.0.0.1:15526`），拒绝带 `Origin` / `Sec-Fetch-Site` 跨站头的浏览器请求，并对 `POST /scene/action` 实施 Godot 生命周期方法（前导 `_`）与危险方法/属性拦截、对 `POST /screenshot` 实施 `.png` 与目录边界约束。
 > - **配置自动备份与纯净 stdio**：编辑 `settings.save` 前自动备份且保留 `steam_workshop` 等既有 Mod 来源；Python Server 所有日志严格输出到 `stderr`，`stdout` 仅保留 MCP JSON-RPC 帧。
 
 ---
 
-## 3 步快速上手
+## 快速上手
 
 ### 前置要求
 
 | 依赖 | 要求 | 说明 |
 | --- | --- | --- |
+| **操作系统** | **Windows x64** | 实机运行 `SlayTheSpire2.exe` 与 `Sts2McpBridge` 需 Windows x64（离线 `Sts2Inspector` 与 Python 单测亦支持 Linux CI） |
 | **Slay the Spire 2** | Steam 版（已验证 `v0.111.1` / Godot 4.5.1 Mono） | 自动探测 Steam 注册表与 `libraryfolders.vdf`，也可用 `STS2_GAME_DIR` 覆盖 |
-| **.NET SDK** | `.NET 9.0+` | 用于编译游戏内 C# Bridge Mod 与离线 `Sts2Inspector` |
 | **Python** | `3.10+`（推荐 `3.12`） | 用于运行 FastMCP Server、CLI 工具与自动化脚本 |
+| **.NET SDK** | `.NET 9.0+`（**仅方式 B 需要**） | 仅在从源码编译 `Sts2McpBridge`、`Sts2Inspector` 或自定义 Mod 时需要；使用 Steam 创意工坊或预编译 Release 无需安装 |
 
-以下命令均在**仓库根目录**执行（无需切换目录）：
+以下命令均在**仓库根目录**（`<PATH_TO_REPO>`）执行：
 
-### Step 1：编译并部署 Bridge Mod 与离线分析工具
+### 方式 A：快速安装（免 .NET SDK，适合玩家与 AI 客户端用户）
+
+1. **安装游戏内 Bridge Mod**：在 Steam 创意工坊订阅 **STS2 MCP Bridge** 并在游戏中启用 Mod *(或在 Release 发布后，通过下方步骤 2 中的 `sts2-mcp setup --release-tag v0.4.1` 免编译安装并自动校验 SHA-256)*。
+2. **创建 Python 虚拟环境并安装 Server**：
+   ```powershell
+   python -m venv .\server\.venv
+   .\server\.venv\Scripts\python.exe -m pip install -e ".\server"
+   # 如需运行单测或 YAML 格式场景套件，可安装可选依赖：
+   # .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev,yaml]"
+
+   # 可选：若未使用 Steam 创意工坊，待 Release 发布后可直接拉取预编译 Bridge：
+   # .\server\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.1
+   ```
+3. **生成 MCP 客户端配置并运行环境体检**：
+   ```powershell
+   # 支持客户端：claude-desktop | claude-code | cursor | vscode | antigravity
+   .\server\.venv\Scripts\sts2-mcp.exe init-config --client claude-desktop
+
+   # 运行 8 项只读环境体检
+   .\server\.venv\Scripts\sts2-mcp.exe doctor
+   ```
+
+### 方式 B：从源码构建（适合 Mod 开发者与贡献者）
+
+1. **创建 Python 虚拟环境并安装开发依赖**：
+   ```powershell
+   python -m venv .\server\.venv
+   .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev]"
+   # 如需编写或执行 YAML 格式场景套件，请改用：
+   # .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev,yaml]"
+   ```
+2. **一键编译部署 Bridge、启用 `settings.save` 并编译离线分析工具**：
+   ```powershell
+   # 单条命令完成：编译部署 Sts2McpBridge 到 <STS2_GAME_DIR>\mods\Sts2McpBridge\ 并安全备份启用 settings.save（支持 --dry-run 预览）
+   .\server\.venv\Scripts\sts2-mcp.exe setup --build
+
+   # 编译离线反编译 / API 漂移检测 / Godot .pck 审计工具 Sts2Inspector
+   dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
+   ```
+3. **运行 8 项只读环境体检**：
+   ```powershell
+   .\server\.venv\Scripts\sts2-mcp.exe doctor
+   # 需要机器可读输出时：
+   .\server\.venv\Scripts\sts2-mcp.exe doctor --json
+   ```
+
+<details>
+<summary><b>高级选项：自定义游戏目录或手动编译 / 离线 Zip 安装</b></summary>
 
 ```powershell
-# 1. 编译 C# Bridge Mod 并自动部署到 <STS2_GAME_DIR>\mods\Sts2McpBridge\
-dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true
-# 如游戏不在常规 Steam 库目录，可显式指定：
-# dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true -p:Sts2GameDir="<STS2_GAME_DIR>"
+# 如游戏不在常规 Steam 库目录，可显式指定 STS2_GAME_DIR 或 MSBuild 参数：
+dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true -p:Sts2GameDir="<STS2_GAME_DIR>"
 
-# 2. 编译离线反编译 / API 漂移检测 / Godot .pck 读取工具 Sts2Inspector
-dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
+# 从本地预编译 zip 安装（支持 --sha256 强制校验哈希）：
+.\server\.venv\Scripts\sts2-mcp.exe setup --from-zip "<PATH_TO_BRIDGE_ZIP>" --sha256 "<EXPECTED_SHA256>"
 ```
 
-### Step 2：创建虚拟环境并安装 Python MCP Server
+</details>
 
-```powershell
-python -m venv .\server\.venv
-.\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev]"
-```
-
-### Step 3：一键部署（或从预编译包安装）并运行环境体检
-
-```powershell
-# 方式 A：在源码仓库中一键构建部署并自动启用 settings.save（支持 --dry-run 预览）
-.\server\.venv\Scripts\sts2-mcp.exe setup --build
-
-# 方式 B：免 .NET SDK，从预编译 zip 或 GitHub Release 安装 Bridge Mod
-.\server\.venv\Scripts\sts2-mcp.exe setup --from-zip ".\dist\release\Sts2McpBridge-v0.4.0.zip"
-# 或：.\server\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.0
-
-# 运行 8 项只读环境体检
-.\server\.venv\Scripts\sts2-mcp.exe doctor
-# 需要机器可读输出时：
-.\server\.venv\Scripts\sts2-mcp.exe doctor --json
-```
-
-`doctor` 会依次检查 Python/MCP SDK、.NET 9 SDK、游戏目录（`sts2.dll` / `.pck`）、Bridge 部署与版本对齐、`Sts2Inspector.exe`、`settings.save` Mod 开关以及本机 Bridge 端口状态。
+`doctor` 会依次执行 **8 项只读环境体检**：
+1. **Python & MCP SDK**（`python_env`：`mcp` / `httpx` / `pydantic`）
+2. **.NET 9 SDK**（`dotnet_sdk`）
+3. **Slay the Spire 2 安装目录**（`game_dir`：`SlayTheSpire2.exe` / `sts2.dll` / `SlayTheSpire2.pck`）
+4. **`Sts2McpBridge` 部署与版本对齐**（`bridge_mod`：原生识别 **Steam 创意工坊** 与本地 `mods/` 目录，并在两者同时存在时提示**双装冲突告警**与清理方案）
+5. **离线 `Sts2Inspector` CLI**（`inspector_exe`）
+6. **`settings.save` Mod 开关**（`settings_save`：`mods_enabled` 与 `Sts2McpBridge` 启用状态）
+7. **Steam 客户端会话**（`steam_client`：检测 Windows 下 Steam 是否已登录运行）
+8. **本机 Bridge HTTP 端口可达性**（`bridge_http`：直连回环 `/health`，绕过系统代理）
 
 > [!TIP]
 > 首次体检时如果尚未启动游戏，`bridge_http` 显示 `WARN` 属于正常现象。接入 AI 客户端后，AI 可直接调用 `sts2_process(operation="launch")` 自动窗口化、跳过开场并注入 `SteamAppId=2868840` 拉起游戏。
@@ -186,7 +219,10 @@ python -m venv .\server\.venv
 </details>
 
 <details>
-<summary><b>Streamable HTTP 模式（远程 / 多客户端共享）</b></summary>
+<summary><b>Streamable HTTP 模式（本机 / 受信任局域网多客户端共享）</b></summary>
+
+> [!WARNING]
+> **安全提示**：`streamable-http` 模式**不包含内置鉴权**。请仅绑定本机回环地址 `127.0.0.1`（默认）或受信任的本地隔离网络，**切勿暴露到公网**或不受信任的网络环境。
 
 先启动常驻 HTTP 服务：
 
@@ -226,13 +262,13 @@ python -m venv .\server\.venv
 flowchart TB
     Client["AI / MCP 客户端 & 自动化脚本<br/>(Claude Desktop / Claude Code / Cursor / VS Code / Antigravity / scripts/)"]
 
-    subgraph ServerLayer["Python FastMCP Server (server/, v0.4.0, MCP SDK v2)"]
+    subgraph ServerLayer["Python FastMCP Server (server/, v0.4.1, MCP SDK v2)"]
         MCP["sts2-mcp CLI & Server<br/>13 Tools · 8 Resources · 4 Prompts<br/>compact/diff · scenario_runner · setup/doctor/init-config"]
         Proc["进程与配置管理<br/>SteamAppId 注入 · 多实例端口 · settings.save 自动备份"]
     end
 
     subgraph OfflineLayer["离线分析引擎 (无需启动游戏)"]
-        Inspector["Sts2Inspector.exe (.NET 9, v0.4.0)<br/>sts2.dll 反编译 / 调用图 / diff / api-check<br/>纯 C# Godot 4 .pck 读取与 pck-audit 资产审计"]
+        Inspector["Sts2Inspector.exe (.NET 9, v0.4.1)<br/>sts2.dll 反编译 / 调用图 / diff / api-check<br/>纯 C# Godot 4 .pck 读取与 pck-audit 资产审计"]
         OfflineFiles["sts2.dll · SlayTheSpire2.pck · Mod DLL/PCK · godot.log"]
     end
 
@@ -256,8 +292,8 @@ flowchart TB
 
 ```text
 sts2_mcp/
-├── .github/workflows/             # GitHub Actions CI（Python/Inspector/脱敏门禁）与 Tag Release 打包
-├── bridge/                        # 游戏内 C# (.NET 9) HTTP Bridge Mod (v0.4.0 / Protocol v1.3)
+├── .github/workflows/             # GitHub Actions CI（Python/Inspector/xUnit/脱敏门禁）与 Tag Release 打包
+├── bridge/                        # 游戏内 C# (.NET 9) HTTP Bridge Mod (v0.4.1 / Protocol v1.3)
 │   ├── Sts2McpBridge.csproj       # 自动探测 sts2.dll / GodotSharp.dll / 0Harmony.dll，支持 DeployToGame=true
 │   ├── Sts2McpBridge.json         # 纯 DLL Mod 清单 (has_pck: false, has_dll: true, affects_gameplay: false)
 │   ├── ModEntry.cs                # [ModInitializer] 入口、18 个 HTTP 路由与变更互斥锁
@@ -269,35 +305,38 @@ sts2_mcp/
 │   ├── ActionExecutor.cs          # 18 种原生动作（单步/批处理、乐观锁、Co-op 投票与 undo_end_turn、wait_for）
 │   ├── EventRecorder.cs           # 线程安全事件环缓冲（17 类 CombatHistory + 生命周期 + MapPointHistory）
 │   ├── PerfMonitor.cs             # Godot Performance.GetMonitor + .NET GC + 孤儿节点基线差值监控
-│   ├── SnapshotManager.cs         # 隔离式 Run 快照保存/加载/列举/删除（零落盘恢复）
-│   ├── ModDiagnostics.cs          # GET /mod/diagnose：Mod 加载、实体计数、3 层本地化与 Harmony 补丁冲突审计
+│   ├── SnapshotManager.cs         # 隔离式单人 Run 快照保存/加载/列举/删除（保留 preFinishedRoom，零落盘恢复）
+│   ├── ModDiagnostics.cs          # GET /mod/diagnose：Mod 加载、实体计数、3 层本地化、Harmony 冲突与反射自检
+│   ├── ReflectionAudit.cs         # 55 项 sts2.dll 私有反射绑定运行时自检探针（bridge_reflection_audit）
 │   ├── DevConsoleBridge.cs        # 原生 DevConsole 与 24 个高层测试助手（含 pause_tree / step_frames / coop_*）
 │   ├── CatalogReader.cs           # 基于 ModelDb.All 的动态实体目录（自动包含所有 Mod 实体）
 │   ├── SceneInspector.cs          # SceneTree 短 ref/过滤、POST /scene/action、Spine 动画、裁剪与标注截图
 │   ├── LogBuffer.cs               # 线程安全日志与异常环形缓冲区 (Log.LogCallback + 全局异常钩子)
 │   ├── BridgeConfig.cs            # 环境变量加载与回环地址校验
 │   ├── BridgeException.cs         # 规范化 HTTP 状态码与错误码异常体系
-│   ├── GameHelpers.cs             # ModelDb 解析、本地化文本与 BBCode 清理辅助
+│   ├── GameHelpers.cs             # ModelDb 解析、稳定 card_0x<hex> 哈希、本地化文本与 BBCode 清理辅助
 │   └── ProtocolModels.cs          # Protocol v1.3 请求/响应 DTO 与参数解析器
-├── server/                        # Python FastMCP Server (v0.4.0, mcp >= 2.0)
-│   ├── pyproject.toml             # PyPI 就绪包配置与 CLI 入口 sts2-mcp
+├── server/                        # Python FastMCP Server (v0.4.1, mcp >= 2.0)
+│   ├── pyproject.toml             # PyPI 就绪包配置、可选 [dev,yaml] 依赖与 CLI 入口 sts2-mcp
 │   ├── README.md                  # Server 子模块安装、CLI 与单测说明
 │   ├── src/sts2_mcp/              # server.py / bridge_client.py / state_formatter.py / scenario_runner.py / doctor.py / code_inspector.py / process_manager.py / config.py / models.py / cli.py
-│   └── tests/                     # 68 项 pytest 单元、stdio、HTTP E2E、scenario_runner、setup/doctor 与离线分析测试
+│   └── tests/                     # 83 项 pytest 单元、stdio、HTTP E2E、scenario_runner、setup/doctor 与离线分析测试
 ├── examples/
 │   └── scenarios/                 # 声明式卡牌/遗物/能力行为断言示例套件（Ironclad & Defect）
-├── scripts/                       # 独立真机验证、Mod 回归、场景断言、多策略 Benchmark、Co-op 与发版脚本
-│   ├── check_sanitization.py      # 公共仓脱敏与全模块版本对齐门禁
-│   ├── package_release.py         # Release 预编译产物打包与 SHA256 生成
+├── scripts/                       # 独立真机验证、Mod 回归、场景断言、多策略 Benchmark、Co-op、创意工坊与发版脚本
+│   ├── check_sanitization.py      # 公共仓脱敏、二进制拦截与全模块版本对齐门禁
+│   ├── package_workshop.py        # Steam 创意工坊纯 DLL 打包器与 Mega Crit 3 项合规审计
+│   ├── package_release.py         # Release 预编译产物打包与 SHA256SUMS.txt 生成
 │   ├── live_smoke_test.py         # 快速真机 MCP stdio 冒烟测试
-│   ├── live_full_suite.py         # 全能力端到端真机集成测试套件（覆盖全部 v0.4.0 / Protocol v1.3 特性）
+│   ├── live_full_suite.py         # 全能力端到端真机集成测试套件（覆盖全部 v0.4.1 / Protocol v1.3 特性）
 │   ├── mod_scenario_runner.py     # 声明式场景行为断言 CLI 执行器
 │   ├── mod_card_tester.py         # 角色/Mod 全卡牌回归（api-check + pck-audit + Harmony + 孤儿节点泄漏）
 │   ├── auto_play_bot.py           # 零 LLM 确定性启发式自动游玩机器人（含 /events 遥测与 --use-compact）
 │   ├── run_benchmark.py           # 多策略多种子爬塔 Benchmark Harness + Token 节省统计
 │   └── coop_dual_test.py          # 双开本地 ENet Co-op 联机端到端测试脚本
 ├── tools/
-│   └── Sts2Inspector/             # .NET 9 离线工具（v0.4.0）：反编译 / 调用图 / 跨版本 diff / api-check / .pck 读取与 pck-audit
+│   ├── Sts2Inspector/             # .NET 9 离线工具（v0.4.1）：反编译 / 调用图 / 跨版本 diff / api-check / .pck 读取与 pck-audit
+│   └── Sts2Inspector.Tests/       # 零游戏文件依赖 .NET 9 xUnit 单元测试套件（13 项）
 ├── docs/
 │   ├── protocol.md                # Bridge <-> Server HTTP JSON 协议规范 (v1.3, 18 路由 + Co-op)
 │   ├── sts2-api-notes.md          # STS2 v0.111.1 已验证的 sts2.dll API 与 Co-op/ENet 内部机制手册
@@ -390,9 +429,12 @@ sts2_mcp/
 | `STS2_BRIDGE_PROJECT` | Server | `<repo>\bridge\Sts2McpBridge.csproj` | 覆盖 Bridge `.csproj` 路径 |
 | `STS2_INSPECTOR_EXE` | Server | `<repo>\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe` | 覆盖 `Sts2Inspector.exe` 路径 |
 | `STS2_MCP_HTTP_TIMEOUT_S` | Server | `15.0` | Server 访问 Bridge 的默认 HTTP 超时（秒） |
-| `STS2_MCP_SERVER_HOST` | Server CLI | `127.0.0.1` | `streamable-http` / `sse` 默认监听地址 |
+| `STS2_MCP_SERVER_HOST` | Server CLI | `127.0.0.1` | `streamable-http` / `sse` 默认监听地址（未鉴权，仅建议绑定回环或受信任局域网） |
 | `STS2_MCP_SERVER_PORT` | Server CLI | `8000` | `streamable-http` / `sse` 默认监听端口 |
 | `STS2_MCP_LOG_LEVEL` | Server CLI | `WARNING` | Server 端 `stderr` 日志级别（`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`） |
+| `STS2_BENCH_LLM_URL` | `run_benchmark.py` | *(未设置)* | `--policy llm` 使用的 OpenAI 兼容 `/chat/completions` 接口地址 |
+| `STS2_BENCH_LLM_MODEL` | `run_benchmark.py` | *(未设置)* | `--policy llm` 使用的模型名称 |
+| `STS2_BENCH_LLM_API_KEY` | `run_benchmark.py` | *(可选)* | `--policy llm` 的 Bearer Token（本地无鉴权端点可留空） |
 
 </details>
 
@@ -425,11 +467,13 @@ sts2_mcp/
 
 | 工具 / 脚本 | 定位 | 需启动游戏？ | 快速命令 |
 | --- | --- | :---: | --- |
-| **Python 单元与 stdio 测试** | 68 项单测（含真实 stdio、HTTP E2E、`compact`/`diff`、`scenario_runner`、`setup`/`doctor`、离线分析） | ❌ 否 | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
-| [`scripts/check_sanitization.py`](./scripts/check_sanitization.py) | 公共仓脱敏与全模块版本号对齐门禁（CI 自动运行） | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py` |
+| **Python 单元与 stdio 测试** | **83 项** pytest 单测（含真实 stdio、HTTP E2E、`compact`/`diff`、`scenario_runner`、`setup`/`doctor`、创意工坊检测与离线分析） | ❌ 否 | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
+| **C# `Sts2Inspector.Tests`** | **13 项** 零游戏文件依赖 `.NET 9` xUnit 单测（覆盖 `PckReader`、`PckAuditor`、`AssemblyDiffer`、`ApiChecker`） | ❌ 否 | `dotnet test .\tools\Sts2Inspector.Tests\Sts2Inspector.Tests.csproj -c Release` |
+| [`scripts/check_sanitization.py`](./scripts/check_sanitization.py) | 公共仓脱敏、二进制拦截与全模块版本号对齐门禁（CI 自动运行） | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py` |
+| [`scripts/package_workshop.py`](./scripts/package_workshop.py) | Steam 创意工坊纯 DLL 打包器 + Mega Crit 3 项合规审计（零 `Process`/P/Invoke） | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\package_workshop.py --dry-run --json` |
 | [`scripts/package_release.py`](./scripts/package_release.py) | 一键构建并打包 Release Zip 与 `SHA256SUMS.txt` | ❌ 否 | `.\server\.venv\Scripts\python.exe .\scripts\package_release.py` |
 | [`scripts/live_smoke_test.py`](./scripts/live_smoke_test.py) | 快速真机 MCP stdio 冒烟测试 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_smoke_test.py` |
-| [`scripts/live_full_suite.py`](./scripts/live_full_suite.py) | 全能力端到端真机集成套件（覆盖全部 `v0.4.0` / Protocol `v1.3` 特性） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py --timescale 3.0` |
+| [`scripts/live_full_suite.py`](./scripts/live_full_suite.py) | 全能力端到端真机集成套件（覆盖全部 `v0.4.1` / Protocol `v1.3` 特性） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\live_full_suite.py --timescale 3.0` |
 | [`scripts/mod_scenario_runner.py`](./scripts/mod_scenario_runner.py) | 声明式卡牌/遗物/能力行为断言测试执行器（见 [`examples/scenarios/`](./examples/scenarios/)） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\mod_scenario_runner.py .\examples\scenarios --launch --stop-on-exit` |
 | [`scripts/mod_card_tester.py`](./scripts/mod_card_tester.py) | 角色/Mod 全卡牌回归 + `api-check` + `pck-audit` + Harmony + 孤儿节点泄漏报告 | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\mod_card_tester.py --max-cards 15 --timescale 4.0` |
 | [`scripts/auto_play_bot.py`](./scripts/auto_play_bot.py) | 零 LLM 确定性启发式自动爬塔机器人（支持 `--use-compact` 与事件遥测） | ✅ 是 | `.\server\.venv\Scripts\python.exe .\scripts\auto_play_bot.py --character IRONCLAD --max-floors 5 --timescale 4.0 --use-compact --launch --stop-on-exit` |
@@ -485,6 +529,16 @@ sts2_mcp/
 
 ---
 
+## CI、自动化发版、Steam 创意工坊与脱敏门禁
+
+- **持续集成（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）**：在每次 push 到 `main` 与 Pull Request 时于 `ubuntu-latest` 与 `windows-latest` 双平台自动运行：
+  - Python `3.10` / `3.12`：安装 `./server[dev]`，运行全部 **83 项** `pytest server/tests -v`、对所有 `scripts/*.py` 执行 `python -W error -m py_compile` 语法检查，并强制通过 `scripts/check_sanitization.py`。
+  - `.NET 9`：Release 编译 `Sts2Inspector`、运行 **13 项** `dotnet test ./tools/Sts2Inspector.Tests/Sts2Inspector.Tests.csproj -c Release`（零游戏文件依赖），并执行 `Sts2Inspector --help` 冒烟测试。
+- **Tag 驱动发版（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）**：推送 `v*` 标签后强制校验 Tag 与仓库内组件版本一致（`$LASTEXITCODE` 严格失败门禁），运行全量测试并构建 Python `sdist`/`wheel`、`Sts2Inspector`（`net9` + 独立 `win-x64`）与 `SHA256SUMS.txt`，自动创建带维护者核对清单的 Draft Release（含从 [`CHANGELOG.md`](./CHANGELOG.md) 提取的发布说明）。因 `Sts2McpBridge.dll` 需针对本地 `sts2.dll` 编译，维护者通过 `scripts/package_release.py` 打包上传 `Sts2McpBridge-v<ver>.zip`，并通过 `scripts/package_workshop.py` 生成符合 Mega Crit 规范的 Steam 创意工坊上传包。
+- **公共仓脱敏门禁（`AGENTS.md` + `scripts/check_sanitization.py`）**：禁止提交硬编码本机路径、用户名、Steam64 ID、密钥、个人 Mod 引用或生成产物（`.png`/`.log`/`.dll`/`.exe`/`.pck`/`.zip`/`.whl`/`.pdb`/`settings.save*`/`reports/`/`screenshots/`），并强制 7 处跨组件版本号完全对齐。
+
+---
+
 ## 常见问题排查
 
 <details>
@@ -497,7 +551,7 @@ sts2_mcp/
 <details>
 <summary><b>2. 游戏已启动但连不上 <code>http://127.0.0.1:15526</code></b></summary>
 
-1. 确认已执行 `dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true`，且 `<STS2_GAME_DIR>\mods\Sts2McpBridge\` 下存在 `Sts2McpBridge.dll` 和 `Sts2McpBridge.json`。
+1. 确认已通过 Steam 创意工坊订阅 **STS2 MCP Bridge**，或已运行 `.\server\.venv\Scripts\sts2-mcp.exe setup --build` 将 `Sts2McpBridge.dll` 与 `Sts2McpBridge.json` 部署到 `<STS2_GAME_DIR>\mods\Sts2McpBridge\`。若同时存在创意工坊版与本地副本，请运行 `sts2-mcp doctor` 并按提示移除其一以免加载冲突。
 2. 确认 `settings.save` 中 `mod_settings.mods_enabled` 为 `true` 且 `Sts2McpBridge` 未被禁用（可调用 `sts2_process(operation="ensure_mod_enabled", mod_id="Sts2McpBridge")` 自动备份并启用）。
 3. 若端口 `15526` 被其他程序占用或需双开联机测试，设置 `STS2_MCP_PORT` 或在 `sts2_process(operation="launch", bridge_port=15527)` 中指定独立端口。
 
@@ -530,7 +584,7 @@ sts2_mcp/
 
 ### 延伸文档
 - **[README_EN.md](./README_EN.md)** — English Documentation
-- **[CHANGELOG.md](./CHANGELOG.md)** — 版本变更日志（`v0.2.0` → `v0.4.0`）
+- **[CHANGELOG.md](./CHANGELOG.md)** — 版本变更日志（`v0.2.0` → `v0.4.1`）
 - **[docs/protocol.md](./docs/protocol.md)** — Bridge ↔ Server HTTP JSON 协议规范（`v1.3`，18 条路由与 Co-op 扩展）
 - **[docs/sts2-api-notes.md](./docs/sts2-api-notes.md)** — Slay the Spire 2 `v0.111.1` 已验证的 `sts2.dll` API 与 Co-op/ENet 内部机制笔记
 - **[docs/mcp-design-benchmark.md](./docs/mcp-design-benchmark.md)** — 13 款业界标杆 MCP 设计横评与架构设计记录
@@ -540,16 +594,18 @@ sts2_mcp/
 ### 开发验证命令（仓库根目录 / Windows PowerShell 5.1）
 
 ```powershell
-# 1. 构建 C# Bridge 与离线分析工具
+# 1. 构建 C# Bridge 与离线分析工具，并运行 C# xUnit 单元测试（13 项）
 dotnet build .\bridge\Sts2McpBridge.csproj -c Release
 dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
+dotnet test .\tools\Sts2Inspector.Tests\Sts2Inspector.Tests.csproj -c Release
 
-# 2. 运行 Python 单元与 stdio 集成测试（68 项）
+# 2. 运行 Python 单元与 stdio 集成测试（83 项）
 .\server\.venv\Scripts\pytest.exe .\server\tests -v
 
-# 3. 检查全部脚本语法 & 脱敏/版本同步门禁
+# 3. 检查全部脚本语法、脱敏/版本同步门禁与 Steam 创意工坊合规审计
 .\server\.venv\Scripts\python.exe -W error -m py_compile (Get-ChildItem .\scripts\*.py | ForEach-Object FullName)
 .\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py
+.\server\.venv\Scripts\python.exe .\scripts\package_workshop.py --dry-run --skip-build --json
 ```
 
 ---

@@ -12,7 +12,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/Slay_the_Spire_2-v0.111.1-c84b31?style=flat-square" alt="Slay the Spire 2 v0.111.1" />
-  <img src="https://img.shields.io/badge/Version-v0.4.0-2563eb?style=flat-square" alt="Version v0.4.0" />
+  <img src="https://img.shields.io/badge/Version-v0.4.1-2563eb?style=flat-square" alt="Version v0.4.1" />
   <img src="https://img.shields.io/badge/MCP_SDK-v2_(stdio_%7C_HTTP)-7c3aed?style=flat-square" alt="MCP SDK v2" />
   <img src="https://img.shields.io/badge/Protocol-v1.3_(18_Routes)-0891b2?style=flat-square" alt="HTTP Protocol v1.3" />
   <img src="https://img.shields.io/badge/.NET-9.0-512bd4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 9" />
@@ -63,13 +63,13 @@
    Discover interactive nodes via `clickable_only=True` and click/focus/type on arbitrary custom Mod UI using short `ref` handles (`n0`/`n1`); capture off-screen `sts2_screenshot(annotate_clickable=True)` overlays; pause and step 1–120 frames with `pause_tree` / `step_frames` to inspect Spine animations and VFX; monitor FPS, draw calls, VRAM, orphan nodes, and .NET GC deltas via `/perf`.
 4. **Local ENet Co-op Dual-Instance Automation (Protocol v1.3)**
    Drive two local Slay the Spire 2 instances on isolated bridge ports (`15526` / `15527`) through `coop_host`, `coop_join`, `coop_ready`, `coop_set_character`, `coop_disconnect`, shared map voting (`map_votes`), `end_turn` waiting (`waiting_for_teammates_end_turn`), and `undo_end_turn` — verified end-to-end by `scripts/coop_dual_test.py`.
-5. **Cohesive MCP SDK v2 Architecture, Benchmarking & CI Guardrails**
-   Avoids schema bloat by keeping the entire surface area to **13 Tools / 8 Resources / 4 Prompts** with MCP v2 `ToolAnnotations` (7 read-only tools safe for auto-approval), `structuredContent`, `Context` progress streaming, `stdio` & `streamable-http` transports, `sts2-mcp setup` / `doctor` / `init-config`, multi-seed benchmarking (`scripts/run_benchmark.py`), and automated public-repo sanitization CI (`scripts/check_sanitization.py`).
+5. **Cohesive MCP SDK v2 Architecture, Steam Workshop Compliance & CI Guardrails**
+   Avoids schema bloat by keeping the entire surface area to **13 Tools / 8 Resources / 4 Prompts** with MCP v2 `ToolAnnotations` (7 read-only tools safe for auto-approval), `structuredContent`, `Context` progress streaming, and `stdio` / `streamable-http` transports. `Sts2McpBridge` passes Mega Crit Steam Workshop compliance (pure C# DLL, zero external processes, zero P/Invoke), paired with `sts2-mcp setup` (local build or SHA-256-verified prebuilt install), 8-point `sts2-mcp doctor`, `sts2-mcp init-config`, [`scripts/package_workshop.py`](./scripts/package_workshop.py), multi-seed benchmarking (`scripts/run_benchmark.py`), and public-repo sanitization CI (`scripts/check_sanitization.py`).
 
 > [!IMPORTANT]
 > **Safety, Security & Save-Slot Isolation Guarantees**
 > - **Never touches real player saves**: `start_run` and `coop_host`/`coop_join` default to `should_save: false`; checkpoints are stored in `STS2_MCP_SNAPSHOT_DIR` and restored without touching save slots; `abandon_run` on the main menu refuses to delete real saves unless `delete_save: true` is explicitly passed.
-> - **Loopback-only HTTP + CSRF protection**: `Sts2McpBridge` binds strictly to loopback addresses (default `127.0.0.1:15526`), rejects browser cross-origin (`Origin`) requests, and enforces method/property allow/denylists on `POST /scene/action`.
+> - **Loopback-only HTTP + CSRF protection**: `Sts2McpBridge` binds strictly to loopback addresses (default `127.0.0.1:15526`), rejects browser cross-origin (`Origin` / `Sec-Fetch-Site`) requests, blocks leading-`_` Godot lifecycle overrides and dangerous methods on `POST /scene/action`, and confines `POST /screenshot` to `.png` files within allowed output directories.
 > - **Safe config backups & clean stdio**: Every modification to `settings.save` creates a timestamped backup and preserves existing mod sources (e.g., `steam_workshop`). All Python server logs write strictly to `stderr`; `stdout` carries only MCP JSON-RPC frames.
 
 ---
@@ -80,54 +80,82 @@
 
 | Dependency | Requirement | Notes |
 | --- | --- | --- |
+| **Operating System** | **Windows x64** | Required to run `SlayTheSpire2.exe` and `Sts2McpBridge` (offline `Sts2Inspector` and Python tests also run on Linux CI) |
 | **Slay the Spire 2** | Steam version (verified `v0.111.1` / Godot 4.5.1 Mono) | Auto-discovered via Steam registry & `libraryfolders.vdf`, or set `STS2_GAME_DIR` |
-| **.NET SDK** | `.NET 9.0+` | Required to build `Sts2McpBridge` and `Sts2Inspector` from source |
 | **Python** | `3.10+` (recommended `3.12`) | Runs the FastMCP server, CLI tools, and automation scripts |
+| **.NET SDK** | `.NET 9.0+` (**Option B only**) | Required only to build `Sts2McpBridge`, `Sts2Inspector`, or custom mods from source; not needed with Steam Workshop or prebuilt Releases |
 
 Run all commands below from the **repository root** (`<PATH_TO_REPO>`):
 
-### Step 1: Create Virtual Environment & Install `sts2-mcp`
+### Option A — Quick Install (No .NET SDK Needed)
 
-```powershell
-python -m venv .\server\.venv
-.\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev]"
-```
+1. **Install the In-Game Bridge Mod**: Subscribe to **STS2 MCP Bridge** on Steam Workshop and enable mods in-game *(or install a published Release via `sts2-mcp setup --release-tag v0.4.1` once published, with automatic SHA-256 verification)*.
+2. **Create a Python Virtual Environment & Install `sts2-mcp`**:
+   ```powershell
+   python -m venv .\server\.venv
+   .\server\.venv\Scripts\python.exe -m pip install -e ".\server"
+   # Optional: include pytest and YAML scenario support (`pyyaml`):
+   # .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev,yaml]"
 
-### Step 2: Build & Deploy `Sts2McpBridge` and `Sts2Inspector`
+   # Optional: if not using Steam Workshop, install from a published Release tag once available:
+   # .\server\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.1
+   ```
+3. **Generate Client Config & Run Preflight Diagnostics**:
+   ```powershell
+   # Supported clients: claude-desktop | claude-code | cursor | vscode | antigravity
+   .\server\.venv\Scripts\sts2-mcp.exe init-config --client claude-desktop
 
-Use the one-command `setup` helper (builds & deploys `Sts2McpBridge` to `<STS2_GAME_DIR>\mods\Sts2McpBridge\` and safely enables it in `settings.save` with automatic backup):
+   # Run 8-point read-only environment preflight
+   .\server\.venv\Scripts\sts2-mcp.exe doctor
+   ```
 
-```powershell
-# Automated setup (build bridge from source + enable in settings.save)
-.\server\.venv\Scripts\sts2-mcp.exe setup --build
-# Or install from a prebuilt bridge zip / GitHub Release tag:
-# .\server\.venv\Scripts\sts2-mcp.exe setup --from-zip ".\dist\release\Sts2McpBridge-v0.4.0.zip"
-# .\server\.venv\Scripts\sts2-mcp.exe setup --release-tag v0.4.0
+### Option B — From Source (Mod Developers / Contributors)
 
-# Build the offline .dll / .pck analysis CLI (Sts2Inspector)
-dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
-```
+1. **Create a Python Virtual Environment & Install Dev Dependencies**:
+   ```powershell
+   python -m venv .\server\.venv
+   .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev]"
+   # For YAML scenario suites (`pyyaml`), install:
+   # .\server\.venv\Scripts\python.exe -m pip install -e ".\server[dev,yaml]"
+   ```
+2. **Build & Deploy `Sts2McpBridge` + Enable `settings.save` and Build `Sts2Inspector`**:
+   ```powershell
+   # Builds & deploys Sts2McpBridge to <STS2_GAME_DIR>\mods\Sts2McpBridge\ and safely enables
+   # settings.save (with timestamped backup) in one command (supports --dry-run):
+   .\server\.venv\Scripts\sts2-mcp.exe setup --build
+
+   # Build the offline .dll / .pck analysis CLI (Sts2Inspector)
+   dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
+   ```
+3. **Run Read-Only Preflight Diagnostics (`doctor`)**:
+   ```powershell
+   .\server\.venv\Scripts\sts2-mcp.exe doctor
+   # Machine-readable JSON output:
+   .\server\.venv\Scripts\sts2-mcp.exe doctor --json
+   ```
 
 <details>
-<summary><b>Or build and deploy the bridge manually with <code>dotnet build</code></b></summary>
+<summary><b>Advanced: Custom Game Directory, Manual <code>dotnet build</code>, or Local Zip Install</b></summary>
 
 ```powershell
-dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true
 # If your game lives outside standard Steam libraries:
-# dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true -p:Sts2GameDir="<STS2_GAME_DIR>"
+dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true -p:Sts2GameDir="<STS2_GAME_DIR>"
+
+# Install from a locally downloaded bridge zip (supports --sha256 checksum verification):
+.\server\.venv\Scripts\sts2-mcp.exe setup --from-zip "<PATH_TO_BRIDGE_ZIP>" --sha256 "<EXPECTED_SHA256>"
 ```
 
 </details>
 
-### Step 3: Run Read-Only Preflight Diagnostics (`doctor`)
-
-```powershell
-.\server\.venv\Scripts\sts2-mcp.exe doctor
-# Machine-readable JSON output:
-.\server\.venv\Scripts\sts2-mcp.exe doctor --json
-```
-
-`doctor` verifies Python & MCP SDK, .NET 9 SDK, Slay the Spire 2 directory (`sts2.dll` / `.pck`), `Sts2McpBridge` deployment & version sync, `Sts2Inspector`, `settings.save` mod flags, and localhost Bridge reachability.
+`doctor` runs **8 read-only preflight checks**:
+1. **Python & MCP SDK** (`python_env`: `mcp`, `httpx`, `pydantic`)
+2. **.NET 9 SDK** (`dotnet_sdk`)
+3. **Slay the Spire 2 installation** (`game_dir`: `SlayTheSpire2.exe`, `sts2.dll`, `SlayTheSpire2.pck`)
+4. **`Sts2McpBridge` deployment & version sync** (`bridge_mod`: supports both **Steam Workshop** and local `mods/` directory, and detects **Workshop + local dual-install conflicts** with remediation)
+5. **Offline `Sts2Inspector` CLI** (`inspector_exe`)
+6. **`settings.save` mod flags** (`settings_save`: `mods_enabled` & `Sts2McpBridge`)
+7. **Steam client session** (`steam_client`: checks active signed-in Steam session on Windows)
+8. **Localhost Bridge HTTP endpoint** (`bridge_http`: probes `/health` directly, bypassing system proxies)
 
 > [!TIP]
 > Seeing `WARN` for `bridge_http` before launching the game is completely normal. Once connected to an MCP client, the AI can call `sts2_process(operation="launch")` to launch the game windowed, skip intro logos, and inject `SteamAppId=2868840` automatically.
@@ -195,7 +223,10 @@ dotnet build .\bridge\Sts2McpBridge.csproj -c Release -p:DeployToGame=true
 </details>
 
 <details>
-<summary><b>Streamable HTTP Mode (remote or multi-client)</b></summary>
+<summary><b>Streamable HTTP Mode (local / trusted LAN multi-client)</b></summary>
+
+> [!WARNING]
+> **Security Note**: `streamable-http` mode is **unauthenticated**. Bind strictly to `127.0.0.1` (default) or a trusted local network only — **never expose it to the public internet** or untrusted networks.
 
 Start a persistent HTTP MCP server:
 
@@ -238,13 +269,13 @@ Once connected, paste any of these prompts directly into your AI assistant:
 flowchart TB
     Client["AI / MCP Clients & Automation Scripts<br/>(Claude Desktop / Claude Code / Cursor / VS Code / Antigravity / scripts/)"]
 
-    subgraph ServerLayer["Python FastMCP Server (server/, v0.4.0, MCP SDK v2)"]
+    subgraph ServerLayer["Python FastMCP Server (server/, v0.4.1, MCP SDK v2)"]
         MCP["sts2-mcp CLI & Server<br/>13 Tools · 8 Resources · 4 Prompts<br/>compact / diff / scenario_runner / setup / doctor / init-config"]
         Proc["Process & Config Manager<br/>SteamAppId injection · multi-instance ports · settings.save auto-backup"]
     end
 
     subgraph OfflineLayer["Offline Analysis Engine (No Game Process Required)"]
-        Inspector["Sts2Inspector (.NET 9, v0.4.0)<br/>sts2.dll decompile / callgraph / api-check / diff<br/>Pure C# Godot 4 .pck reader & pck-audit"]
+        Inspector["Sts2Inspector (.NET 9, v0.4.1)<br/>sts2.dll decompile / callgraph / api-check / diff<br/>Pure C# Godot 4 .pck reader & pck-audit"]
         OfflineFiles["sts2.dll · SlayTheSpire2.pck · Mod DLL/PCK · godot.log"]
     end
 
@@ -268,10 +299,10 @@ flowchart TB
 
 ```text
 sts2_mcp/
-├── .github/workflows/             # CI (Python 3.10/3.12 + .NET 9 Inspector) & tag-driven Release workflows
-├── bridge/                        # In-game C# (.NET 9) HTTP Bridge Mod (v0.4.0, Protocol v1.3)
+├── .github/workflows/             # CI (Python 3.10/3.12 + .NET 9 Inspector/xUnit) & tag-driven Release workflows
+├── bridge/                        # In-game C# (.NET 9) HTTP Bridge Mod (v0.4.1, Protocol v1.3)
 │   ├── Sts2McpBridge.csproj       # Auto-discovers sts2.dll / GodotSharp.dll / 0Harmony.dll
-│   ├── Sts2McpBridge.json         # Pure DLL mod manifest (affects_gameplay: false)
+│   ├── Sts2McpBridge.json         # Pure DLL mod manifest (has_dll: true, has_pck: false, affects_gameplay: false)
 │   ├── ModEntry.cs                # [ModInitializer] entry, 18 HTTP routes, mutation lock
 │   ├── HttpBridgeServer.cs        # Loopback HttpListener, Origin/CSRF guard, standard JSON envelope
 │   ├── MainThreadDispatcher.cs    # Safe Godot main-thread CallDeferred marshaller
@@ -281,24 +312,28 @@ sts2_mcp/
 │   ├── ActionExecutor.cs          # 18 native actions (incl. undo_end_turn, vote_next_act, map voting, wait_for)
 │   ├── EventRecorder.cs           # Thread-safe ring buffer (17 CombatHistory + lifecycle + MapPointHistory)
 │   ├── PerfMonitor.cs             # Godot Performance.GetMonitor + .NET GC + orphan-node deltas
-│   ├── SnapshotManager.cs         # Isolated run checkpoint save/load/list/delete
-│   ├── ModDiagnostics.cs          # GET /mod/diagnose: loaded mods, 3-layer loc, Harmony conflicts
+│   ├── SnapshotManager.cs         # Isolated singleplayer run checkpoint save/load/list/delete (preserves preFinishedRoom)
+│   ├── ModDiagnostics.cs          # GET /mod/diagnose: loaded mods, 3-layer loc, Harmony conflicts & reflection audit
+│   ├── ReflectionAudit.cs         # Runtime self-check for 55 private sts2.dll reflection bindings (bridge_reflection_audit)
 │   ├── DevConsoleBridge.cs        # Native DevConsole + 24 helpers (incl. pause_tree, step_frames, coop_*)
 │   ├── CatalogReader.cs           # Runtime ModelDb.All entity discovery (vanilla + all mods)
 │   ├── SceneInspector.cs          # Short ref discovery, POST /scene/action, Spine, cropped/annotated shots
 │   ├── LogBuffer.cs               # Thread-safe in-memory log & exception ring buffer
 │   ├── BridgeConfig.cs            # Environment variables & loopback validation
 │   ├── BridgeException.cs         # Canonical HTTP status & protocol error codes
-│   ├── GameHelpers.cs             # ModelDb resolution & BBCode sanitization
+│   ├── GameHelpers.cs             # ModelDb resolution, stable card_0x<hex> IDs & BBCode sanitization
 │   └── ProtocolModels.cs          # Protocol v1.3 request/response DTOs
-├── server/                        # Python FastMCP Server (v0.4.0, mcp >= 2.0)
-│   ├── pyproject.toml             # Package metadata & `sts2-mcp` console entry point
+├── server/                        # Python FastMCP Server (v0.4.1, mcp >= 2.0)
+│   ├── pyproject.toml             # Package metadata, optional [dev,yaml] extras & `sts2-mcp` entry point
 │   ├── src/sts2_mcp/              # server / bridge_client / state_formatter / scenario_runner / doctor / code_inspector / process_manager / config / models / cli
-│   └── tests/                     # Pytest unit, stdio, compact/diff, scenario_runner, doctor & inspector tests
-├── tools/Sts2Inspector/           # Pure .NET 9 offline CLI (v0.4.0): decompile, callgraph, api-check, diff, Godot 4 .pck & pck-audit
+│   └── tests/                     # 83 pytest unit, stdio, compact/diff, scenario_runner, setup/doctor & inspector tests
+├── tools/
+│   ├── Sts2Inspector/             # Pure .NET 9 offline CLI (v0.4.1): decompile, callgraph, api-check, diff, Godot 4 .pck & pck-audit
+│   └── Sts2Inspector.Tests/       # Standalone .NET 9 xUnit suite (13 tests, zero game-file dependency)
 ├── examples/scenarios/            # Declarative vanilla scenario test suites (Ironclad & Defect)
-├── scripts/                       # Standalone verification, Mod QA, benchmark, Co-op, sanitization & packaging scripts
-│   ├── check_sanitization.py      # Public-repo sanitization & 7-file version synchronization verifier
+├── scripts/                       # Standalone verification, Mod QA, benchmark, Co-op, Workshop, sanitization & packaging scripts
+│   ├── check_sanitization.py      # Public-repo sanitization, binary guard & 7-file version-sync verifier
+│   ├── package_workshop.py        # Steam Workshop pure-DLL stager & 3-rule Mega Crit compliance auditor
 │   ├── package_release.py         # Local ZIP packager for Sts2McpBridge + Sts2Inspector + SHA256SUMS.txt
 │   ├── run_benchmark.py           # Pluggable-policy multi-seed benchmark harness (heuristic/random/llm/plugin)
 │   ├── mod_scenario_runner.py     # Standalone declarative JSON/YAML scenario CLI runner
@@ -306,9 +341,9 @@ sts2_mcp/
 │   ├── mod_card_tester.py         # Full character/mod card play regression + api-check + leak report
 │   ├── auto_play_bot.py           # Zero-LLM deterministic heuristic Spire-climbing bot
 │   ├── live_smoke_test.py         # Quick live MCP stdio smoke check
-│   └── live_full_suite.py         # Comprehensive live end-to-end integration test suite
+│   └── live_full_suite.py         # Comprehensive live end-to-end integration test suite (v0.4.1 / Protocol v1.3)
 ├── docs/                          # Protocol v1.3 spec, STS2 v0.111.1 API notes, MCP design benchmark ADR
-├── CHANGELOG.md                   # Keep a Changelog history (v0.4.0, v0.3.0, v0.2.0)
+├── CHANGELOG.md                   # Keep a Changelog history (v0.4.1, v0.4.0, v0.3.0, v0.2.0)
 ├── AGENTS.md                      # Contributor, protocol-sync, and public-repo sanitization rules
 └── LICENSE                        # MIT License
 ```
@@ -395,7 +430,7 @@ sts2_mcp/
 | `STS2_BRIDGE_PROJECT` | Server | `<repo>\bridge\Sts2McpBridge.csproj` | Override Bridge `.csproj` path |
 | `STS2_INSPECTOR_EXE` | Server | `<repo>\tools\Sts2Inspector\bin\Release\net9.0\Sts2Inspector.exe` | Override `Sts2Inspector` executable path |
 | `STS2_MCP_HTTP_TIMEOUT_S` | Server | `15.0` | Server-to-Bridge HTTP timeout (seconds) |
-| `STS2_MCP_SERVER_HOST` | Server CLI | `127.0.0.1` | Default `streamable-http` / `sse` bind host |
+| `STS2_MCP_SERVER_HOST` | Server CLI | `127.0.0.1` | Default `streamable-http` / `sse` bind host (unauthenticated — loopback or trusted LAN only) |
 | `STS2_MCP_SERVER_PORT` | Server CLI | `8000` | Default `streamable-http` / `sse` bind port |
 | `STS2_MCP_LOG_LEVEL` | Server CLI | `WARNING` | `stderr` verbosity (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`) |
 | `STS2_BENCH_LLM_URL` | `run_benchmark.py` | *(unset)* | OpenAI-compatible `/chat/completions` URL for `--policy llm` |
@@ -412,8 +447,10 @@ Run full test suites, declarative mod scenarios, multi-seed policy benchmarks, d
 
 | Tool / Script | Purpose | Requires Game? | Quick Command |
 | --- | --- | :---: | --- |
-| **Python Unit & Stdio Tests** | Pytest suite covering protocol, compact/diff, scenario runner, doctor/setup & inspector | No | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
-| [`scripts/check_sanitization.py`](./scripts/check_sanitization.py) | Public-repo sanitization (`AGENTS.md`) & 7-file version-sync checker | No | `.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py` |
+| **Python Unit & Stdio Tests** | **83** pytest tests covering protocol, compact/diff, scenario runner, Workshop detection, doctor/setup & inspector | No | `.\server\.venv\Scripts\pytest.exe .\server\tests -v` |
+| **C# `Sts2Inspector.Tests`** | **13** standalone `.NET 9` xUnit tests (zero game-file dependency: `PckReader`, `PckAuditor`, `AssemblyDiffer`, `ApiChecker`) | No | `dotnet test .\tools\Sts2Inspector.Tests\Sts2Inspector.Tests.csproj -c Release` |
+| [`scripts/check_sanitization.py`](./scripts/check_sanitization.py) | Public-repo sanitization (`AGENTS.md`), binary guard & 7-file version-sync checker | No | `.\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py` |
+| [`scripts/package_workshop.py`](./scripts/package_workshop.py) | Steam Workshop pure-DLL stager + 3-rule Mega Crit compliance audit (zero `Process`/P/Invoke) | Build only | `.\server\.venv\Scripts\python.exe .\scripts\package_workshop.py --dry-run --json` |
 | [`scripts/package_release.py`](./scripts/package_release.py) | Local ZIP packager for `Sts2McpBridge`, `Sts2Inspector`, and `SHA256SUMS.txt` | Build only | `.\server\.venv\Scripts\python.exe .\scripts\package_release.py` |
 | [`scripts/mod_scenario_runner.py`](./scripts/mod_scenario_runner.py) | Declarative JSON/YAML card & mod behavior scenario CLI runner | Yes | `.\server\.venv\Scripts\python.exe .\scripts\mod_scenario_runner.py .\examples\scenarios\vanilla_ironclad_basics.json --timescale 4.0 --launch --stop-on-exit` |
 | [`scripts/run_benchmark.py`](./scripts/run_benchmark.py) | Pluggable-policy multi-seed Spire-climbing benchmark + JSON/compact/diff token savings | Yes | `.\server\.venv\Scripts\python.exe .\scripts\run_benchmark.py --policy heuristic --characters IRONCLAD --seeds BENCH01,BENCH02 --max-floors 17 --use-compact --use-diff --launch --stop-on-exit` |
@@ -484,13 +521,13 @@ $env:STS2_BENCH_LLM_MODEL = "qwen2.5:14b"
 
 ---
 
-## CI, Releases & Sanitization Guarantees
+## CI, Releases, Steam Workshop & Sanitization Guarantees
 
 - **Continuous Integration ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml))**: Runs on every push to `main` and every pull request across `ubuntu-latest` and `windows-latest`:
-  - Python `3.10` & `3.12`: installs `./server[dev]`, runs `pytest server/tests -v`, syntax-checks every `scripts/*.py` with `python -W error -m py_compile`, and enforces `scripts/check_sanitization.py`.
-  - `.NET 9`: builds `Sts2Inspector` in `Release` and smoke-tests `Sts2Inspector --help`.
-- **Automated Releases ([`.github/workflows/release.yml`](./.github/workflows/release.yml))**: Triggered on `v*` tags to build Python `sdist`/`wheel`, `Sts2Inspector` (`net9` + self-contained `win-x64`), `SHA256SUMS.txt`, and publish GitHub Releases with notes extracted from [`CHANGELOG.md`](./CHANGELOG.md). Because `Sts2McpBridge.dll` compiles against the proprietary local `sts2.dll`, maintainers package and upload `Sts2McpBridge-v<ver>.zip` locally via `scripts/package_release.py`.
-- **Public-Repo Sanitization (`AGENTS.md` + `scripts/check_sanitization.py`)**: Guarantees zero hardcoded personal/local paths, usernames, Steam64 IDs, private keys, personal mod references, or generated artifacts (`.png`, `.log`, `settings.save*`, `reports/`, `screenshots/`) and enforces exact version parity across all 7 component/protocol files.
+  - Python `3.10` & `3.12`: installs `./server[dev]`, runs all **83** `pytest server/tests -v` tests, syntax-checks every `scripts/*.py` with `python -W error -m py_compile`, and enforces `scripts/check_sanitization.py`.
+  - `.NET 9`: builds `Sts2Inspector` in `Release`, runs all **13** `dotnet test ./tools/Sts2Inspector.Tests/Sts2Inspector.Tests.csproj -c Release` unit tests (zero game-file dependency), and smoke-tests `Sts2Inspector --help`.
+- **Automated Releases ([`.github/workflows/release.yml`](./.github/workflows/release.yml))**: Triggered on `v*` tags with strict `$LASTEXITCODE` checks and a Tag-vs-Repo version consistency gate; runs full test suites, builds Python `sdist`/`wheel`, `Sts2Inspector` (`net9` + self-contained `win-x64`), and version-scoped `SHA256SUMS.txt`, and creates a Draft GitHub Release with notes extracted from [`CHANGELOG.md`](./CHANGELOG.md). Because `Sts2McpBridge.dll` compiles against the proprietary local `sts2.dll`, maintainers package `Sts2McpBridge-v<ver>.zip` locally via `scripts/package_release.py` and stage compliant Steam Workshop packages via `scripts/package_workshop.py`.
+- **Public-Repo Sanitization (`AGENTS.md` + `scripts/check_sanitization.py`)**: Guarantees zero hardcoded personal/local paths, usernames, Steam64 IDs, private keys, personal mod references, or generated artifacts (`.png`, `.log`, `.dll`, `.exe`, `.pck`, `.zip`, `.whl`, `.pdb`, `settings.save*`, `reports/`, `screenshots/`) and enforces exact version parity across all 7 component/protocol files.
 
 ---
 
@@ -506,7 +543,7 @@ Run `.\server\.venv\Scripts\sts2-mcp.exe doctor` to inspect auto-discovery. For 
 <details>
 <summary><b>2. Game is running, but <code>http://127.0.0.1:15526</code> is unreachable</b></summary>
 
-1. Verify `<STS2_GAME_DIR>\mods\Sts2McpBridge\` contains both `Sts2McpBridge.dll` and `Sts2McpBridge.json` (or run `sts2-mcp setup --build`).
+1. Verify you subscribed to **STS2 MCP Bridge** on Steam Workshop or ran `sts2-mcp setup --build` so `<STS2_GAME_DIR>\mods\Sts2McpBridge\` contains both `Sts2McpBridge.dll` and `Sts2McpBridge.json`. If both Workshop and local copies exist, run `sts2-mcp doctor` and remove one to avoid a duplicate mod conflict.
 2. Confirm `mod_settings.mods_enabled` is `true` and `Sts2McpBridge` is enabled in `settings.save`.
 3. If port `15526` is in use (or when running dual-instance Co-op), override `STS2_MCP_PORT` or pass `bridge_port=15527` to `sts2_process(operation="launch")`.
 
@@ -537,7 +574,7 @@ Use offline diagnostics immediately: call `sts2_logs(source="godot_file", errors
 
 ## Documentation & Verification Commands
 
-- **[CHANGELOG.md](./CHANGELOG.md)** — Full version history (`v0.4.0`, `v0.3.0`, `v0.2.0`)
+- **[CHANGELOG.md](./CHANGELOG.md)** — Full version history (`v0.4.1`, `v0.4.0`, `v0.3.0`, `v0.2.0`)
 - **[docs/protocol.md](./docs/protocol.md)** — Bridge ↔ Server HTTP JSON protocol specification (`v1.3`, 18 routes)
 - **[docs/sts2-api-notes.md](./docs/sts2-api-notes.md)** — Verified Slay the Spire 2 `v0.111.1` `sts2.dll` API reference
 - **[docs/mcp-design-benchmark.md](./docs/mcp-design-benchmark.md)** — Benchmark of 13 reference MCP servers & architecture ADR
@@ -548,9 +585,11 @@ Use offline diagnostics immediately: call `sts2_logs(source="godot_file", errors
 # Verification commands (repository root, Windows PowerShell 5.1)
 dotnet build .\bridge\Sts2McpBridge.csproj -c Release
 dotnet build .\tools\Sts2Inspector\Sts2Inspector.csproj -c Release
+dotnet test .\tools\Sts2Inspector.Tests\Sts2Inspector.Tests.csproj -c Release
 .\server\.venv\Scripts\pytest.exe .\server\tests -v
 .\server\.venv\Scripts\python.exe -W error -m py_compile (Get-ChildItem .\scripts\*.py | ForEach-Object FullName)
 .\server\.venv\Scripts\python.exe .\scripts\check_sanitization.py
+.\server\.venv\Scripts\python.exe .\scripts\package_workshop.py --dry-run --skip-build --json
 ```
 
 ---

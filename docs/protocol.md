@@ -126,12 +126,12 @@ Canonical values returned by `/health`, `/state`, and `/screenshot`:
 ## 4. Endpoints
 
 ### 4.1 `GET /health`
-Fast liveness & readiness check.
+Fast liveness & readiness check. Exempt from the bridge's HTTP concurrency gate so it remains responsive under load.
 
 **Response `data`:**
 ```json
 {
-  "bridge_version": "0.4.0",
+  "bridge_version": "0.4.1",
   "protocol_version": "1.3",
   "game_version": "v0.111.1",
   "pid": 12345,
@@ -315,7 +315,7 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
     "hand": [
       {
         "index": 0,
-        "instance_id": "card_0",
+        "instance_id": "card_0x1a2b3c4d",
         "id": "CARD.STRIKE_IRONCLAD",
         "name": "Strike",
         "type": "attack",
@@ -388,6 +388,7 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
 - `combat.player.orbs`: populated as `{ "capacity": int, "items": [...] }` whenever `PlayerCombatState.OrbQueue` exists (even if `items` is empty when `capacity > 0`, e.g. Defect), or `null` when the character has no orb queue (`capacity == 0` and `items` empty).
 - `combat.allies`: list of non-player allied creatures/pets (e.g. Necrobinder's Osty pet). Empty `[]` when no allies are present.
 - `combat.incoming_damage`: integer sum of `damage * hits` across all living enemies with attack intents this turn (`0` if none).
+- `combat.hand[].instance_id` (and deck/pile card DTOs): stable per-object identity hash formatted as `card_0x<hex>` (`RuntimeHelpers.GetHashCode(card)`), independent of hand position so playing or reordering cards never shifts another card's `instance_id`.
 - `enchantment`: `null` or `{ "id": string, "name": string, "amount": int | null, "description": string | null }`.
 - `affliction`: `null` or `{ "id": string, "name": string, "description": string | null }`.
 
@@ -396,12 +397,14 @@ Returns a structured snapshot of the current game screen, run, combat, map, acti
 {
   "current_coord": { "col": 2, "row": 0 },
   "is_open": true,
+  "is_travel_enabled": true,
   "available_nodes": [
     { "index": 0, "col": 2, "row": 1, "type": "monster", "label": "Monster (2, 1)" }
   ],
   "nodes": null
 }
 ```
+- `map.is_travel_enabled` (`bool`): reflects whether `NMapScreen` currently allows traveling (`IsTravelEnabled || IsDebugTravelEnabled`). When `false` (for example, mid-combat or before a room finishes), `map.available_nodes` is `[]` and `map_move` legal actions are omitted.
 
 **`overlay` shape (when a choice screen, event, dialogue, rewards, shop, rest site, treasure, or card/hand selection is active):**
 ```json
@@ -520,7 +523,7 @@ Executes a single action or a sequential batch of actions on the main thread.
 | `open_map` | `{}` | Open the Act map overlay during a run. |
 | `close_map` | `{}` | Close the Act map overlay during a run. |
 | `wait_idle` | `{ "timeout_ms"?: int }` | No-op action that waits until `is_idle == true`. |
-| `wait_for` | `{ "screen"?: string, "overlay_type"?: string, "in_combat"?: bool, "round_gte"?: int, "state_version_gt"?: int, "is_idle"?: bool, "log_contains"?: string, "event_kind"?: string, "node_path"?: string, "lobby_player_count_gte"?: int, "in_run"?: bool, "all_players_ready_end_turn"?: bool, "teammate_ended_turn"?: bool, "map_votes_count_gte"?: int, "poll_interval_ms"?: int, "timeout_ms"?: int }` | Declarative predicate wait (v1.2 + v1.3 Co-op predicates). All specified conditions are AND-ed and evaluated every `poll_interval_ms` (default `50`, clamped `20..1000`) until satisfied or `timeout_ms` expires (`504 TIMEOUT` with `error.details.failed_predicates` and `error.details.last_observed`). |
+| `wait_for` | `{ "screen"?: string, "overlay_type"?: string, "in_combat"?: bool, "round_gte"?: int, "state_version_gt"?: int, "is_idle"?: bool, "log_contains"?: string, "event_kind"?: string, "node_path"?: string, "lobby_player_count_gte"?: int, "in_run"?: bool, "all_players_ready_end_turn"?: bool, "teammate_ended_turn"?: bool, "map_votes_count_gte"?: int, "fresh"?: bool, "since_seq"?: int, "poll_interval_ms"?: int, "timeout_ms"?: int }` | Declarative predicate wait (v1.2 + v1.3 Co-op predicates). All specified conditions are AND-ed and evaluated every `poll_interval_ms` (default `50`, clamped `20..1000`) until satisfied or `timeout_ms` expires (`504 TIMEOUT` with `error.details.failed_predicates` and `error.details.last_observed`). For `event_kind` and `log_contains`, setting `fresh: true` snapshots the current event/log `latest_seq` at start so only newly arriving entries match, while `since_seq` sets an explicit minimum sequence cursor (`seq > since_seq`, taking precedence over `fresh`). |
 
 **Response `data`:**
 ```json
@@ -607,7 +610,7 @@ High-level mod-testing helpers (backed by direct STS2 API or `DevConsole`).
 | `open_room` | `{ "room_type": string, "event_id"?: string }` | Enters a room type (`"shop"`, `"rest"`, `"treasure"`, `"event"`, `"boss"`, etc.). |
 | `draw_cards` | `{ "count": int }` | Draws `count` cards in combat. |
 | `heal_full` | `{}` | Restores player to full HP. |
-| `pause_tree` | `{ "paused": bool }` | Sets `SceneTree.Paused` (v1.2). Bridge remains responsive via a `ProcessMode.Always` runtime helper node. |
+| `pause_tree` | `{ "paused": bool }` | Sets `SceneTree.Paused` (v1.2). Frame ticking uses Godot's native `SceneTree.ProcessFrame` event subscription (`BridgeRuntimeNode`, rather than a custom `Node` subclass) so the bridge remains responsive while paused. Calling `pause_tree(paused: false)` bypasses the HTTP mutation gate (and clears any pending re-pause) so callers can always recover from a paused state. |
 | `step_frames` | `{ "frames"?: int }` | Unpauses `SceneTree` for `frames` (`1..120`, default `1`) `ProcessFrame` ticks, then re-pauses (v1.2) for frame-accurate VFX/Spine inspection. |
 | `coop_host` | `{ "port"?: int (33771), "max_players"?: int (4, 2..4), "character_id"?: string, "seed"?: string, "ascension"?: int (0..20), "should_save"?: bool (false) }` | Hosts a local ENet Co-op lobby via `NetHostGameService.StartENetHost` + `StartRunLobby` (v1.3; defaults `should_save: false`). |
 | `coop_join` | `{ "host"?: string ("127.0.0.1"), "port"?: int (33771), "net_id"?: ulong (1001), "character_id"?: string, "should_save"?: bool (false) }` | Joins a local ENet Co-op lobby via `ENetClientConnectionInitializer` + `JoinFlow` + `StartRunLobby` (v1.3; defaults `should_save: false`). |
@@ -796,7 +799,7 @@ Performs safe interactive UI actions or bounded method calls on a Godot node on 
 | `focus` | — | Calls `Control.GrabFocus()`. |
 | `hover` | — | Triggers hover/mouse-entered behavior on a `Control` / `NClickableControl`. |
 | `set_text` | `text: string` | Sets `LineEdit.Text` or `TextEdit.Text` and emits `text_changed`. |
-| `invoke` | `method: string`, `args?: any[]` | Invokes a safe parameterless or primitive-argument method via C# reflection / `GodotObject.Call`. Dangerous methods (`Free`, `QueueFree`, `Execute`, `ShellOpen`, `Kill`, `Delete`, `System.IO`/`System.Diagnostics.Process` helpers) are rejected with `403 FORBIDDEN`. |
+| `invoke` | `method: string`, `args?: any[]` | Invokes a safe parameterless or primitive-argument method via C# reflection / `GodotObject.Call`. All leading-`_` Godot lifecycle overrides (`_Notification`, `_ExitTree`, `_Ready`, `_Process`, etc.) and dangerous methods (`Free`, `QueueFree`, `Execute`, `ShellOpen`, `Kill`, `Delete`, `System.IO`/`System.Diagnostics.Process` helpers) are rejected with `403 FORBIDDEN`. |
 
 **Response `data`:**
 ```json
@@ -832,9 +835,9 @@ Captures the game's Godot `Viewport` directly to a PNG file on the main thread (
 **Request Fields:**
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `path` | `string \| null` | `null` | Output PNG path; auto-generated inside `STS2_MCP_SCREENSHOT_DIR` if omitted |
+| `path` | `string \| null` | `null` | Output PNG path; auto-generated inside `STS2_MCP_SCREENSHOT_DIR` if omitted. Must end in `.png` (if extensionless, `.png` is appended; non-`.png` extensions fail with `400 INVALID_ARGUMENT`). Rejects `..` traversal, NUL bytes, UNC/device paths, and Windows NTFS Alternate Data Streams (`:`); explicit absolute paths are restricted to allowed screenshot directories (`STS2_MCP_SCREENSHOT_DIR`, `<temp>`, or workspace `screenshots/`/`reports/`) and cannot write into system, game, or save directories. |
 | `viewport_path` | `string \| null` | `null` | Optional `SubViewport` node path; uses primary root `Viewport` if omitted |
-| `max_width` | `int \| null` | `null` | Optional proportional downscale width (applied after cropping/annotation) before saving/encoding |
+| `max_width` | `int \| null` | `null` | Optional proportional downscale width applied **after cropping and before drawing annotations**, so 2px bounding-box outlines render crisply at final output resolution and `annotations[].rect` coordinates match the output PNG dimensions |
 | `crop_node_path` | `string \| null` | `null` | Optional Godot `NodePath` to a `Control` node (or `Node2D` with bounds); crops screenshot to its viewport-clamped `global_rect` |
 | `crop_rect` | `object \| null` | `null` | Optional explicit `{ "x": int, "y": int, "width": int, "height": int }` pixel crop rect (mutually exclusive with `crop_node_path`) |
 | `annotate_clickable` | `bool` | `false` | Draws high-contrast 2px bounding-box outlines onto the offscreen image copy around visible clickable UI nodes and returns `annotations[]` (v1.2; never modifies live scene) |
@@ -904,8 +907,9 @@ Saves the active run state to `<snapshot_dir>/<name>.json`.
   "in_combat": false
 }
 ```
-- Returns `409 ILLEGAL_ACTION` if no run is currently in progress.
+- Returns `409 ILLEGAL_ACTION` if no run is currently in progress, or if the active run is a multiplayer run (isolated snapshots are singleplayer-only).
 - Returns `409 ALREADY_EXISTS` if `<name>.json` exists and `overwrite` is `false`.
+- Preserves `preFinishedRoom` when `RunState.CurrentRoom.IsPreFinished == true` (`RunManager.Instance.ToSave(preFinishedRoom)`), matching STS2's native save semantics so finished combat and event rooms reload accurately.
 
 #### `POST /snapshot/load`
 Reloads a previously saved snapshot cleanly in memory (with `shouldSave: false` / isolated from `SaveManager`'s real save slot).
@@ -932,7 +936,8 @@ Reloads a previously saved snapshot cleanly in memory (with `shouldSave: false` 
 }
 ```
 - Returns `404 NOT_FOUND` if the named snapshot does not exist.
-- Caveat: like STS2's own save format (`RunManager.ToSave`), saving mid-combat captures run/room state at room/encounter entry; reloading restores exact run HP, max HP, gold, deck, relics, potions, floor, seed, and re-enters the room cleanly.
+- Returns `409 ILLEGAL_ACTION` if an active multiplayer run is in progress or if the saved snapshot is a multiplayer run (singleplayer-only). Any active local Co-op lobby is disconnected cleanly before loading.
+- Caveat: like STS2's own save format (`RunManager.ToSave(preFinishedRoom)`), saving mid-combat captures run/room state at room/encounter entry (while preserving `preFinishedRoom` once a room is pre-finished); reloading restores exact run HP, max HP, gold, deck, relics, potions, floor, seed, and re-enters the room cleanly.
 
 #### `GET /snapshot/list`
 Lists all saved snapshots in `STS2_MCP_SNAPSHOT_DIR`.
@@ -980,12 +985,12 @@ Deletes a saved snapshot by name.
 ---
 
 ### 4.12 `GET /mod/diagnose` (v1.1 / v1.2 Harmony Audit)
-Audits mod load status, reported mod errors, registered entity counts, localization / SmartFormat integrity, and live Harmony patches / multi-mod conflicts (v1.2).
+Audits mod load status, reported mod errors, registered entity counts, localization / SmartFormat integrity, live Harmony patches / multi-mod conflicts (v1.2), and the bridge's private-reflection self-check (`bridge_reflection_audit`).
 
 **Query Parameters:**
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mod_id` | `string` | `""` | Optional specific mod ID (case-insensitive); if omitted, audits all loaded mods |
+| `mod_id` | `string` | `""` | Optional specific mod ID (case-insensitive); if omitted, audits only mods in `ModLoadState.Loaded` (disabled/unloaded mods are excluded so they do not falsely fail `healthy`) |
 | `include_vanilla` | `bool` | `false` | If `true` and `mod_id` is empty, also audits vanilla base-game entities |
 
 **Response `data`:**
@@ -1039,6 +1044,11 @@ Audits mod load status, reported mod errors, registered entity counts, localizat
     }
   ],
   "harmony_conflict_count": 1,
+  "bridge_reflection_audit": {
+    "ok": true,
+    "checked_count": 55,
+    "missing": []
+  },
   "issue_count": 0,
   "summary": {
     "total_mods_checked": 1,
@@ -1051,6 +1061,7 @@ Audits mod load status, reported mod errors, registered entity counts, localizat
 }
 ```
 - Canonical `issue_type` values: `"missing_key"`, `"format_error"`, `"empty_text"`, `"unresolved_placeholder"`, `"exception"`.
+- `bridge_reflection_audit` is an additive runtime self-check (`ReflectionAudit.Run()`) verifying all private `BindingFlags.NonPublic` fields, properties (including setters), and methods (including parameter counts) that `Sts2McpBridge` reflects on `sts2.dll`. Each entry in `missing[]` reports `{ "owner", "kind", "type", "member", "reason" }` (plus `expected_params` / `actual_params` for methods) to surface game-patch reflection drift immediately.
 - `healthy` is `true` when `load_error_count == 0 && localization_issue_count == 0` and (when `mod_id` is specified) the requested mod was found and loaded. Multi-mod Harmony overlaps (`harmony_conflict_count`) are surfaced as diagnostic warnings and do not fail `healthy`.
 
 ---
