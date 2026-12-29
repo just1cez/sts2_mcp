@@ -685,9 +685,19 @@ internal static class PckCommands
         return 0;
     }
 
-    private static bool LooksBinary(byte[] data)
+    internal static bool LooksBinary(byte[] data)
     {
-        int checkLen = Math.Min(data.Length, 1024);
+        // Godot 4 exported .import files often include trailing NUL byte(s); trim trailing NULs before binary check.
+        int len = data.Length;
+        while (len > 0 && data[len - 1] == 0)
+        {
+            len--;
+        }
+        if (len == 0 && data.Length > 0)
+        {
+            return true;
+        }
+        int checkLen = Math.Min(len, 1024);
         for (int i = 0; i < checkLen; i++)
         {
             if (data[i] == 0) return true;
@@ -695,13 +705,18 @@ internal static class PckCommands
         return false;
     }
 
-    private static string DecodeUtf8(byte[] data)
+    internal static string DecodeUtf8(byte[] data)
     {
+        int len = data.Length;
+        while (len > 0 && data[len - 1] == 0)
+        {
+            len--;
+        }
         int offset = 0;
-        if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+        if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
         {
             offset = 3;
         }
-        return Encoding.UTF8.GetString(data, offset, data.Length - offset);
+        return Encoding.UTF8.GetString(data, offset, len - offset);
     }
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text.Encodings.Web;
@@ -236,20 +237,30 @@ internal static class ApiChecker
 
         // Build lookup map of all TypeDefinitions in sts2.dll by reflection name
         var gameTypes = new Dictionary<string, ITypeDefinition>(StringComparer.Ordinal);
+        var gameNamespaces = new HashSet<string>(StringComparer.Ordinal);
         foreach (var td in gameDecompiler.TypeSystem.MainModule.TypeDefinitions)
         {
             gameTypes[td.ReflectionName] = td;
+            if (!string.IsNullOrEmpty(td.Namespace))
+            {
+                gameNamespaces.Add(td.Namespace);
+            }
         }
 
         var missingTypes = new List<object>();
         var missingTypeSet = new HashSet<string>(StringComparer.Ordinal);
         var missingMembers = new List<object>();
+        var brokenOverrides = new List<object>();
         var brokenHarmonyPatches = new List<object>();
 
         int checkedRefsCount = 0;
+        int checkedOverridesCount = 0;
         int checkedHarmonyPatchesCount = 0;
 
-        // 1. Scan TypeRef and MemberRef tables in mod.dll targeting gameAsmName
+        // 1. Scan TypeRef, MemberRef, and subclass override/abstract contracts in mod.dll targeting gameAsmName
+        var modDecompiler = CreateDecompiler(modDllPath, Path.GetDirectoryName(sts2DllPath));
+        bool ignoresAccessChecks = HasIgnoresAccessChecksTo(modDecompiler.TypeSystem.MainModule, gameAsmName);
+
         using (var fs = File.OpenRead(modDllPath))
         using (var pe = new PEReader(fs))
         {
@@ -319,7 +330,7 @@ internal static class ApiChecker
                 if (kind == MemberReferenceKind.Field)
                 {
                     string fieldType = mr.DecodeFieldSignature(sigProvider, genericContext: null);
-                    var (found, reason) = VerifyFieldInHierarchy(gameType, memberName, fieldType);
+                    var (found, reason) = VerifyFieldInHierarchy(gameType, memberName, fieldType, ignoresAccessChecks);
                     if (!found)
                     {
                         string key = $"F:{parentTypeName}::{fieldType} {memberName}";
@@ -346,7 +357,8 @@ internal static class ApiChecker
                         sig.Header.IsInstance,
                         sig.GenericParameterCount,
                         sig.ReturnType,
-                        sig.ParameterTypes);
+                        sig.ParameterTypes,
+                        ignoresAccessChecks);
 
                     if (!found)
                     {
@@ -366,10 +378,19 @@ internal static class ApiChecker
                     }
                 }
             }
+
+            // 1c. Check virtual/abstract override drift and unimplemented abstract/interface members
+            CheckModOverridesAndAbstracts(
+                md,
+                sigProvider,
+                targetAsmRefs,
+                gameTypes,
+                ignoresAccessChecks,
+                brokenOverrides,
+                ref checkedOverridesCount);
         }
 
         // 2. Check [HarmonyPatch(...)] attributes in mod.dll
-        var modDecompiler = CreateDecompiler(modDllPath, Path.GetDirectoryName(sts2DllPath));
         foreach (var modType in modDecompiler.TypeSystem.MainModule.TypeDefinitions)
         {
             if (modType.FullName.Contains('<')) continue;
@@ -402,6 +423,7 @@ internal static class ApiChecker
                                 patchMethodName: null,
                                 ct,
                                 gameTypes,
+                                gameNamespaces,
                                 gameAsmName,
                                 brokenHarmonyPatches);
                         }
@@ -448,13 +470,17 @@ internal static class ApiChecker
                         modMethod.Name,
                         merged,
                         gameTypes,
+                        gameNamespaces,
                         gameAsmName,
                         brokenHarmonyPatches);
                 }
             }
         }
 
-        bool compatible = missingTypes.Count == 0 && missingMembers.Count == 0 && brokenHarmonyPatches.Count == 0;
+        bool compatible = missingTypes.Count == 0 &&
+                          missingMembers.Count == 0 &&
+                          brokenOverrides.Count == 0 &&
+                          brokenHarmonyPatches.Count == 0;
         var report = new
         {
             compatible,
@@ -462,9 +488,11 @@ internal static class ApiChecker
             mod_dll = Path.GetFullPath(modDllPath),
             game_assembly = gameAsmName,
             checked_refs_count = checkedRefsCount,
+            checked_overrides_count = checkedOverridesCount,
             checked_harmony_patches_count = checkedHarmonyPatchesCount,
             missing_types = missingTypes,
             missing_members = missingMembers,
+            broken_overrides = brokenOverrides,
             broken_harmony_patches = brokenHarmonyPatches
         };
 
@@ -553,9 +581,37 @@ internal static class ApiChecker
         return null;
     }
 
-    private static (bool Found, string Reason) VerifyFieldInHierarchy(ITypeDefinition type, string name, string refFieldType)
+    private static bool HasIgnoresAccessChecksTo(IModule modModule, string targetAsmName)
+    {
+        foreach (var attr in modModule.GetAssemblyAttributes())
+        {
+            if (attr.AttributeType.Name is not ("IgnoresAccessChecksToAttribute" or "IgnoresAccessChecksTo"))
+                continue;
+            foreach (var arg in attr.FixedArguments)
+            {
+                if (arg.Value is string s && s.Equals(targetAsmName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsExternallyAccessible(Accessibility accessibility, bool ignoresAccessChecks)
+    {
+        if (ignoresAccessChecks) return true;
+        return accessibility is Accessibility.Public
+            or Accessibility.Protected
+            or Accessibility.ProtectedOrInternal;
+    }
+
+    private static (bool Found, string Reason) VerifyFieldInHierarchy(
+        ITypeDefinition type,
+        string name,
+        string refFieldType,
+        bool ignoresAccessChecks)
     {
         bool anyNamed = false;
+        bool matchedInaccessible = false;
         foreach (var bt in type.GetAllBaseTypes())
         {
             foreach (var f in bt.GetFields(null, GetMemberOptions.IgnoreInheritedMembers))
@@ -564,9 +620,14 @@ internal static class ApiChecker
                     continue;
                 anyNamed = true;
                 if (TypesCompatible(refFieldType, FormatITypeForCompare(f.ReturnType)))
-                    return (true, "ok");
+                {
+                    if (IsExternallyAccessible(f.Accessibility, ignoresAccessChecks))
+                        return (true, "ok");
+                    matchedInaccessible = true;
+                }
             }
         }
+        if (matchedInaccessible) return (false, "field_inaccessible");
         return anyNamed ? (false, "field_type_mismatch") : (false, "field_not_found");
     }
 
@@ -576,14 +637,25 @@ internal static class ApiChecker
         bool isInstance,
         int genericArity,
         string refReturnType,
-        ImmutableArray<string> refParamTypes)
+        ImmutableArray<string> refParamTypes,
+        bool ignoresAccessChecks)
     {
         bool isCtor = methodName is ".ctor" or ".cctor";
         var candidates = new List<IMethod>();
+        var seenTokens = new HashSet<(IModule?, EntityHandle)>();
+
+        void AddCandidate(IMethod m)
+        {
+            if (seenTokens.Add((m.ParentModule, m.MetadataToken)))
+            {
+                candidates.Add(m);
+            }
+        }
 
         if (isCtor)
         {
-            candidates.AddRange(type.Methods.Where(m => m.Name.Equals(methodName, StringComparison.Ordinal)));
+            foreach (var m in type.Methods.Where(m => m.Name.Equals(methodName, StringComparison.Ordinal)))
+                AddCandidate(m);
         }
         else
         {
@@ -592,16 +664,12 @@ internal static class ApiChecker
                 foreach (var m in bt.GetMethods(null, GetMemberOptions.IgnoreInheritedMembers))
                 {
                     if (m.Name.Equals(methodName, StringComparison.Ordinal))
-                    {
-                        candidates.Add(m);
-                    }
+                        AddCandidate(m);
                 }
                 foreach (var acc in bt.GetAccessors(null, GetMemberOptions.IgnoreInheritedMembers))
                 {
                     if (acc.Name.Equals(methodName, StringComparison.Ordinal))
-                    {
-                        candidates.Add(acc);
-                    }
+                        AddCandidate(acc);
                 }
             }
         }
@@ -611,6 +679,7 @@ internal static class ApiChecker
             return (false, "method_not_found", new List<string>());
         }
 
+        bool matchedInaccessible = false;
         foreach (var cand in candidates)
         {
             if (isInstance != !cand.IsStatic)
@@ -633,16 +702,680 @@ internal static class ApiChecker
             }
             if (allMatch)
             {
-                return (true, "ok", new List<string>());
+                if (IsExternallyAccessible(cand.Accessibility, ignoresAccessChecks))
+                {
+                    return (true, "ok", new List<string>());
+                }
+                matchedInaccessible = true;
             }
         }
 
         var available = candidates
             .Take(8)
-            .Select(m => $"{(m.IsStatic ? "static " : "")}{FormatReturnTypeForCompare(m)} {m.Name}({string.Join(", ", m.Parameters.Select(FormatITypeParameter))})")
+            .Select(m => $"{m.Accessibility.ToString().ToLowerInvariant()} {(m.IsStatic ? "static " : "")}{FormatReturnTypeForCompare(m)} {m.Name}({string.Join(", ", m.Parameters.Select(FormatITypeParameter))})")
             .Distinct()
             .ToList();
-        return (false, "signature_mismatch", available);
+        return (false, matchedInaccessible ? "method_inaccessible" : "signature_mismatch", available);
+    }
+
+    private sealed record ModMethodDefInfo(
+        string Name,
+        MethodAttributes Attributes,
+        int GenericArity,
+        string ReturnType,
+        ImmutableArray<string> ParameterTypes,
+        string FormattedSignature)
+    {
+        public bool IsStatic => (Attributes & MethodAttributes.Static) != 0;
+        public bool IsVirtual => (Attributes & MethodAttributes.Virtual) != 0;
+        public bool IsNewSlot => (Attributes & MethodAttributes.NewSlot) != 0;
+        public bool IsAbstract => (Attributes & MethodAttributes.Abstract) != 0;
+        public bool IsFinal => (Attributes & MethodAttributes.Final) != 0;
+        public bool IsPublic => (Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public;
+    }
+
+    private sealed record ModExplicitImplInfo(
+        string DeclaringType,
+        string MethodName,
+        int? GenericArity,
+        ImmutableArray<string>? ParameterTypes);
+
+    private sealed record ModTypeDefInfo(
+        TypeDefinitionHandle Handle,
+        string FullName,
+        bool IsInterface,
+        bool IsAbstract,
+        EntityHandle BaseTypeHandle,
+        List<EntityHandle> InterfaceHandles,
+        List<ModMethodDefInfo> Methods,
+        List<ModExplicitImplInfo> ExplicitImpls);
+
+    private static void CheckModOverridesAndAbstracts(
+        MetadataReader md,
+        SigTypeNameProvider sigProvider,
+        HashSet<AssemblyReferenceHandle> targetAsmRefs,
+        Dictionary<string, ITypeDefinition> gameTypes,
+        bool ignoresAccessChecks,
+        List<object> brokenOverrides,
+        ref int checkedOverridesCount)
+    {
+        var modTypesByHandle = new Dictionary<TypeDefinitionHandle, ModTypeDefInfo>();
+        var modTypesByName = new Dictionary<string, ModTypeDefInfo>(StringComparer.Ordinal);
+
+        foreach (var tdHandle in md.TypeDefinitions)
+        {
+            var td = md.GetTypeDefinition(tdHandle);
+            string rawName = md.GetString(td.Name);
+            if (rawName == "<Module>") continue;
+
+            string fullName = IlHelper.GetTypeName(md, td);
+            bool isInterface = (td.Attributes & TypeAttributes.Interface) != 0;
+            bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0;
+
+            var ifaceHandles = new List<EntityHandle>();
+            foreach (var iiHandle in td.GetInterfaceImplementations())
+            {
+                ifaceHandles.Add(md.GetInterfaceImplementation(iiHandle).Interface);
+            }
+
+            var methods = new List<ModMethodDefInfo>();
+            foreach (var mh in td.GetMethods())
+            {
+                var m = md.GetMethodDefinition(mh);
+                string mName = md.GetString(m.Name);
+                try
+                {
+                    var sig = m.DecodeSignature(sigProvider, genericContext: null);
+                    string formattedSig = $"{((m.Attributes & MethodAttributes.Static) != 0 ? "static " : "")}{sig.ReturnType} {mName}({string.Join(", ", sig.ParameterTypes)})";
+                    methods.Add(new ModMethodDefInfo(
+                        mName,
+                        m.Attributes,
+                        sig.GenericParameterCount,
+                        sig.ReturnType,
+                        sig.ParameterTypes,
+                        formattedSig));
+                }
+                catch
+                {
+                    // Skip methods with unparseable signatures
+                }
+            }
+
+            var explicitImpls = new List<ModExplicitImplInfo>();
+            foreach (var implHandle in td.GetMethodImplementations())
+            {
+                var impl = md.GetMethodImplementation(implHandle);
+                if (impl.MethodDeclaration.Kind == HandleKind.MemberReference)
+                {
+                    var mr = md.GetMemberReference((MemberReferenceHandle)impl.MethodDeclaration);
+                    string? declType = ResolveParentIfGameType(md, mr.Parent, targetAsmRefs);
+                    if (!string.IsNullOrEmpty(declType))
+                    {
+                        string declName = md.GetString(mr.Name);
+                        try
+                        {
+                            var sig = mr.DecodeMethodSignature(sigProvider, genericContext: null);
+                            explicitImpls.Add(new ModExplicitImplInfo(declType, declName, sig.GenericParameterCount, sig.ParameterTypes));
+                        }
+                        catch
+                        {
+                            explicitImpls.Add(new ModExplicitImplInfo(declType, declName, null, null));
+                        }
+                    }
+                }
+            }
+
+            var info = new ModTypeDefInfo(tdHandle, fullName, isInterface, isAbstract, td.BaseType, ifaceHandles, methods, explicitImpls);
+            modTypesByHandle[tdHandle] = info;
+            modTypesByName[fullName] = info;
+        }
+
+        foreach (var modType in modTypesByHandle.Values)
+        {
+            if (modType.IsInterface || modType.FullName.Contains('<'))
+                continue;
+
+            // Walk base class chain: intermediate mod base classes -> first sts2.dll base class (if any)
+            var modBaseChain = new List<ModTypeDefInfo>();
+            ITypeDefinition? gameBaseType = null;
+            List<string>? gameBaseGenericArgs = null;
+
+            var visitedHandles = new HashSet<TypeDefinitionHandle> { modType.Handle };
+            EntityHandle curBase = modType.BaseTypeHandle;
+            for (int depth = 0; depth < 32 && !curBase.IsNil; depth++)
+            {
+                if (curBase.Kind == HandleKind.TypeDefinition)
+                {
+                    var nextHandle = (TypeDefinitionHandle)curBase;
+                    if (!visitedHandles.Add(nextHandle) || !modTypesByHandle.TryGetValue(nextHandle, out var baseMod))
+                        break;
+                    modBaseChain.Add(baseMod);
+                    curBase = baseMod.BaseTypeHandle;
+                }
+                else
+                {
+                    var (gName, gArgs) = TryResolveGameTypeWithArgs(md, curBase, targetAsmRefs, sigProvider);
+                    if (!string.IsNullOrEmpty(gName) && gameTypes.TryGetValue(gName, out var foundGameBase))
+                    {
+                        gameBaseType = foundGameBase;
+                        gameBaseGenericArgs = gArgs;
+                    }
+                    break;
+                }
+            }
+
+            // Collect all sts2.dll interfaces implemented by modType (direct, via mod bases, via game base, and base interfaces)
+            var gameInterfaces = new List<(ITypeDefinition InterfaceDef, List<string>? TypeArgs)>();
+            var seenInterfaces = new HashSet<string>(StringComparer.Ordinal);
+
+            void CollectGameInterface(ITypeDefinition ifaceDef, List<string>? typeArgs)
+            {
+                string key = typeArgs is { Count: > 0 }
+                    ? $"{ifaceDef.ReflectionName}<{string.Join(",", typeArgs)}>"
+                    : ifaceDef.ReflectionName;
+                if (!seenInterfaces.Add(key)) return;
+                gameInterfaces.Add((ifaceDef, typeArgs));
+
+                foreach (var baseIface in ifaceDef.DirectBaseTypes)
+                {
+                    var def = baseIface.GetDefinition();
+                    if (def != null && def.Kind == TypeKind.Interface && gameTypes.ContainsKey(def.ReflectionName))
+                    {
+                        List<string>? subArgs = null;
+                        if (baseIface is ParameterizedType pt)
+                        {
+                            subArgs = pt.TypeArguments
+                                .Select(ta => SubstituteGenericTypeArgs(FormatITypeForCompare(ta), typeArgs))
+                                .ToList();
+                        }
+                        CollectGameInterface(def, subArgs);
+                    }
+                }
+            }
+
+            foreach (var t in Enumerable.Repeat(modType, 1).Concat(modBaseChain))
+            {
+                foreach (var ih in t.InterfaceHandles)
+                {
+                    var (iName, iArgs) = TryResolveGameTypeWithArgs(md, ih, targetAsmRefs, sigProvider);
+                    if (!string.IsNullOrEmpty(iName) && gameTypes.TryGetValue(iName, out var gIface) && gIface.Kind == TypeKind.Interface)
+                    {
+                        CollectGameInterface(gIface, iArgs);
+                    }
+                }
+            }
+
+            if (gameBaseType != null)
+            {
+                foreach (var bt in gameBaseType.GetAllBaseTypes())
+                {
+                    if (bt.Kind != TypeKind.Interface) continue;
+                    var def = bt.GetDefinition();
+                    if (def != null && gameTypes.ContainsKey(def.ReflectionName))
+                    {
+                        List<string>? iArgs = null;
+                        if (bt is ParameterizedType pt)
+                        {
+                            iArgs = pt.TypeArguments
+                                .Select(ta => SubstituteGenericTypeArgs(FormatITypeForCompare(ta), gameBaseGenericArgs))
+                                .ToList();
+                        }
+                        CollectGameInterface(def, iArgs);
+                    }
+                }
+            }
+
+            if (gameBaseType == null && gameInterfaces.Count == 0)
+                continue;
+
+            // 1. Check virtual/abstract override drift on subclasses of sts2.dll types
+            if (gameBaseType != null)
+            {
+                var baseHierarchyMethods = CollectNonInterfaceBaseMethods(gameBaseType);
+
+                foreach (var m in modType.Methods)
+                {
+                    if (!m.IsVirtual || m.IsNewSlot || m.IsStatic || m.Name.Contains('<'))
+                        continue;
+
+                    checkedOverridesCount++;
+
+                    if (IsSystemObjectVirtual(m))
+                        continue;
+
+                    // Check intermediate mod base classes first
+                    bool matchedModBase = modBaseChain.Any(mb => mb.Methods.Any(bm =>
+                        !bm.IsStatic &&
+                        bm.IsVirtual &&
+                        !bm.IsFinal &&
+                        bm.Name.Equals(m.Name, StringComparison.Ordinal) &&
+                        bm.GenericArity == m.GenericArity &&
+                        bm.ParameterTypes.Length == m.ParameterTypes.Length &&
+                        ReturnTypesOverrideCompatible(m.ReturnType, bm.ReturnType, gameTypes, modTypesByName) &&
+                        ParametersCompatible(m.ParameterTypes, bm.ParameterTypes)));
+
+                    if (matchedModBase)
+                        continue;
+
+                    var sameNameBase = baseHierarchyMethods
+                        .Where(bm => !bm.IsStatic && bm.Name.Equals(m.Name, StringComparison.Ordinal))
+                        .ToList();
+
+                    if (sameNameBase.Count == 0)
+                    {
+                        brokenOverrides.Add(new
+                        {
+                            mod_type = modType.FullName,
+                            base_type = gameBaseType.ReflectionName,
+                            member = m.Name,
+                            signature = m.FormattedSignature,
+                            reason = "override_base_not_found",
+                            available_overloads = new List<string>()
+                        });
+                        continue;
+                    }
+
+                    bool foundValid = false;
+                    bool matchedNotVirtual = false;
+                    bool matchedInaccessible = false;
+
+                    foreach (var cand in sameNameBase)
+                    {
+                        if (cand.TypeParameters.Count != m.GenericArity)
+                            continue;
+                        if (cand.Parameters.Count != m.ParameterTypes.Length)
+                            continue;
+
+                        string candRet = SubstituteGenericTypeArgs(FormatReturnTypeForCompare(cand), gameBaseGenericArgs);
+                        if (!ReturnTypesOverrideCompatible(m.ReturnType, candRet, gameTypes, modTypesByName))
+                            continue;
+
+                        bool paramsMatch = true;
+                        for (int i = 0; i < m.ParameterTypes.Length; i++)
+                        {
+                            string candParam = SubstituteGenericTypeArgs(FormatParamTypeForCompare(cand.Parameters[i]), gameBaseGenericArgs);
+                            if (!TypesCompatible(m.ParameterTypes[i], candParam))
+                            {
+                                paramsMatch = false;
+                                break;
+                            }
+                        }
+                        if (!paramsMatch)
+                            continue;
+
+                        bool isOverridable = (cand.IsVirtual || cand.IsAbstract || cand.IsOverride) && !cand.IsSealed;
+                        if (!isOverridable)
+                        {
+                            matchedNotVirtual = true;
+                            continue;
+                        }
+
+                        if (!IsExternallyAccessible(cand.Accessibility, ignoresAccessChecks))
+                        {
+                            matchedInaccessible = true;
+                            continue;
+                        }
+
+                        foundValid = true;
+                        break;
+                    }
+
+                    if (!foundValid)
+                    {
+                        string reason = matchedNotVirtual
+                            ? "override_base_not_virtual"
+                            : matchedInaccessible
+                                ? "override_base_inaccessible"
+                                : "override_signature_mismatch";
+
+                        var available = sameNameBase
+                            .Take(8)
+                            .Select(bm => $"{bm.Accessibility.ToString().ToLowerInvariant()} {(bm.IsAbstract ? "abstract " : bm.IsVirtual || bm.IsOverride ? "virtual " : "")}{SubstituteGenericTypeArgs(FormatReturnTypeForCompare(bm), gameBaseGenericArgs)} {bm.Name}({string.Join(", ", bm.Parameters.Select(p => SubstituteGenericTypeArgs(FormatParamTypeForCompare(p), gameBaseGenericArgs)))})")
+                            .Distinct()
+                            .ToList();
+
+                        brokenOverrides.Add(new
+                        {
+                            mod_type = modType.FullName,
+                            base_type = gameBaseType.ReflectionName,
+                            member = m.Name,
+                            signature = m.FormattedSignature,
+                            reason,
+                            available_overloads = available
+                        });
+                    }
+                }
+            }
+
+            // 2. Check concrete subclasses implement all abstract members of sts2.dll base types & interfaces
+            if (!modType.IsAbstract)
+            {
+                var allModHierarchyTypes = Enumerable.Repeat(modType, 1).Concat(modBaseChain).ToList();
+
+                // 2a. Abstract members from sts2.dll base class hierarchy
+                if (gameBaseType != null)
+                {
+                    var unimplementedGameAbstracts = CollectUnimplementedAbstractBaseMethods(gameBaseType, gameBaseGenericArgs);
+                    foreach (var (declTypeName, reqMethod, reqRet, reqParams) in unimplementedGameAbstracts)
+                    {
+                        checkedOverridesCount++;
+                        bool implemented = allModHierarchyTypes.Any(mt => mt.Methods.Any(mm =>
+                            !mm.IsAbstract &&
+                            !mm.IsStatic &&
+                            mm.IsVirtual &&
+                            !mm.IsNewSlot &&
+                            mm.Name.Equals(reqMethod.Name, StringComparison.Ordinal) &&
+                            mm.GenericArity == reqMethod.TypeParameters.Count &&
+                            mm.ParameterTypes.Length == reqParams.Length &&
+                            ReturnTypesOverrideCompatible(mm.ReturnType, reqRet, gameTypes, modTypesByName) &&
+                            ParametersCompatible(mm.ParameterTypes, reqParams)));
+
+                        if (!implemented)
+                        {
+                            string reqSig = $"{reqRet} {reqMethod.Name}({string.Join(", ", reqParams)})";
+                            brokenOverrides.Add(new
+                            {
+                                mod_type = modType.FullName,
+                                base_type = declTypeName,
+                                member = reqMethod.Name,
+                                signature = reqSig,
+                                reason = "unimplemented_abstract_member",
+                                available_overloads = new List<string>()
+                            });
+                        }
+                    }
+                }
+
+                // 2b. Abstract members from sts2.dll interfaces
+                var gameBaseConcreteMethods = gameBaseType != null
+                    ? CollectNonInterfaceBaseMethods(gameBaseType).Where(m => !m.IsAbstract).ToList()
+                    : new List<IMethod>();
+
+                foreach (var (ifaceDef, ifaceArgs) in gameInterfaces)
+                {
+                    var ifaceMethods = CollectDeclaredMethodsUnique(ifaceDef)
+                        .Where(m => m.IsAbstract)
+                        .ToList();
+
+                    foreach (var im in ifaceMethods)
+                    {
+                        checkedOverridesCount++;
+                        string reqRet = SubstituteGenericTypeArgs(FormatReturnTypeForCompare(im), ifaceArgs);
+                        var reqParams = im.Parameters
+                            .Select(p => SubstituteGenericTypeArgs(FormatParamTypeForCompare(p), ifaceArgs))
+                            .ToImmutableArray();
+
+                        // Implemented via explicit MethodImpl on mod class or mod base class
+                        bool implExplicitMod = allModHierarchyTypes.Any(mt => mt.ExplicitImpls.Any(ei =>
+                            ei.DeclaringType.Equals(ifaceDef.ReflectionName, StringComparison.Ordinal) &&
+                            ei.MethodName.Equals(im.Name, StringComparison.Ordinal) &&
+                            (!ei.GenericArity.HasValue || ei.GenericArity.Value == im.TypeParameters.Count) &&
+                            (!ei.ParameterTypes.HasValue || ParametersCompatible(ei.ParameterTypes.Value, reqParams))));
+
+                        // Implemented via public method on mod class or mod base class
+                        bool implImplicitMod = !implExplicitMod && allModHierarchyTypes.Any(mt => mt.Methods.Any(mm =>
+                            !mm.IsAbstract &&
+                            mm.IsPublic &&
+                            mm.IsStatic == im.IsStatic &&
+                            mm.Name.Equals(im.Name, StringComparison.Ordinal) &&
+                            mm.GenericArity == im.TypeParameters.Count &&
+                            mm.ParameterTypes.Length == reqParams.Length &&
+                            TypesCompatible(mm.ReturnType, reqRet) &&
+                            ParametersCompatible(mm.ParameterTypes, reqParams)));
+
+                        // Implemented by game base class (implicit public or explicit interface impl)
+                        bool implGameBase = !implExplicitMod && !implImplicitMod && gameBaseConcreteMethods.Any(gm =>
+                        {
+                            if (gm.ExplicitlyImplementedInterfaceMembers.Any(e =>
+                                e.Name.Equals(im.Name, StringComparison.Ordinal) &&
+                                string.Equals(e.DeclaringTypeDefinition?.ReflectionName, ifaceDef.ReflectionName, StringComparison.Ordinal)))
+                            {
+                                return true;
+                            }
+                            if (gm.Accessibility != Accessibility.Public || gm.IsStatic != im.IsStatic)
+                                return false;
+                            if (!gm.Name.Equals(im.Name, StringComparison.Ordinal) ||
+                                gm.TypeParameters.Count != im.TypeParameters.Count ||
+                                gm.Parameters.Count != reqParams.Length)
+                                return false;
+                            string gmRet = SubstituteGenericTypeArgs(FormatReturnTypeForCompare(gm), gameBaseGenericArgs);
+                            if (!TypesCompatible(gmRet, reqRet))
+                                return false;
+                            for (int i = 0; i < reqParams.Length; i++)
+                            {
+                                string gmParam = SubstituteGenericTypeArgs(FormatParamTypeForCompare(gm.Parameters[i]), gameBaseGenericArgs);
+                                if (!TypesCompatible(gmParam, reqParams[i]))
+                                    return false;
+                            }
+                            return true;
+                        });
+
+                        if (!implExplicitMod && !implImplicitMod && !implGameBase)
+                        {
+                            string reqSig = $"{(im.IsStatic ? "static " : "")}{reqRet} {im.Name}({string.Join(", ", reqParams)})";
+                            brokenOverrides.Add(new
+                            {
+                                mod_type = modType.FullName,
+                                base_type = ifaceDef.ReflectionName,
+                                member = im.Name,
+                                signature = reqSig,
+                                reason = "unimplemented_interface_member",
+                                available_overloads = new List<string>()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static (string? TypeName, List<string>? TypeArgs) TryResolveGameTypeWithArgs(
+        MetadataReader md,
+        EntityHandle handle,
+        HashSet<AssemblyReferenceHandle> targetAsmRefs,
+        SigTypeNameProvider sigProvider)
+    {
+        if (handle.Kind == HandleKind.TypeReference)
+        {
+            var trh = (TypeReferenceHandle)handle;
+            return TargetsGameAssembly(md, trh, targetAsmRefs)
+                ? (GetFullTypeRefName(md, trh), null)
+                : (null, null);
+        }
+
+        if (handle.Kind == HandleKind.TypeSpecification)
+        {
+            var ts = md.GetTypeSpecification((TypeSpecificationHandle)handle);
+            var baseFinder = new GenericBaseTypeFinder(targetAsmRefs);
+            string baseName = ts.DecodeSignature(baseFinder, genericContext: null);
+            if (string.IsNullOrEmpty(baseName))
+                return (null, null);
+
+            string fullSig = ts.DecodeSignature(sigProvider, genericContext: null);
+            var (_, args) = SplitGenericInstantiation(fullSig.Replace(" ", ""));
+            return (baseName, args);
+        }
+
+        return (null, null);
+    }
+
+    private static List<IMethod> CollectDeclaredMethodsUnique(IType type)
+    {
+        var list = new List<IMethod>();
+        var seen = new HashSet<(IModule?, EntityHandle)>();
+        if (type is ITypeDefinition td)
+        {
+            foreach (var m in td.Methods)
+            {
+                if (seen.Add((m.ParentModule, m.MetadataToken)))
+                    list.Add(m);
+            }
+        }
+        foreach (var m in type.GetMethods(null, GetMemberOptions.IgnoreInheritedMembers))
+        {
+            if (seen.Add((m.ParentModule, m.MetadataToken)))
+                list.Add(m);
+        }
+        foreach (var c in type.GetConstructors(null, GetMemberOptions.IgnoreInheritedMembers))
+        {
+            if (seen.Add((c.ParentModule, c.MetadataToken)))
+                list.Add(c);
+        }
+        foreach (var acc in type.GetAccessors(null, GetMemberOptions.IgnoreInheritedMembers))
+        {
+            if (seen.Add((acc.ParentModule, acc.MetadataToken)))
+                list.Add(acc);
+        }
+        return list;
+    }
+
+    private static List<IMethod> CollectNonInterfaceBaseMethods(ITypeDefinition gameBaseType)
+    {
+        var list = new List<IMethod>();
+        var seen = new HashSet<(IModule?, EntityHandle)>();
+        foreach (var bt in gameBaseType.GetAllBaseTypes())
+        {
+            if (bt.Kind == TypeKind.Interface) continue;
+            foreach (var m in CollectDeclaredMethodsUnique(bt))
+            {
+                if (seen.Add((m.ParentModule, m.MetadataToken)))
+                    list.Add(m);
+            }
+        }
+        return list;
+    }
+
+    private static List<(string DeclaringType, IMethod Method, string ReturnType, ImmutableArray<string> ParamTypes)>
+        CollectUnimplementedAbstractBaseMethods(ITypeDefinition gameBaseType, List<string>? gameBaseGenericArgs)
+    {
+        // Walk from most-derived gameBaseType up to root; track concrete virtual overrides along the way.
+        var nonIfaceBases = new List<IType>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        IType? current = gameBaseType;
+        for (int depth = 0; depth < 32 && current != null; depth++)
+        {
+            if (!visited.Add(current.ReflectionName)) break;
+            nonIfaceBases.Add(current);
+            current = current.DirectBaseTypes.FirstOrDefault(bt => bt.Kind != TypeKind.Interface);
+        }
+
+        var concreteOverrides = new List<(string Name, int GenericArity, ImmutableArray<string> ParamTypes)>();
+        var required = new List<(string DeclaringType, IMethod Method, string ReturnType, ImmutableArray<string> ParamTypes)>();
+        var seenAbstractKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var bt in nonIfaceBases)
+        {
+            foreach (var m in CollectDeclaredMethodsUnique(bt))
+            {
+                if (m.IsStatic) continue;
+                var pTypes = m.Parameters
+                    .Select(p => SubstituteGenericTypeArgs(FormatParamTypeForCompare(p), gameBaseGenericArgs))
+                    .ToImmutableArray();
+
+                if (!m.IsAbstract)
+                {
+                    if (m.IsVirtual || m.IsOverride)
+                    {
+                        concreteOverrides.Add((m.Name, m.TypeParameters.Count, pTypes));
+                    }
+                    continue;
+                }
+
+                bool alreadyImplemented = concreteOverrides.Any(co =>
+                    co.Name.Equals(m.Name, StringComparison.Ordinal) &&
+                    co.GenericArity == m.TypeParameters.Count &&
+                    ParametersCompatible(co.ParamTypes, pTypes));
+
+                if (!alreadyImplemented)
+                {
+                    string sigKey = $"{m.Name}|{m.TypeParameters.Count}|{string.Join(",", pTypes)}";
+                    if (seenAbstractKeys.Add(sigKey))
+                    {
+                        string ret = SubstituteGenericTypeArgs(FormatReturnTypeForCompare(m), gameBaseGenericArgs);
+                        string declName = bt.GetDefinition()?.ReflectionName ?? bt.ReflectionName;
+                        required.Add((declName, m, ret, pTypes));
+                    }
+                }
+            }
+        }
+
+        return required;
+    }
+
+    private static bool IsSystemObjectVirtual(ModMethodDefInfo m)
+    {
+        if (m.GenericArity != 0) return false;
+        return (m.Name == "ToString" && m.ParameterTypes.Length == 0 && m.ReturnType == "System.String") ||
+               (m.Name == "GetHashCode" && m.ParameterTypes.Length == 0 && m.ReturnType == "System.Int32") ||
+               (m.Name == "Equals" && m.ParameterTypes.Length == 1 && m.ParameterTypes[0] == "System.Object" && m.ReturnType == "System.Boolean") ||
+               (m.Name == "Finalize" && m.ParameterTypes.Length == 0 && m.ReturnType == "System.Void");
+    }
+
+    private static bool ParametersCompatible(ImmutableArray<string> left, ImmutableArray<string> right)
+    {
+        if (left.Length != right.Length) return false;
+        for (int i = 0; i < left.Length; i++)
+        {
+            if (!TypesCompatible(left[i], right[i]))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool ReturnTypesOverrideCompatible(
+        string overrideRet,
+        string baseRet,
+        Dictionary<string, ITypeDefinition> gameTypes,
+        Dictionary<string, ModTypeDefInfo> modTypesByName)
+    {
+        if (TypesCompatible(overrideRet, baseRet))
+            return true;
+
+        // Support C# 9 covariant return types: override return type derives from or implements base return type
+        string cleanOverride = overrideRet.Replace(" ", "");
+        string cleanBase = baseRet.Replace(" ", "");
+        if (gameTypes.TryGetValue(cleanOverride, out var overrideGameTd))
+        {
+            if (overrideGameTd.GetAllBaseTypes().Any(bt => TypesCompatible(bt.ReflectionName, cleanBase)))
+                return true;
+        }
+        if (modTypesByName.ContainsKey(cleanOverride))
+        {
+            // Conservative acceptance for covariant return types declared inside the mod when base is reference type
+            if (cleanBase == "System.Object")
+                return true;
+        }
+        return false;
+    }
+
+    private static string SubstituteGenericTypeArgs(string typeName, List<string>? typeArgs)
+    {
+        if (typeArgs == null || typeArgs.Count == 0 || !typeName.Contains('!'))
+            return typeName;
+
+        string s = typeName.Replace(" ", "");
+        if (s.EndsWith("&", StringComparison.Ordinal))
+            return SubstituteGenericTypeArgs(s[..^1], typeArgs) + "&";
+        if (s.EndsWith("*", StringComparison.Ordinal))
+            return SubstituteGenericTypeArgs(s[..^1], typeArgs) + "*";
+        if (s.EndsWith("]", StringComparison.Ordinal))
+        {
+            int open = s.LastIndexOf('[');
+            if (open > 0)
+                return SubstituteGenericTypeArgs(s[..open], typeArgs) + s[open..];
+        }
+        if (s.StartsWith("!", StringComparison.Ordinal) && !s.StartsWith("!!", StringComparison.Ordinal))
+        {
+            if (int.TryParse(s[1..], out int idx) && idx >= 0 && idx < typeArgs.Count)
+                return typeArgs[idx];
+            return s;
+        }
+        var (outer, args) = SplitGenericInstantiation(s);
+        if (args != null)
+        {
+            return $"{outer}<{string.Join(",", args.Select(a => SubstituteGenericTypeArgs(a, typeArgs)))}>";
+        }
+        return s;
     }
 
     internal static bool TypesCompatible(string refTypeName, string candTypeName)
@@ -842,6 +1575,14 @@ internal static class ApiChecker
         return (trimmed, null);
     }
 
+    private static bool LooksLikeStringTypeName(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return false;
+        if (trimmed is ".ctor" or ".cctor") return false;
+        return trimmed.Contains('.') || trimmed.Contains('+') || trimmed.Contains(',');
+    }
+
     private static HarmonyTargetSpec ExtractSingleHarmonyTarget(IAttribute attr)
     {
         string? targetType = null;
@@ -853,6 +1594,15 @@ internal static class ApiChecker
 
         // Positional args
         var fixedArgs = attr.FixedArguments;
+        int? positionalMethodType = null;
+        for (int i = 0; i < fixedArgs.Length; i++)
+        {
+            if (fixedArgs[i].Type.Name == "MethodType" && fixedArgs[i].Value != null)
+            {
+                positionalMethodType = Convert.ToInt32(fixedArgs[i].Value);
+            }
+        }
+
         for (int i = 0; i < fixedArgs.Length; i++)
         {
             var arg = fixedArgs[i];
@@ -864,8 +1614,35 @@ internal static class ApiChecker
             }
             else if (arg.Type.ReflectionName == "System.String" && arg.Value is string s)
             {
-                // HarmonyPatch(string typeName, string methodName, ...) vs HarmonyPatch(Type, string methodName)
-                if (i == 0 && fixedArgs.Length >= 2 && fixedArgs[1].Type.ReflectionName == "System.String")
+                // Support all string-typed HarmonyPatch constructors:
+                // - HarmonyPatch(string typeName, string methodName, ...)
+                // - HarmonyPatch(string typeName) (1-arg namespace/assembly-qualified type name)
+                // - HarmonyPatch(string typeName, MethodType methodType, ...) (incl. Constructor/StaticConstructor)
+                // - vs HarmonyPatch(string methodName) / HarmonyPatch(string methodName, MethodType.Getter)
+                bool isTypeNameArg = false;
+                if (i == 0)
+                {
+                    if (fixedArgs.Length >= 2 && fixedArgs[1].Type.ReflectionName == "System.String")
+                    {
+                        isTypeNameArg = true;
+                    }
+                    else if (attr.Constructor?.Parameters.Count > 0 &&
+                             attr.Constructor.Parameters[0].Name.Contains("type", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isTypeNameArg = true;
+                    }
+                    else if (positionalMethodType is 3 or 4)
+                    {
+                        // Constructor / StaticConstructor never takes a method name
+                        isTypeNameArg = true;
+                    }
+                    else if (LooksLikeStringTypeName(s))
+                    {
+                        isTypeNameArg = true;
+                    }
+                }
+
+                if (isTypeNameArg)
                 {
                     (targetType, targetAsm) = ParseStringTargetType(s);
                 }
@@ -1030,11 +1807,26 @@ internal static class ApiChecker
         return resolved;
     }
 
+    private static bool IsInGameNamespace(string typeName, HashSet<string> gameNamespaces)
+    {
+        int dot = typeName.LastIndexOf('.');
+        if (dot <= 0) return false;
+        string ns = typeName[..dot];
+        if (gameNamespaces.Contains(ns)) return true;
+        foreach (var gns in gameNamespaces)
+        {
+            if (ns.StartsWith(gns + ".", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
     private static void ValidateHarmonyPatchTarget(
         string patchClass,
         string? patchMethodName,
         HarmonyTargetSpec spec,
         Dictionary<string, ITypeDefinition> gameTypes,
+        HashSet<string> gameNamespaces,
         string gameAsmName,
         List<object> brokenHarmonyPatches)
     {
@@ -1043,10 +1835,13 @@ internal static class ApiChecker
             return;
         }
 
-        // Only validate targets that belong to sts2 (or string-typed names that look like MegaCrit.Sts2.* / unresolved)
+        // Only validate targets that belong to sts2 (or string-typed names in MegaCrit.Sts2.* / game namespaces / gameTypes)
         bool targetsGame =
             string.Equals(spec.TargetAssembly, gameAsmName, StringComparison.OrdinalIgnoreCase) ||
-            (spec.TargetAssembly == null && (spec.TargetType.StartsWith("MegaCrit.Sts2.", StringComparison.Ordinal) || gameTypes.ContainsKey(spec.TargetType)));
+            (spec.TargetAssembly == null && (
+                spec.TargetType.StartsWith("MegaCrit.Sts2.", StringComparison.Ordinal) ||
+                gameTypes.ContainsKey(spec.TargetType) ||
+                IsInGameNamespace(spec.TargetType, gameNamespaces)));
 
         if (!targetsGame)
         {
@@ -1084,19 +1879,33 @@ internal static class ApiChecker
             return;
         }
 
-        var matchingMethods = targetType.Methods
-            .Concat(targetType.GetAccessors())
+        // Collect declared methods/accessors deduplicated by metadata token (so accessors aren't double-counted)
+        var matchingMethods = CollectDeclaredMethodsUnique(targetType)
             .Where(m => m.Name.Equals(expectedClrName, StringComparison.Ordinal))
             .ToList();
 
         if (matchingMethods.Count == 0 && mt is 0 or 1 or 2)
         {
-            // Also check inherited methods/accessors if not declared directly
-            matchingMethods = targetType.GetAllBaseTypes()
-                .SelectMany(bt => bt.GetMethods(null, GetMemberOptions.IgnoreInheritedMembers)
-                    .Concat(bt.GetAccessors(null, GetMemberOptions.IgnoreInheritedMembers)))
-                .Where(m => m.Name.Equals(expectedClrName, StringComparison.Ordinal))
-                .ToList();
+            // Also check inherited methods/accessors if not declared directly, stopping at first declaring base type
+            // and deduplicating overrides by signature.
+            var seenSigs = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var bt in targetType.GetAllBaseTypes())
+            {
+                if (bt.Equals(targetType)) continue;
+                var baseMatches = CollectDeclaredMethodsUnique(bt)
+                    .Where(m => m.Name.Equals(expectedClrName, StringComparison.Ordinal))
+                    .ToList();
+                foreach (var bm in baseMatches)
+                {
+                    string sigKey = $"{bm.TypeParameters.Count}|{string.Join(",", bm.Parameters.Select(FormatParamTypeForCompare))}";
+                    if (seenSigs.Add(sigKey))
+                    {
+                        matchingMethods.Add(bm);
+                    }
+                }
+                if (matchingMethods.Count > 0)
+                    break;
+            }
         }
 
         if (matchingMethods.Count == 0)
@@ -1137,6 +1946,22 @@ internal static class ApiChecker
                     reason = "target_overload_not_found"
                 });
             }
+        }
+        else if (matchingMethods.Count > 1)
+        {
+            brokenHarmonyPatches.Add(new
+            {
+                patch_class = patchClass,
+                patch_method = patchMethodName,
+                target_type = spec.TargetType,
+                target_method = expectedClrName,
+                method_type = FormatMethodType(spec.MethodType),
+                available_overloads = matchingMethods
+                    .Take(8)
+                    .Select(m => $"{m.Name}({string.Join(", ", m.Parameters.Select(FormatITypeParameter))})")
+                    .ToList(),
+                reason = "ambiguous_target_overload"
+            });
         }
     }
 

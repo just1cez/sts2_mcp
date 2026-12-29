@@ -52,7 +52,7 @@ internal static class PckAuditor
 
     private static readonly string[] SpineSkeletonExts =
     {
-        ".skel", ".skel.bytes", ".json", ".spine-json"
+        ".skel", ".skel.bytes", ".skel.json", ".spine-json"
     };
 
     private static readonly JsonSerializerOptions PrettyJson = new()
@@ -160,7 +160,7 @@ internal static class PckAuditor
 
         // 1. .tscn / .tres ext_resource reference validation (+ collect valid SpineSkeletonDataResource bindings)
         var tresBoundAtlases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var extResStats = AuditExtResources(targetArchive, index, tresBoundAtlases, allIssues);
+        var extResStats = AuditExtResources(targetArchive, baseArchive, index, tresBoundAtlases, allIssues);
 
         // 2. Spine asset triad check
         var spineStats = AuditSpineTriads(targetArchive, baseArchive, index, tresBoundAtlases, allIssues);
@@ -286,6 +286,7 @@ internal static class PckAuditor
 
     private static ExtResourceCheckStats AuditExtResources(
         PckArchive targetArchive,
+        PckArchive? baseArchive,
         PckPathIndex index,
         HashSet<string> tresBoundAtlases,
         List<AuditIssue> issues)
@@ -294,6 +295,15 @@ internal static class PckAuditor
         int refsChecked = 0;
         int errors = 0;
         int warnings = 0;
+
+        var targetEntryByPath = new Dictionary<string, PckEntry>(StringComparer.Ordinal);
+        foreach (var e in targetArchive.Entries) targetEntryByPath[e.CleanPath] = e;
+        var baseEntryByPath = new Dictionary<string, PckEntry>(StringComparer.Ordinal);
+        if (baseArchive != null)
+        {
+            foreach (var e in baseArchive.Entries) baseEntryByPath[e.CleanPath] = e;
+        }
+        var jsonSkelCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var entry in targetArchive.Entries)
         {
@@ -328,7 +338,14 @@ internal static class PckAuditor
                     {
                         atlasRefsInTres.Add(cleanRef);
                     }
-                    else if (status == ResolveStatus.Found && IsSpineSkeletonPath(cleanRef))
+                    else if (status == ResolveStatus.Found &&
+                             IsSpineSkeletonAsset(
+                                 actualPath ?? cleanRef,
+                                 targetArchive,
+                                 baseArchive,
+                                 targetEntryByPath,
+                                 baseEntryByPath,
+                                 jsonSkelCache))
                     {
                         hasResolvedSkelInTres = true;
                     }
@@ -388,26 +405,29 @@ internal static class PckAuditor
         int errors = 0;
         int warnings = 0;
 
-        // Precompute directories that contain at least one skeleton asset (in target or base PCK)
-        var skeletonDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in index.ExactPaths)
-        {
-            string basePath = path.EndsWith(".import", StringComparison.OrdinalIgnoreCase)
-                ? path[..^7]
-                : path;
-            if (IsSpineSkeletonPath(basePath))
-            {
-                skeletonDirs.Add(GetDir(basePath));
-            }
-        }
-
-        // Map CleanPath -> (Archive, Entry) for reading .spatlas targets referenced by .atlas.import
+        // Map CleanPath -> PckEntry for reading .spatlas targets and inspecting Spine .json files
         var targetEntryByPath = new Dictionary<string, PckEntry>(StringComparer.Ordinal);
         foreach (var e in targetArchive.Entries) targetEntryByPath[e.CleanPath] = e;
         var baseEntryByPath = new Dictionary<string, PckEntry>(StringComparer.Ordinal);
         if (baseArchive != null)
         {
             foreach (var e in baseArchive.Entries) baseEntryByPath[e.CleanPath] = e;
+        }
+        var jsonSkelCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        // Precompute directories that contain at least one actual skeleton asset (in target or base PCK).
+        // Unrelated .json files (e.g. manifest.json, cards.json) are NOT treated as Spine skeletons unless
+        // they actually contain Spine "skeleton" metadata or a Spine skeleton .import definition.
+        var skeletonDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in index.ExactPaths)
+        {
+            if (IsSpineSkeletonAsset(path, targetArchive, baseArchive, targetEntryByPath, baseEntryByPath, jsonSkelCache))
+            {
+                string basePath = path.EndsWith(".import", StringComparison.OrdinalIgnoreCase)
+                    ? path[..^7]
+                    : path;
+                skeletonDirs.Add(GetDir(basePath));
+            }
         }
 
         var checkedLogicalAtlases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -509,7 +529,7 @@ internal static class PckAuditor
                 }
             }
 
-            // 2b. Verify corresponding skeleton file exists (.skel / .skel.bytes / .json / .spine-json)
+            // 2b. Verify corresponding skeleton file exists (.skel / .skel.bytes / .skel.json / .spine-json / Spine .json)
             bool skelFound = false;
             string? skelCaseMismatchTarget = null;
             string? skelCaseMismatchActual = null;
@@ -527,6 +547,26 @@ internal static class PckAuditor
                 {
                     skelCaseMismatchTarget = candRes;
                     skelCaseMismatchActual = actual;
+                }
+            }
+
+            if (!skelFound)
+            {
+                string jsonCandRes = "res://" + stem + ".json";
+                var (jsonStatus, jsonActual) = index.ResolveResourcePath(jsonCandRes);
+                if (jsonStatus == ResolveStatus.Found &&
+                    jsonActual != null &&
+                    IsSpineSkeletonAsset(jsonActual, targetArchive, baseArchive, targetEntryByPath, baseEntryByPath, jsonSkelCache))
+                {
+                    skelFound = true;
+                }
+                else if (jsonStatus == ResolveStatus.CaseMismatch &&
+                         jsonActual != null &&
+                         skelCaseMismatchTarget == null &&
+                         IsSpineSkeletonAsset(jsonActual, targetArchive, baseArchive, targetEntryByPath, baseEntryByPath, jsonSkelCache))
+                {
+                    skelCaseMismatchTarget = jsonCandRes;
+                    skelCaseMismatchActual = jsonActual;
                 }
             }
 
@@ -548,7 +588,7 @@ internal static class PckAuditor
                     "spine_skeleton_missing",
                     entry.ResPath,
                     "res://" + stem + ".skel",
-                    $"Spine atlas '{entry.ResPath}' has no matching .skel/.skel.bytes/.json skeleton file in '{(string.IsNullOrEmpty(atlasDir) ? "res://" : "res://" + atlasDir)}' and no SpineSkeletonDataResource .tres binding."));
+                    $"Spine atlas '{entry.ResPath}' has no matching .skel/.skel.bytes/.skel.json or Spine .json skeleton file in '{(string.IsNullOrEmpty(atlasDir) ? "res://" : "res://" + atlasDir)}' and no SpineSkeletonDataResource .tres binding."));
             }
         }
 
@@ -1320,6 +1360,78 @@ internal static class PckAuditor
                 return true;
         }
         return false;
+    }
+
+    private static bool IsSpineSkeletonAsset(
+        string exactCleanPath,
+        PckArchive targetArchive,
+        PckArchive? baseArchive,
+        Dictionary<string, PckEntry> targetEntryByPath,
+        Dictionary<string, PckEntry> baseEntryByPath,
+        Dictionary<string, bool> jsonCache)
+    {
+        bool isImport = exactCleanPath.EndsWith(".import", StringComparison.OrdinalIgnoreCase);
+        string logicalPath = isImport ? exactCleanPath[..^7] : exactCleanPath;
+
+        if (IsSpineSkeletonPath(logicalPath))
+            return true;
+
+        if (!logicalPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (jsonCache.TryGetValue(exactCleanPath, out bool cached))
+            return cached;
+
+        bool result = false;
+        byte[]? raw = null;
+        if (targetEntryByPath.TryGetValue(exactCleanPath, out var te) && !te.IsEncrypted && te.Size > 0 && te.Size <= MaxTextFileSize)
+        {
+            raw = targetArchive.ReadBytes(te);
+        }
+        else if (baseArchive != null && baseEntryByPath.TryGetValue(exactCleanPath, out var be) && !be.IsEncrypted && be.Size > 0 && be.Size <= MaxTextFileSize)
+        {
+            raw = baseArchive.ReadBytes(be);
+        }
+
+        if (raw != null && TryDecodeText(raw, out string text))
+        {
+            if (isImport)
+            {
+                // Exported Godot .json.import for a Spine JSON skeleton declares a Spine importer/resource type
+                result = text.Contains("SpineSkeleton", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("spine_skeleton", StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                result = IsSpineSkeletonJsonText(text);
+            }
+        }
+
+        jsonCache[exactCleanPath] = result;
+        return result;
+    }
+
+    internal static bool IsSpineSkeletonJsonText(string text)
+    {
+        // Fast pre-check before JSON parsing
+        if (!text.Contains("\"skeleton\"", StringComparison.Ordinal))
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("skeleton", out var skelProp) &&
+                   skelProp.ValueKind == JsonValueKind.Object;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string GetDir(string cleanPath)

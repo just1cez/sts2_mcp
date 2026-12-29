@@ -266,7 +266,8 @@ internal static class AssemblyDiffer
             removedTypes.Count +
             changedTypes.Count(t => t.Breaking) +
             removedMembers.Count +
-            changedMembers.Count(m => m.Breaking);
+            changedMembers.Count(m => m.Breaking) +
+            addedMembers.Count(m => m.Breaking);
 
         int additionsCount = addedTypes.Count + addedMembers.Count;
 
@@ -367,6 +368,8 @@ internal static class AssemblyDiffer
                 }
             }
 
+            var typeGenericParams = ReadGenericParameters(md, td.GetGenericParameters(), sigProvider);
+
             var accessorHandles = new HashSet<MethodDefinitionHandle>();
             var properties = new Dictionary<string, PropertyModel>(StringComparer.Ordinal);
             var events = new Dictionary<string, EventModel>(StringComparer.Ordinal);
@@ -392,18 +395,22 @@ internal static class AssemblyDiffer
                 string? setterVis = null;
                 int setterRank = -1;
                 bool isPropStatic = false;
+                bool getterAbstract = false;
+                bool setterAbstract = false;
 
                 if (hasGetter)
                 {
                     var gm = md.GetMethodDefinition(accessors.Getter);
                     (getterVis, getterRank) = DecodeMemberVisibility(gm.Attributes);
                     isPropStatic |= (gm.Attributes & MethodAttributes.Static) != 0;
+                    getterAbstract = (gm.Attributes & MethodAttributes.Abstract) != 0;
                 }
                 if (hasSetter)
                 {
                     var sm = md.GetMethodDefinition(accessors.Setter);
                     (setterVis, setterRank) = DecodeMemberVisibility(sm.Attributes);
                     isPropStatic |= (sm.Attributes & MethodAttributes.Static) != 0;
+                    setterAbstract = (sm.Attributes & MethodAttributes.Abstract) != 0;
                 }
 
                 string propType;
@@ -434,6 +441,9 @@ internal static class AssemblyDiffer
                     propType,
                     indexParams,
                     isPropStatic,
+                    getterAbstract || setterAbstract,
+                    getterAbstract,
+                    setterAbstract,
                     hasGetter,
                     hasSetter,
                     getterVis,
@@ -459,6 +469,7 @@ internal static class AssemblyDiffer
                 string evVis = "private";
                 int evRank = 0;
                 bool evStatic = false;
+                bool evAbstract = false;
 
                 var primaryAccessor = !accessors.Adder.IsNil ? accessors.Adder : accessors.Remover;
                 if (!primaryAccessor.IsNil)
@@ -466,12 +477,17 @@ internal static class AssemblyDiffer
                     var am = md.GetMethodDefinition(primaryAccessor);
                     (evVis, evRank) = DecodeMemberVisibility(am.Attributes);
                     evStatic = (am.Attributes & MethodAttributes.Static) != 0;
+                    evAbstract = (am.Attributes & MethodAttributes.Abstract) != 0;
+                }
+                if (!accessors.Remover.IsNil)
+                {
+                    evAbstract |= (md.GetMethodDefinition(accessors.Remover).Attributes & MethodAttributes.Abstract) != 0;
                 }
 
                 string evType = DecodeEntityTypeName(md, ev.Type, sigProvider) ?? "?";
                 bool evExternallyVisible = isExternallyVisible && evRank >= 3;
 
-                events[evName] = new EventModel(evName, evType, evStatic, evVis, evRank, evExternallyVisible);
+                events[evName] = new EventModel(evName, evType, evStatic, evAbstract, evVis, evRank, evExternallyVisible);
             }
 
             // 3. Fields / Enum members
@@ -554,6 +570,8 @@ internal static class AssemblyDiffer
 
                 var paramModifiers = new string[mSig.ParameterTypes.Length];
                 var paramNames = new string[mSig.ParameterTypes.Length];
+                var paramHasDefault = new bool[mSig.ParameterTypes.Length];
+                var paramDefaults = new string?[mSig.ParameterTypes.Length];
                 foreach (var pHandle in m.GetParameters())
                 {
                     var p = md.GetParameter(pHandle);
@@ -571,8 +589,18 @@ internal static class AssemblyDiffer
                     {
                         paramModifiers[idx] = "";
                     }
+
+                    bool isOptional = (p.Attributes & ParameterAttributes.Optional) != 0;
+                    bool hasDefaultAttr = (p.Attributes & ParameterAttributes.HasDefault) != 0;
+                    var defHandle = p.GetDefaultValue();
+                    if (isOptional || hasDefaultAttr || !defHandle.IsNil)
+                    {
+                        paramHasDefault[idx] = true;
+                        paramDefaults[idx] = !defHandle.IsNil ? (ReadConstantValue(md, defHandle) ?? "default") : "default";
+                    }
                 }
 
+                var methodGenericParams = ReadGenericParameters(md, m.GetGenericParameters(), sigProvider);
                 string mKind = mName is ".ctor" or ".cctor" ? "constructor" : "method";
                 bool mExternallyVisible = isExternallyVisible && mRank >= 3;
 
@@ -584,10 +612,13 @@ internal static class AssemblyDiffer
                     mVirtual,
                     mFinal,
                     mSig.GenericParameterCount,
+                    methodGenericParams,
                     mSig.ReturnType,
                     mSig.ParameterTypes,
                     paramModifiers.ToImmutableArray(),
                     paramNames.ToImmutableArray(),
+                    paramHasDefault.ToImmutableArray(),
+                    paramDefaults.ToImmutableArray(),
                     mVis,
                     mRank,
                     mExternallyVisible));
@@ -605,6 +636,7 @@ internal static class AssemblyDiffer
                 isStatic,
                 baseType,
                 interfaces,
+                typeGenericParams,
                 enumUnderlyingType,
                 enumMembers,
                 fields,
@@ -698,6 +730,13 @@ internal static class AssemblyDiffer
             typeReasons.Add($"enum_underlying_type_changed ({oldType.EnumUnderlyingType} -> {newType.EnumUnderlyingType})");
             typeBreaking = true;
         }
+
+        CompareGenericParameters(
+            oldType.GenericParameters,
+            newType.GenericParameters,
+            isVirtualOrAbstractMember: false,
+            typeReasons,
+            ref typeBreaking);
 
         if (typeReasons.Count > 0)
         {
@@ -833,9 +872,12 @@ internal static class AssemblyDiffer
             }
             else if (!inOld && inNew && np != null)
             {
+                bool propBreaking = (newType.Kind == "interface" || newType.IsAbstract) && np.IsAbstract;
                 addedMembers.Add(new MemberDiffEntry(
                     newType.FullName, newType.Namespace, np.Name, "property",
-                    np.FormatSignature(), np.Visibility, np.IsExternallyVisible));
+                    np.FormatSignature(), np.Visibility, np.IsExternallyVisible,
+                    Breaking: propBreaking,
+                    Reasons: propBreaking ? new List<string> { "added_abstract_member" } : null));
             }
             else if (inOld && inNew && op != null && np != null)
             {
@@ -852,6 +894,11 @@ internal static class AssemblyDiffer
                     reasons.Add("static_changed");
                     breaking = true;
                 }
+                if (!op.IsAbstract && np.IsAbstract)
+                {
+                    reasons.Add("became_abstract");
+                    breaking = true;
+                }
                 if (op.HasGetter && !np.HasGetter)
                 {
                     reasons.Add("getter_removed");
@@ -859,7 +906,15 @@ internal static class AssemblyDiffer
                 }
                 else if (!op.HasGetter && np.HasGetter)
                 {
-                    reasons.Add("getter_added");
+                    if ((newType.Kind == "interface" || newType.IsAbstract) && np.GetterIsAbstract)
+                    {
+                        reasons.Add("abstract_getter_added");
+                        breaking = true;
+                    }
+                    else
+                    {
+                        reasons.Add("getter_added");
+                    }
                 }
                 else if (op.HasGetter && np.HasGetter && np.GetterRank < op.GetterRank)
                 {
@@ -874,7 +929,15 @@ internal static class AssemblyDiffer
                 }
                 else if (!op.HasSetter && np.HasSetter)
                 {
-                    reasons.Add("setter_added");
+                    if ((newType.Kind == "interface" || newType.IsAbstract) && np.SetterIsAbstract)
+                    {
+                        reasons.Add("abstract_setter_added");
+                        breaking = true;
+                    }
+                    else
+                    {
+                        reasons.Add("setter_added");
+                    }
                 }
                 else if (op.HasSetter && np.HasSetter && np.SetterRank < op.SetterRank)
                 {
@@ -918,9 +981,12 @@ internal static class AssemblyDiffer
             }
             else if (!inOld && inNew && nev != null)
             {
+                bool evBreaking = (newType.Kind == "interface" || newType.IsAbstract) && nev.IsAbstract;
                 addedMembers.Add(new MemberDiffEntry(
                     newType.FullName, newType.Namespace, k, "event",
-                    nev.FormatSignature(), nev.Visibility, nev.IsExternallyVisible));
+                    nev.FormatSignature(), nev.Visibility, nev.IsExternallyVisible,
+                    Breaking: evBreaking,
+                    Reasons: evBreaking ? new List<string> { "added_abstract_member" } : null));
             }
             else if (inOld && inNew && oev != null && nev != null)
             {
@@ -1051,9 +1117,12 @@ internal static class AssemblyDiffer
             foreach (int j in remNewIdx)
             {
                 var nm = newList[j];
+                bool methodBreaking = (newType.Kind == "interface" || newType.IsAbstract) && nm.IsAbstract;
                 addedMembers.Add(new MemberDiffEntry(
                     newType.FullName, newType.Namespace, nm.Name, nm.Kind,
-                    nm.FormatSignature(), nm.Visibility, nm.IsExternallyVisible));
+                    nm.FormatSignature(), nm.Visibility, nm.IsExternallyVisible,
+                    Breaking: methodBreaking,
+                    Reasons: methodBreaking ? new List<string> { "added_abstract_member" } : null));
             }
         }
     }
@@ -1094,6 +1163,49 @@ internal static class AssemblyDiffer
             reasons.Add("no_longer_virtual");
             breaking = true;
         }
+
+        // Parameter renames (breaks Harmony parameter injection & named-argument callers)
+        // and parameter default value removals/changes
+        int paramCount = Math.Min(om.ParameterTypes.Length, nm.ParameterTypes.Length);
+        for (int i = 0; i < paramCount; i++)
+        {
+            string oldName = i < om.ParameterNames.Length ? (om.ParameterNames[i] ?? "") : "";
+            string newName = i < nm.ParameterNames.Length ? (nm.ParameterNames[i] ?? "") : "";
+            if ((!string.IsNullOrEmpty(oldName) || !string.IsNullOrEmpty(newName)) &&
+                !string.Equals(oldName, newName, StringComparison.Ordinal))
+            {
+                reasons.Add($"parameter_renamed ({(string.IsNullOrEmpty(oldName) ? $"arg{i}" : oldName)} -> {(string.IsNullOrEmpty(newName) ? $"arg{i}" : newName)})");
+                breaking = true;
+            }
+
+            bool oldHasDef = i < om.ParameterHasDefault.Length && om.ParameterHasDefault[i];
+            bool newHasDef = i < nm.ParameterHasDefault.Length && nm.ParameterHasDefault[i];
+            string? oldDef = i < om.ParameterDefaults.Length ? om.ParameterDefaults[i] : null;
+            string? newDef = i < nm.ParameterDefaults.Length ? nm.ParameterDefaults[i] : null;
+            string pLabel = !string.IsNullOrEmpty(newName) ? newName : (!string.IsNullOrEmpty(oldName) ? oldName : $"arg{i}");
+
+            if (oldHasDef && !newHasDef)
+            {
+                reasons.Add($"parameter_default_removed ({pLabel}: {oldDef ?? "default"})");
+                breaking = true;
+            }
+            else if (oldHasDef && newHasDef && !string.Equals(oldDef, newDef, StringComparison.Ordinal))
+            {
+                reasons.Add($"parameter_default_changed ({pLabel}: {oldDef ?? "default"} -> {newDef ?? "default"})");
+                breaking = true;
+            }
+            else if (!oldHasDef && newHasDef)
+            {
+                reasons.Add($"parameter_default_added ({pLabel} = {newDef ?? "default"})");
+            }
+        }
+
+        CompareGenericParameters(
+            om.GenericParameters,
+            nm.GenericParameters,
+            isVirtualOrAbstractMember: om.IsVirtual || om.IsAbstract || nm.IsVirtual || nm.IsAbstract,
+            reasons,
+            ref breaking);
 
         if (reasons.Count > 0)
         {
@@ -1211,7 +1323,15 @@ internal static class AssemblyDiffer
         foreach (var m in addedMembers)
         {
             if (!IsHighlightType(m.Type, m.Namespace)) continue;
-            list.Add(new HighlightEntry("added_member", false, m.Type, m.Member, m.Kind, null, m.Signature, new List<string> { "member_added" }));
+            list.Add(new HighlightEntry(
+                "added_member",
+                m.Breaking,
+                m.Type,
+                m.Member,
+                m.Kind,
+                null,
+                m.Signature,
+                m.Reasons is { Count: > 0 } ? m.Reasons : new List<string> { "member_added" }));
         }
 
         return list
@@ -1636,7 +1756,9 @@ internal static class AssemblyDiffer
                 member = m.Member,
                 kind = m.Kind,
                 visibility = m.Visibility,
-                signature = m.Signature
+                signature = m.Signature,
+                breaking = m.Breaking,
+                reasons = m.Reasons ?? new List<string>()
             }),
             changed_members = changedMembers.Take(maxPerSection).Select(m => new
             {
@@ -1820,7 +1942,7 @@ internal static class AssemblyDiffer
         {
             sb.AppendLine($"## Added Members ({addedMembers.Count})");
             foreach (var m in addedMembers.Take(maxPerSection))
-                sb.AppendLine($"- `{m.Type}::{m.Member}` ({m.Kind}): `{m.Signature}`");
+                sb.AppendLine($"- {(m.Breaking ? "[BREAKING] " : "")}`{m.Type}::{m.Member}` ({m.Kind}): `{m.Signature}`");
             AppendTruncationNote(sb, addedMembers.Count, maxPerSection);
             sb.AppendLine();
         }
@@ -1998,6 +2120,106 @@ internal static class AssemblyDiffer
         }
     }
 
+    private static ImmutableArray<GenericParameterModel> ReadGenericParameters(
+        MetadataReader md,
+        GenericParameterHandleCollection handles,
+        ApiChecker.SigTypeNameProvider sigProvider)
+    {
+        if (handles.Count == 0) return ImmutableArray<GenericParameterModel>.Empty;
+
+        var list = new List<GenericParameterModel>(handles.Count);
+        foreach (var gpHandle in handles)
+        {
+            var gp = md.GetGenericParameter(gpHandle);
+            string name = md.GetString(gp.Name);
+            var attrs = gp.Attributes;
+
+            string variance = (attrs & GenericParameterAttributes.VarianceMask) switch
+            {
+                GenericParameterAttributes.Covariant => "out",
+                GenericParameterAttributes.Contravariant => "in",
+                _ => "invariant"
+            };
+
+            var special = new SortedSet<string>(StringComparer.Ordinal);
+            if ((attrs & GenericParameterAttributes.ReferenceTypeConstraint) != 0)
+                special.Add("class");
+            if ((attrs & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0)
+                special.Add("struct");
+            if ((attrs & GenericParameterAttributes.DefaultConstructorConstraint) != 0)
+                special.Add("new()");
+            if (((int)attrs & 0x0020) != 0) // GenericParameterAttributes.AllowByRefLike (.NET 9)
+                special.Add("allows ref struct");
+
+            var typeConstraints = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var cHandle in gp.GetConstraints())
+            {
+                var c = md.GetGenericParameterConstraint(cHandle);
+                string? cName = DecodeEntityTypeName(md, c.Type, sigProvider);
+                if (!string.IsNullOrEmpty(cName))
+                {
+                    typeConstraints.Add(cName);
+                }
+            }
+
+            list.Add(new GenericParameterModel(gp.Index, name, variance, special, typeConstraints));
+        }
+
+        list.Sort((a, b) => a.Index.CompareTo(b.Index));
+        return list.ToImmutableArray();
+    }
+
+    private static void CompareGenericParameters(
+        ImmutableArray<GenericParameterModel> oldParams,
+        ImmutableArray<GenericParameterModel> newParams,
+        bool isVirtualOrAbstractMember,
+        List<string> reasons,
+        ref bool breaking)
+    {
+        int count = Math.Min(oldParams.Length, newParams.Length);
+        for (int i = 0; i < count; i++)
+        {
+            var og = oldParams[i];
+            var ng = newParams[i];
+            string gpLabel = !string.IsNullOrEmpty(ng.Name) ? ng.Name : (!string.IsNullOrEmpty(og.Name) ? og.Name : $"T{i}");
+
+            if (!string.Equals(og.Variance, ng.Variance, StringComparison.Ordinal))
+            {
+                reasons.Add($"generic_variance_changed ({gpLabel}: {og.Variance} -> {ng.Variance})");
+                breaking = true;
+            }
+
+            var addedSpecial = ng.SpecialConstraints.Except(og.SpecialConstraints, StringComparer.Ordinal).ToList();
+            var removedSpecial = og.SpecialConstraints.Except(ng.SpecialConstraints, StringComparer.Ordinal).ToList();
+            var addedTypes = ng.TypeConstraints.Except(og.TypeConstraints, StringComparer.Ordinal).ToList();
+            var removedTypes = og.TypeConstraints.Except(ng.TypeConstraints, StringComparer.Ordinal).ToList();
+
+            var allAdded = addedSpecial.Concat(addedTypes).ToList();
+            var allRemoved = removedSpecial.Concat(removedTypes).ToList();
+
+            if (allAdded.Count > 0)
+            {
+                reasons.Add($"generic_constraint_added ({gpLabel}: {string.Join(", ", allAdded)})");
+                breaking = true;
+            }
+            if (allRemoved.Count > 0)
+            {
+                reasons.Add($"generic_constraint_removed ({gpLabel}: {string.Join(", ", allRemoved)})");
+                if (isVirtualOrAbstractMember || removedSpecial.Contains("struct") || removedSpecial.Contains("class"))
+                {
+                    breaking = true;
+                }
+            }
+        }
+    }
+
+    private sealed record GenericParameterModel(
+        int Index,
+        string Name,
+        string Variance,
+        SortedSet<string> SpecialConstraints,
+        SortedSet<string> TypeConstraints);
+
     private sealed record AssemblySnapshot(
         string DllPath,
         string AssemblyName,
@@ -2015,6 +2237,7 @@ internal static class AssemblyDiffer
         bool IsStatic,
         string? BaseType,
         SortedSet<string> Interfaces,
+        ImmutableArray<GenericParameterModel> GenericParameters,
         string? EnumUnderlyingType,
         Dictionary<string, EnumMemberModel> EnumMembers,
         Dictionary<string, FieldModel> Fields,
@@ -2049,6 +2272,9 @@ internal static class AssemblyDiffer
         string PropertyType,
         ImmutableArray<string> IndexerParams,
         bool IsStatic,
+        bool IsAbstract,
+        bool GetterIsAbstract,
+        bool SetterIsAbstract,
         bool HasGetter,
         bool HasSetter,
         string? GetterVisibility,
@@ -2063,7 +2289,7 @@ internal static class AssemblyDiffer
         {
             string idx = IndexerParams.Length > 0 ? $"[{string.Join(", ", IndexerParams)}]" : "";
             string acc = $"{(HasGetter ? $"{GetterVisibility} get; " : "")}{(HasSetter ? $"{SetterVisibility} set; " : "")}".Trim();
-            return $"{Visibility} {(IsStatic ? "static " : "")}{PropertyType} {Name}{idx} {{ {acc} }}";
+            return $"{Visibility} {(IsStatic ? "static " : "")}{(IsAbstract ? "abstract " : "")}{PropertyType} {Name}{idx} {{ {acc} }}";
         }
     }
 
@@ -2071,11 +2297,12 @@ internal static class AssemblyDiffer
         string Name,
         string EventType,
         bool IsStatic,
+        bool IsAbstract,
         string Visibility,
         int VisibilityRank,
         bool IsExternallyVisible)
     {
-        public string FormatSignature() => $"{Visibility} {(IsStatic ? "static " : "")}event {EventType} {Name}";
+        public string FormatSignature() => $"{Visibility} {(IsStatic ? "static " : "")}{(IsAbstract ? "abstract " : "")}event {EventType} {Name}";
     }
 
     private sealed record MethodModel(
@@ -2086,10 +2313,13 @@ internal static class AssemblyDiffer
         bool IsVirtual,
         bool IsFinal,
         int GenericParamCount,
+        ImmutableArray<GenericParameterModel> GenericParameters,
         string ReturnType,
         ImmutableArray<string> ParameterTypes,
         ImmutableArray<string> ParameterModifiers,
         ImmutableArray<string> ParameterNames,
+        ImmutableArray<bool> ParameterHasDefault,
+        ImmutableArray<string?> ParameterDefaults,
         string Visibility,
         int VisibilityRank,
         bool IsExternallyVisible)
@@ -2115,9 +2345,12 @@ internal static class AssemblyDiffer
                 string pName = i < ParameterNames.Length && !string.IsNullOrEmpty(ParameterNames[i])
                     ? " " + ParameterNames[i]
                     : "";
-                ps.Add($"{mod}{typeDisplay}{pName}");
+                string pDef = i < ParameterHasDefault.Length && ParameterHasDefault[i]
+                    ? $" = {(i < ParameterDefaults.Length ? ParameterDefaults[i] ?? "default" : "default")}"
+                    : "";
+                ps.Add($"{mod}{typeDisplay}{pName}{pDef}");
             }
-            return $"{Visibility} {(IsStatic ? "static " : "")}{ReturnType} {Name}{gen}({string.Join(", ", ps)})";
+            return $"{Visibility} {(IsStatic ? "static " : "")}{(IsAbstract ? "abstract " : "")}{ReturnType} {Name}{gen}({string.Join(", ", ps)})";
         }
     }
 
@@ -2155,7 +2388,9 @@ internal static class AssemblyDiffer
         string Signature,
         string Visibility,
         bool IsExternallyVisible,
-        MethodModel? OldMethod = null);
+        MethodModel? OldMethod = null,
+        bool Breaking = false,
+        List<string>? Reasons = null);
 
     private sealed record ChangedMemberEntry(
         string Type,

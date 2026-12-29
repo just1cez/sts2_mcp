@@ -65,7 +65,7 @@ if (argIndex >= args.Length)
 string mode = args[argIndex].ToLowerInvariant();
 string[] rawRest = args.Skip(argIndex + 1).ToArray();
 
-// Also allow --pck / --sts2 after the mode for ergonomic invocation
+// Also allow --pck / --sts2 / --dll after the mode for ergonomic invocation
 var restList = new List<string>(rawRest.Length);
 for (int i = 0; i < rawRest.Length; i++)
 {
@@ -77,6 +77,11 @@ for (int i = 0; i < rawRest.Length; i++)
     else if (rawRest[i] == "--sts2" && i + 1 < rawRest.Length)
     {
         sts2OverridePath = rawRest[i + 1];
+        i++;
+    }
+    else if (rawRest[i] == "--dll" && i + 1 < rawRest.Length)
+    {
+        dllPath = rawRest[i + 1];
         i++;
     }
     else
@@ -200,17 +205,17 @@ string pattern = ExtractFirstPositional(rest);
 switch (mode)
 {
     case "find":
-        RunFind(dllPath, pattern, rest.Any(a => a == "--all"));
+        RunFind(dllPath, pattern, rest.Any(a => a == "--all"), sts2OverridePath);
         return 0;
     case "subclasses":
-        RunSubclasses(dllPath, pattern);
+        RunSubclasses(dllPath, pattern, sts2OverridePath);
         return 0;
     case "members":
     case "methods":
-        RunMembers(dllPath, SplitTargets(rest));
+        RunMembers(dllPath, SplitTargets(rest), sts2OverridePath);
         return 0;
     case "decompile":
-        RunDecompile(dllPath, SplitTargets(rest));
+        RunDecompile(dllPath, SplitTargets(rest), sts2OverridePath);
         return 0;
     case "strings":
         RunSearchStrings(dllPath, pattern, ParseMaxArg(rest, 200));
@@ -299,13 +304,24 @@ static int ParseMaxArg(string[] rawArgs, int defaultMax)
     return defaultMax;
 }
 
-static CSharpDecompiler CreateDecompiler(string dllPath)
+static CSharpDecompiler CreateDecompiler(string dllPath, string? sts2OverridePath = null)
 {
     var resolver = new UniversalAssemblyResolver(dllPath, false, null);
     var dir = Path.GetDirectoryName(dllPath);
     if (!string.IsNullOrEmpty(dir))
     {
         resolver.AddSearchDirectory(dir);
+    }
+
+    string? sts2Path = sts2OverridePath ?? Discovery.DiscoverDefaultDllPath();
+    if (!string.IsNullOrEmpty(sts2Path))
+    {
+        var sts2Dir = Path.GetDirectoryName(sts2Path);
+        if (!string.IsNullOrEmpty(sts2Dir) && Directory.Exists(sts2Dir) &&
+            !string.Equals(sts2Dir, dir, StringComparison.OrdinalIgnoreCase))
+        {
+            resolver.AddSearchDirectory(sts2Dir);
+        }
     }
 
     return new CSharpDecompiler(dllPath, resolver, new DecompilerSettings
@@ -332,9 +348,9 @@ static string FormatType(IType type)
     return type.Name;
 }
 
-static void RunFind(string dllPath, string pattern, bool includeGenerated)
+static void RunFind(string dllPath, string pattern, bool includeGenerated, string? sts2OverridePath = null)
 {
-    var decompiler = CreateDecompiler(dllPath);
+    var decompiler = CreateDecompiler(dllPath, sts2OverridePath);
     var types = decompiler.TypeSystem.MainModule.TypeDefinitions;
     foreach (var t in types
         .Where(t => string.IsNullOrEmpty(pattern) || t.FullName.Contains(pattern, StringComparison.OrdinalIgnoreCase))
@@ -345,9 +361,9 @@ static void RunFind(string dllPath, string pattern, bool includeGenerated)
     }
 }
 
-static void RunSubclasses(string dllPath, string basePattern)
+static void RunSubclasses(string dllPath, string basePattern, string? sts2OverridePath = null)
 {
-    var decompiler = CreateDecompiler(dllPath);
+    var decompiler = CreateDecompiler(dllPath, sts2OverridePath);
     var types = decompiler.TypeSystem.MainModule.TypeDefinitions;
     var matches = new List<ITypeDefinition>();
 
@@ -384,7 +400,7 @@ static IEnumerable<ITypeDefinition> ResolveTypes(CSharpDecompiler decompiler, st
         .ToList();
 }
 
-static void RunMembers(string dllPath, string[] queries)
+static void RunMembers(string dllPath, string[] queries, string? sts2OverridePath = null)
 {
     if (queries.Length == 0)
     {
@@ -392,7 +408,7 @@ static void RunMembers(string dllPath, string[] queries)
         return;
     }
 
-    var decompiler = CreateDecompiler(dllPath);
+    var decompiler = CreateDecompiler(dllPath, sts2OverridePath);
     foreach (var query in queries)
     {
         var matches = ResolveTypes(decompiler, query).ToList();
@@ -462,7 +478,7 @@ static string FormatParam(IParameter x)
     return $"{prefix}{FormatType(x.Type)} {x.Name}{def}";
 }
 
-static void RunDecompile(string dllPath, string[] targets)
+static void RunDecompile(string dllPath, string[] targets, string? sts2OverridePath = null)
 {
     if (targets.Length == 0)
     {
@@ -470,7 +486,7 @@ static void RunDecompile(string dllPath, string[] targets)
         return;
     }
 
-    var decompiler = CreateDecompiler(dllPath);
+    var decompiler = CreateDecompiler(dllPath, sts2OverridePath);
     foreach (var target in targets)
     {
         int sep = target.IndexOf("::", StringComparison.Ordinal);
