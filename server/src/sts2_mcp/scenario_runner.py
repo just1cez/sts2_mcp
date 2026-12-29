@@ -25,6 +25,152 @@ _CAMEL_BOUNDARY_1 = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 
 
+def _numeric_assertion_keys(fields: tuple[str, ...]) -> frozenset[str]:
+    out: set[str] = set()
+    for field in fields:
+        out.update(
+            {
+                field,
+                f"{field}_gte",
+                f"{field}_lte",
+                f"{field}_delta",
+                f"{field}_delta_gte",
+                f"{field}_delta_lte",
+            }
+        )
+    return frozenset(out)
+
+
+_VALID_ASSERT_TOP_KEYS = frozenset(
+    {
+        "screen",
+        "player",
+        "enemies",
+        "combat",
+        "events_contain",
+        "events_order",
+        "zero_errors",
+        "max_orphan_delta",
+    }
+)
+_VALID_PLAYER_ASSERT_KEYS = _numeric_assertion_keys(
+    (
+        "hp",
+        "block",
+        "energy",
+        "gold",
+        "stars",
+        "hand_count",
+        "draw_pile_count",
+        "discard_pile_count",
+        "exhaust_pile_count",
+        "orbs_count",
+    )
+) | frozenset({"hand_contains", "hand_not_contains", "orbs_contains", "has_power", "lacks_power"})
+_VALID_ENEMY_ASSERT_KEYS = _numeric_assertion_keys(("hp", "block")) | frozenset(
+    {"index", "id", "alive", "has_power", "lacks_power"}
+)
+_VALID_COMBAT_ASSERT_KEYS = _numeric_assertion_keys(("round", "incoming_damage")) | frozenset({"over", "side"})
+_VALID_EVENT_RULE_KEYS = frozenset(
+    {"kind", "min_count", "max_count", "details_contains", "summary_contains", "actor_contains"}
+)
+_VALID_HAS_POWER_KEYS = frozenset({"id", "power_id", "amount", "min_amount", "max_amount"})
+_VALID_LACKS_POWER_KEYS = frozenset({"id", "power_id"})
+
+
+def _validate_power_rule_list(items: Any, *, valid_keys: frozenset[str], context: str) -> None:
+    if items is None:
+        return
+    if not isinstance(items, list):
+        raise ValueError(f"{context} must be a list.")
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            unknown = sorted(set(item.keys()) - valid_keys)
+            if unknown:
+                raise ValueError(
+                    f"Unknown assertion key(s) in {context}[{idx}]: {', '.join(unknown)}. "
+                    f"Allowed keys: {', '.join(sorted(valid_keys))}."
+                )
+
+
+def validate_assertion_spec(spec: dict[str, Any] | None, *, context: str = "assert") -> None:
+    """Validate that a declarative assertion specification contains only supported keys."""
+    if spec is None:
+        return
+    if not isinstance(spec, dict):
+        raise ValueError(f"{context} must be a JSON/YAML object.")
+
+    unknown_top = sorted(set(spec.keys()) - _VALID_ASSERT_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(
+            f"Unknown assertion key(s) in {context}: {', '.join(unknown_top)}. "
+            f"Allowed keys: {', '.join(sorted(_VALID_ASSERT_TOP_KEYS))}."
+        )
+
+    p_spec = spec.get("player")
+    if p_spec is not None:
+        if not isinstance(p_spec, dict):
+            raise ValueError(f"{context}.player must be an object.")
+        unknown_p = sorted(set(p_spec.keys()) - _VALID_PLAYER_ASSERT_KEYS)
+        if unknown_p:
+            raise ValueError(
+                f"Unknown assertion key(s) in {context}.player: {', '.join(unknown_p)}. "
+                f"Allowed keys: {', '.join(sorted(_VALID_PLAYER_ASSERT_KEYS))}."
+            )
+        _validate_power_rule_list(
+            p_spec.get("has_power"), valid_keys=_VALID_HAS_POWER_KEYS, context=f"{context}.player.has_power"
+        )
+        _validate_power_rule_list(
+            p_spec.get("lacks_power"), valid_keys=_VALID_LACKS_POWER_KEYS, context=f"{context}.player.lacks_power"
+        )
+
+    e_list = spec.get("enemies")
+    if e_list is not None:
+        if not isinstance(e_list, list):
+            raise ValueError(f"{context}.enemies must be a list.")
+        for idx, e_spec in enumerate(e_list):
+            if not isinstance(e_spec, dict):
+                raise ValueError(f"{context}.enemies[{idx}] must be an object.")
+            unknown_e = sorted(set(e_spec.keys()) - _VALID_ENEMY_ASSERT_KEYS)
+            if unknown_e:
+                raise ValueError(
+                    f"Unknown assertion key(s) in {context}.enemies[{idx}]: {', '.join(unknown_e)}. "
+                    f"Allowed keys: {', '.join(sorted(_VALID_ENEMY_ASSERT_KEYS))}."
+                )
+            _validate_power_rule_list(
+                e_spec.get("has_power"), valid_keys=_VALID_HAS_POWER_KEYS, context=f"{context}.enemies[{idx}].has_power"
+            )
+            _validate_power_rule_list(
+                e_spec.get("lacks_power"),
+                valid_keys=_VALID_LACKS_POWER_KEYS,
+                context=f"{context}.enemies[{idx}].lacks_power",
+            )
+
+    c_spec = spec.get("combat")
+    if c_spec is not None:
+        if not isinstance(c_spec, dict):
+            raise ValueError(f"{context}.combat must be an object.")
+        unknown_c = sorted(set(c_spec.keys()) - _VALID_COMBAT_ASSERT_KEYS)
+        if unknown_c:
+            raise ValueError(
+                f"Unknown assertion key(s) in {context}.combat: {', '.join(unknown_c)}. "
+                f"Allowed keys: {', '.join(sorted(_VALID_COMBAT_ASSERT_KEYS))}."
+            )
+
+    ev_list = spec.get("events_contain")
+    if ev_list is not None:
+        if not isinstance(ev_list, list):
+            raise ValueError(f"{context}.events_contain must be a list.")
+        for idx, ev_rule in enumerate(ev_list):
+            if isinstance(ev_rule, dict):
+                unknown_ev = sorted(set(ev_rule.keys()) - _VALID_EVENT_RULE_KEYS)
+                if unknown_ev:
+                    raise ValueError(
+                        f"Unknown assertion key(s) in {context}.events_contain[{idx}]: {', '.join(unknown_ev)}. "
+                        f"Allowed keys: {', '.join(sorted(_VALID_EVENT_RULE_KEYS))}."
+                    )
+
+
 def normalize_event_kind(kind: str | None) -> str:
     """Normalize event kind names so both `DamageReceivedEntry` and `damage_received` match."""
     raw = str(kind or "").strip()
@@ -98,8 +244,11 @@ def load_scenario_suite(source: str | Path | dict[str, Any]) -> dict[str, Any]:
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f"Scenario case at index {idx} must be an object.")
-        if not str(case.get("name") or "").strip():
+        case_name = str(case.get("name") or "").strip()
+        if not case_name:
             raise ValueError(f"Scenario case at index {idx} is missing a non-empty 'name'.")
+        if "assert" in case and case["assert"] is not None:
+            validate_assertion_spec(case["assert"], context=f"case '{case_name}'.assert")
 
     return data
 
@@ -369,9 +518,14 @@ def evaluate_assertions(
     errors: list[dict[str, Any]] | None = None,
     before_perf: dict[str, Any] | None = None,
     after_perf: dict[str, Any] | None = None,
+    logs_ok: bool = True,
+    logs_error: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Pure assertion evaluator decoupled from HTTP/bridge I/O for thorough unit testing."""
-    if not spec or not isinstance(spec, dict):
+    if spec is None:
+        return []
+    validate_assertion_spec(spec)
+    if not spec:
         return []
 
     results: list[dict[str, Any]] = []
@@ -672,16 +826,29 @@ def evaluate_assertions(
 
     # 7. zero_errors assertion
     if spec.get("zero_errors") is True:
-        err_cnt = len(err_list)
-        results.append(
-            _record(
-                "zero_errors",
-                err_cnt == 0,
-                0,
-                err_cnt,
-                "zero runtime errors/exceptions" if err_cnt == 0 else f"captured {err_cnt} runtime error/exception log(s)",
+        if not logs_ok:
+            err_code = (logs_error or {}).get("code") or "LOGS_UNREACHABLE"
+            err_msg = (logs_error or {}).get("message") or "bridge /logs request failed"
+            results.append(
+                _record(
+                    "zero_errors",
+                    False,
+                    0,
+                    logs_error or "logs_unreachable",
+                    f"zero_errors failed: could not query bridge /logs ({err_code}: {err_msg})",
+                )
             )
-        )
+        else:
+            err_cnt = len(err_list)
+            results.append(
+                _record(
+                    "zero_errors",
+                    err_cnt == 0,
+                    0,
+                    err_cnt,
+                    "zero runtime errors/exceptions" if err_cnt == 0 else f"captured {err_cnt} runtime error/exception log(s)",
+                )
+            )
 
     # 8. max_orphan_delta assertion
     max_orphan = spec.get("max_orphan_delta")
@@ -734,41 +901,54 @@ async def _execute_setup(
     suite_seed: str,
     suite_ascension: int,
     run_started: bool,
-) -> tuple[bool, bool, list[dict[str, Any]]]:
-    """Execute per-case setup against the live bridge. Returns (ok, run_started_now, setup_errors)."""
+    active_run_key: tuple[str, str, int] | None = None,
+    run_dirty: bool = False,
+) -> tuple[bool, bool, tuple[str, str, int] | None, list[dict[str, Any]]]:
+    """Execute per-case setup against the live bridge. Returns (ok, run_started_now, active_run_key, setup_errors)."""
     errors: list[dict[str, Any]] = []
 
     case_snapshot = setup.get("snapshot") or suite_snapshot
     encounter = setup.get("encounter") or setup.get("encounter_id")
     case_char = setup.get("character") or suite_character
+    case_seed = str(setup.get("seed") or suite_seed)
+    case_asc = int(setup.get("ascension", suite_ascension))
+    desired_run_key: tuple[str, str, int] | None = (
+        (str(case_char).strip().lower(), case_seed, case_asc) if case_char else None
+    )
 
-    # 1. Restore snapshot OR start/reuse unsaved run
+    # 1. Restore snapshot OR start/reuse isolated unsaved run
     if case_snapshot:
         snap_res = await bridge.snapshot_load(str(case_snapshot), wait_for_idle=True, timeout_ms=15000, return_state="standard")
         if not snap_res.get("ok"):
             errors.append({"step": f"snapshot_load:{case_snapshot}", "error": snap_res.get("error")})
-            return False, run_started, errors
+            return False, run_started, active_run_key, errors
         run_started = True
+        active_run_key = None
     else:
-        need_start = not run_started
+        reuse_explicit = bool(setup.get("reuse_run", False))
+        need_start = (
+            not run_started
+            or active_run_key is None
+            or desired_run_key != active_run_key
+            or (run_dirty and not reuse_explicit)
+            or (not encounter and not reuse_explicit)
+        )
         if not need_start:
             st_res = await bridge.state(detail="summary")
             st_data = st_res.get("data") if st_res.get("ok") else {}
-            if not (st_data or {}).get("in_run"):
-                need_start = True
-            elif not encounter and not (st_data or {}).get("in_combat"):
+            if not st_res.get("ok") or not (st_data or {}).get("in_run"):
                 need_start = True
 
         if need_start:
             if not case_char:
                 errors.append({"step": "start_run", "error": {"code": "INVALID_SCENARIO", "message": "Suite or case must specify 'character' or 'snapshot'."}})
-                return False, run_started, errors
+                return False, run_started, active_run_key, errors
             start_res = await bridge.act(
                 action="start_run",
                 params={
                     "character_id": str(case_char),
-                    "seed": str(setup.get("seed") or suite_seed),
-                    "ascension": int(setup.get("ascension", suite_ascension)),
+                    "seed": case_seed,
+                    "ascension": case_asc,
                     "should_save": False,
                     "force": True,
                 },
@@ -778,8 +958,9 @@ async def _execute_setup(
             )
             if not start_res.get("ok"):
                 errors.append({"step": "start_run", "error": start_res.get("error")})
-                return False, run_started, errors
+                return False, run_started, active_run_key, errors
             run_started = True
+            active_run_key = desired_run_key
 
     # 2. Start clean encounter if specified
     if encounter:
@@ -791,7 +972,7 @@ async def _execute_setup(
         )
         if not enc_res.get("ok"):
             errors.append({"step": f"start_encounter:{encounter}", "error": enc_res.get("error")})
-            return False, run_started, errors
+            return False, run_started, active_run_key, errors
         await bridge.act(action="wait_idle", params={"timeout_ms": 10000}, wait_for_idle=True, timeout_ms=10000, return_state="none")
 
     # 3. Numeric stat overrides
@@ -889,10 +1070,22 @@ async def _execute_setup(
         if not str(cmd or "").strip():
             continue
         r = await bridge.debug_console(str(cmd).strip(), wait_for_idle=True)
+        r_data = r.get("data") if isinstance(r.get("data"), dict) else {}
         if not r.get("ok"):
             errors.append({"step": f"console:{cmd}", "error": r.get("error")})
+        elif r_data.get("success") is False:
+            errors.append(
+                {
+                    "step": f"console:{cmd}",
+                    "error": {
+                        "code": "CONSOLE_COMMAND_FAILED",
+                        "message": r_data.get("output") or f"Console command returned success=false: {cmd}",
+                        "details": r_data,
+                    },
+                }
+            )
 
-    return len(errors) == 0, run_started, errors
+    return len(errors) == 0, run_started, active_run_key, errors
 
 
 async def _execute_step(
@@ -1071,13 +1264,22 @@ async def _execute_step(
                 "message": "Missing console command",
             }
         res = await bridge.debug_console(cmd, wait_for_idle=wait_idle, timeout_ms=timeout_ms)
+        res_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        cmd_ok = bool(res.get("ok")) and (res_data.get("success") is not False)
+        err_obj = res.get("error")
+        if res.get("ok") and res_data.get("success") is False:
+            err_obj = {
+                "code": "CONSOLE_COMMAND_FAILED",
+                "message": res_data.get("output") or f"Console command returned success=false: {cmd}",
+                "details": res_data,
+            }
         return {
             "index": step_index,
             "action": action,
-            "ok": bool(res.get("ok")),
+            "ok": cmd_ok,
             "resolved_params": {"command": cmd},
-            "error": res.get("error"),
-            "message": "ok" if res.get("ok") else ((res.get("error") or {}).get("message") or "console failed"),
+            "error": err_obj,
+            "message": "ok" if cmd_ok else ((err_obj or {}).get("message") or "console failed"),
         }
 
     if action == "scene_action":
@@ -1123,6 +1325,59 @@ async def _execute_step(
     }
 
 
+def _case_dirtied_run(
+    *,
+    setup: dict[str, Any],
+    steps: list[dict[str, Any]],
+    before_state: dict[str, Any] | None,
+    after_state: dict[str, Any] | None,
+    case_passed: bool,
+    used_snapshot: bool,
+) -> bool:
+    """Return True if a case mutated run-persistent state (requiring a fresh run before the next case)."""
+    if used_snapshot or not case_passed:
+        return True
+    if (
+        setup.get("spawn_relics")
+        or setup.get("spawn_potions")
+        or setup.get("gold") is not None
+        or setup.get("hp") is not None
+        or setup.get("console_commands")
+        or setup.get("debug_helpers")
+    ):
+        return True
+    for card_item in setup.get("spawn_cards") or []:
+        if isinstance(card_item, dict) and str(card_item.get("pile") or "hand").strip().lower() == "deck":
+            return True
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        act = str(step.get("action") or "").strip().lower()
+        if act in {
+            "use_potion",
+            "discard_potion",
+            "console",
+            "debug_helper",
+            "choose_option",
+            "proceed",
+            "map_move",
+            "scene_action",
+        }:
+            return True
+    if not isinstance(after_state, dict) or not after_state.get("in_run"):
+        return True
+    ov = after_state.get("overlay")
+    if isinstance(ov, dict) and ov.get("type") not in (None, "none"):
+        return True
+    if isinstance(before_state, dict):
+        b_run = before_state.get("run") or {}
+        a_run = after_state.get("run") or {}
+        for key in ("hp", "max_hp", "gold", "relics", "potions"):
+            if b_run.get(key) != a_run.get(key):
+                return True
+    return False
+
+
 async def run_scenario_suite(
     bridge: BridgeClient,
     suite_source: str | Path | dict[str, Any],
@@ -1142,117 +1397,164 @@ async def run_scenario_suite(
 
     suite_started = time.monotonic()
 
+    restore_timescale = 1.0
+    timescale_changed = False
     if suite_timescale is not None:
-        await bridge.debug_helper("set_timescale", params={"scale": float(suite_timescale)}, wait_for_idle=False)
+        init_st = await bridge.state(detail="summary")
+        if init_st.get("ok"):
+            raw_ts = (init_st.get("data") or {}).get("timescale")
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+                restore_timescale = float(raw_ts)
+        ts_res = await bridge.debug_helper("set_timescale", params={"scale": float(suite_timescale)}, wait_for_idle=False)
+        if ts_res.get("ok"):
+            timescale_changed = True
 
     run_started = False
+    active_run_key: tuple[str, str, int] | None = None
+    run_dirty = False
     case_results: list[dict[str, Any]] = []
     total_cases = len(cases)
 
-    for idx, case in enumerate(cases, start=1):
-        case_name = str(case.get("name") or f"case_{idx}")
-        case_desc = str(case.get("description") or "")
-        case_tags = list(case.get("tags") or [])
-        setup = dict(case.get("setup") or {}) if isinstance(case.get("setup"), dict) else {}
-        steps = list(case.get("steps") or [])
-        assert_spec = case.get("assert") if isinstance(case.get("assert"), dict) else {}
+    try:
+        for idx, case in enumerate(cases, start=1):
+            case_name = str(case.get("name") or f"case_{idx}")
+            case_desc = str(case.get("description") or "")
+            case_tags = list(case.get("tags") or [])
+            setup = dict(case.get("setup") or {}) if isinstance(case.get("setup"), dict) else {}
+            steps = list(case.get("steps") or [])
+            assert_spec = case.get("assert") if isinstance(case.get("assert"), dict) else {}
 
-        case_started = time.monotonic()
-        await _emit_progress(progress_callback, idx - 1, total_cases, f"[{idx}/{total_cases}] Running scenario '{case_name}'...")
+            case_started = time.monotonic()
+            await _emit_progress(progress_callback, idx - 1, total_cases, f"[{idx}/{total_cases}] Running scenario '{case_name}'...")
 
-        setup_ok, run_started, setup_errors = await _execute_setup(
-            bridge,
-            setup,
-            suite_snapshot=suite_snapshot,
-            suite_character=suite_char,
-            suite_seed=suite_seed,
-            suite_ascension=suite_asc,
-            run_started=run_started,
-        )
+            used_snapshot = bool(setup.get("snapshot") or suite_snapshot)
+            setup_ok, run_started, active_run_key, setup_errors = await _execute_setup(
+                bridge,
+                setup,
+                suite_snapshot=suite_snapshot,
+                suite_character=suite_char,
+                suite_seed=suite_seed,
+                suite_ascension=suite_asc,
+                run_started=run_started,
+                active_run_key=active_run_key,
+                run_dirty=run_dirty,
+            )
 
-        # Capture baseline state, events seq, logs seq, and perf BEFORE executing steps[]
-        before_state_res = await bridge.state(detail="standard")
-        before_state = before_state_res.get("data") if before_state_res.get("ok") else None
+            # Capture baseline state, events seq, logs seq, and perf BEFORE executing steps[]
+            before_state_res = await bridge.state(detail="standard")
+            before_state = before_state_res.get("data") if before_state_res.get("ok") else None
 
-        before_events_res = await bridge.events(since_seq=0, limit=1)
-        baseline_event_seq = int(((before_events_res.get("data") or {}).get("latest_seq")) or 0)
+            before_events_res = await bridge.events(since_seq=0, limit=1)
+            baseline_event_seq = int(((before_events_res.get("data") or {}).get("latest_seq")) or 0)
 
-        before_logs_res = await bridge.logs(since_seq=0, limit=1)
-        baseline_log_seq = int(((before_logs_res.get("data") or {}).get("latest_seq")) or 0)
+            before_logs_res = await bridge.logs(since_seq=0, limit=1)
+            baseline_log_seq = int(((before_logs_res.get("data") or {}).get("latest_seq")) or 0)
 
-        before_perf_res = await bridge.perf(reset_baseline=False, diff_baseline=False)
-        before_perf = before_perf_res.get("data") if before_perf_res.get("ok") else None
+            before_perf_res = await bridge.perf(reset_baseline=False, diff_baseline=False)
+            before_perf = before_perf_res.get("data") if before_perf_res.get("ok") else None
 
-        # Execute steps[]
-        step_results: list[dict[str, Any]] = []
-        steps_ok = True
-        if setup_ok:
-            for s_idx, step in enumerate(steps):
-                if not isinstance(step, dict):
-                    continue
-                s_res = await _execute_step(bridge, step, s_idx)
-                step_results.append(s_res)
-                if not s_res.get("ok"):
-                    steps_ok = False
-                    if not step.get("continue_on_error", False):
-                        break
-        else:
-            steps_ok = False
+            # Execute steps[]
+            step_results: list[dict[str, Any]] = []
+            steps_ok = True
+            if setup_ok:
+                for s_idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    s_res = await _execute_step(bridge, step, s_idx)
+                    step_results.append(s_res)
+                    if not s_res.get("ok"):
+                        steps_ok = False
+                        if not step.get("continue_on_error", False):
+                            break
+            else:
+                steps_ok = False
 
-        # Capture after-state, delta events, delta errors, and after-perf
-        after_state_res = await bridge.state(detail="standard")
-        after_state = after_state_res.get("data") if after_state_res.get("ok") else None
+            # Capture after-state, delta events, delta errors, and after-perf
+            after_state_res = await bridge.state(detail="standard")
+            after_state = after_state_res.get("data") if after_state_res.get("ok") else None
 
-        after_events_res = await bridge.events(since_seq=baseline_event_seq, limit=500)
-        delta_events = (after_events_res.get("data") or {}).get("entries", []) if after_events_res.get("ok") else []
+            after_events_res = await bridge.events(since_seq=baseline_event_seq, limit=500)
+            delta_events = (after_events_res.get("data") or {}).get("entries", []) if after_events_res.get("ok") else []
 
-        after_logs_res = await bridge.logs(since_seq=baseline_log_seq, limit=200, level="error,exception")
-        delta_errors = (after_logs_res.get("data") or {}).get("entries", []) if after_logs_res.get("ok") else []
+            after_logs_res = await bridge.logs(since_seq=baseline_log_seq, limit=200, level="error,exception")
+            logs_ok = bool(before_logs_res.get("ok")) and bool(after_logs_res.get("ok"))
+            logs_error = (
+                after_logs_res.get("error")
+                if not after_logs_res.get("ok")
+                else (before_logs_res.get("error") if not before_logs_res.get("ok") else None)
+            )
+            delta_errors = list((after_logs_res.get("data") or {}).get("entries", [])) if after_logs_res.get("ok") else []
+            if not logs_ok:
+                delta_errors.append(
+                    {
+                        "level": "error",
+                        "category": "BridgeClient",
+                        "message": f"Failed to query bridge /logs: {(logs_error or {}).get('message') or logs_error}",
+                        "error": logs_error,
+                    }
+                )
 
-        after_perf_res = await bridge.perf(reset_baseline=False, diff_baseline=False)
-        after_perf = after_perf_res.get("data") if after_perf_res.get("ok") else None
+            after_perf_res = await bridge.perf(reset_baseline=False, diff_baseline=False)
+            after_perf = after_perf_res.get("data") if after_perf_res.get("ok") else None
 
-        orphan_delta: int | None = None
-        if isinstance(before_perf, dict) and isinstance(after_perf, dict):
-            b_o = _to_number(before_perf.get("orphan_node_count"))
-            a_o = _to_number(after_perf.get("orphan_node_count"))
-            if b_o is not None and a_o is not None:
-                orphan_delta = int(a_o - b_o)
+            orphan_delta: int | None = None
+            if isinstance(before_perf, dict) and isinstance(after_perf, dict):
+                b_o = _to_number(before_perf.get("orphan_node_count"))
+                a_o = _to_number(after_perf.get("orphan_node_count"))
+                if b_o is not None and a_o is not None:
+                    orphan_delta = int(a_o - b_o)
 
-        assertions = evaluate_assertions(
-            assert_spec,
-            before_state=before_state,
-            after_state=after_state,
-            events=delta_events,
-            errors=delta_errors,
-            before_perf=before_perf,
-            after_perf=after_perf,
-        )
-        failed_assertions = [a for a in assertions if not a["passed"]]
-        case_passed = setup_ok and steps_ok and len(failed_assertions) == 0
-        case_elapsed_ms = int((time.monotonic() - case_started) * 1000)
+            assertions = evaluate_assertions(
+                assert_spec,
+                before_state=before_state,
+                after_state=after_state,
+                events=delta_events,
+                errors=delta_errors,
+                before_perf=before_perf,
+                after_perf=after_perf,
+                logs_ok=logs_ok,
+                logs_error=logs_error,
+            )
+            failed_assertions = [a for a in assertions if not a["passed"]]
+            case_passed = setup_ok and steps_ok and len(failed_assertions) == 0
+            case_elapsed_ms = int((time.monotonic() - case_started) * 1000)
 
-        case_results.append(
-            {
-                "name": case_name,
-                "description": case_desc,
-                "tags": case_tags,
-                "passed": case_passed,
-                "elapsed_ms": case_elapsed_ms,
-                "setup_ok": setup_ok,
-                "setup_errors": setup_errors,
-                "steps_ok": steps_ok,
-                "steps": step_results,
-                "assertions": assertions,
-                "failed_assertions": failed_assertions,
-                "event_count": len(delta_events),
-                "error_count": len(delta_errors),
-                "errors": delta_errors,
-                "orphan_delta": orphan_delta,
-            }
-        )
-        status_label = "PASS" if case_passed else "FAIL"
-        await _emit_progress(progress_callback, idx, total_cases, f"[{idx}/{total_cases}] {case_name}: {status_label}")
+            run_dirty = _case_dirtied_run(
+                setup=setup,
+                steps=steps,
+                before_state=before_state,
+                after_state=after_state,
+                case_passed=case_passed,
+                used_snapshot=used_snapshot,
+            )
+
+            case_results.append(
+                {
+                    "name": case_name,
+                    "description": case_desc,
+                    "tags": case_tags,
+                    "passed": case_passed,
+                    "elapsed_ms": case_elapsed_ms,
+                    "setup_ok": setup_ok,
+                    "setup_errors": setup_errors,
+                    "steps_ok": steps_ok,
+                    "steps": step_results,
+                    "assertions": assertions,
+                    "failed_assertions": failed_assertions,
+                    "event_count": len(delta_events),
+                    "error_count": len(delta_errors),
+                    "errors": delta_errors,
+                    "orphan_delta": orphan_delta,
+                }
+            )
+            status_label = "PASS" if case_passed else "FAIL"
+            await _emit_progress(progress_callback, idx, total_cases, f"[{idx}/{total_cases}] {case_name}: {status_label}")
+    finally:
+        if timescale_changed:
+            try:
+                await bridge.debug_helper("set_timescale", params={"scale": restore_timescale}, wait_for_idle=False)
+            except Exception:
+                pass
 
     passed_cases = sum(1 for c in case_results if c["passed"])
     failed_cases = total_cases - passed_cases

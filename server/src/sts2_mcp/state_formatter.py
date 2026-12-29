@@ -43,9 +43,14 @@ def _fmt_legal_action(act: dict[str, Any]) -> str:
         ti = params.get("target_index")
         return f"use_potion({slot}->{ti})" if ti is not None else f"use_potion({slot})"
     if name == "map_move":
+        if params.get("cancel_vote") is True:
+            return "map_move(cancel_vote=True)"
         if "col" in params and "row" in params:
             return f"map_move({params['col']},{params['row']})"
-        return f"map_move({params.get('index')})"
+        if "index" in params:
+            return f"map_move({params.get('index')})"
+        kv = ",".join(f"{k}={v}" for k, v in params.items())
+        return f"map_move({kv})" if kv else "map_move"
     if name == "choose_option":
         idx = params.get("index")
         label = _short(act.get("label"), 28)
@@ -121,6 +126,8 @@ def _fmt_coop_lobby(lobby: dict[str, Any]) -> list[str]:
         hdr_bits.append("all_ready=true")
     elif lobby.get("can_start") is True:
         hdr_bits.append("can_start=true")
+    if lobby.get("last_error"):
+        hdr_bits.append(f"last_error={_short(str(lobby['last_error']), 80)}")
 
     out = ["Co-op Lobby: " + " | ".join(hdr_bits)]
     for i, pl in enumerate(players):
@@ -143,6 +150,10 @@ def _fmt_multiplayer_section(mp: dict[str, Any]) -> str | None:
         bits.append(f"net={mp['net_type']}")
     elif mp.get("role"):
         bits.append(f"role={mp['role']}")
+
+    connected_ids = mp.get("connected_player_ids")
+    if isinstance(connected_ids, list):
+        bits.append(f"connected=[{','.join(str(x) for x in connected_ids)}]")
 
     map_votes = mp.get("map_votes")
     if map_votes:
@@ -729,9 +740,23 @@ def compute_state_diff(
         for r in (curr_run.get("relics") or [])
         if str(r.get("id")) not in prev_relics
     ]
-    diff["potions_changed"] = (prev_run.get("potions") or []) != (curr_run.get("potions") or [])
-    diff["orbs_changed"] = (prev_player.get("orbs") or None) != (curr_player.get("orbs") or None)
-    diff["allies_changed"] = (prev_combat.get("allies") or []) != (curr_combat.get("allies") or [])
+    curr_potions = curr_run.get("potions") or []
+    potions_changed = (prev_run.get("potions") or []) != curr_potions
+    diff["potions_changed"] = potions_changed
+    if potions_changed:
+        diff["potions"] = curr_potions
+
+    curr_orbs = curr_player.get("orbs") or None
+    orbs_changed = (prev_player.get("orbs") or None) != curr_orbs
+    diff["orbs_changed"] = orbs_changed
+    if orbs_changed:
+        diff["orbs"] = curr_orbs
+
+    curr_allies = curr_combat.get("allies") or []
+    allies_changed = (prev_combat.get("allies") or []) != curr_allies
+    diff["allies_changed"] = allies_changed
+    if allies_changed:
+        diff["allies"] = curr_allies
     overlay_changed = (prev_state.get("overlay") or None) != (curr_state.get("overlay") or None)
     diff["overlay_changed"] = overlay_changed
     if overlay_changed:
@@ -787,15 +812,21 @@ def compute_state_diff(
                         "is_ready": c_ready,
                     }
                 )
-        diff["coop_lobby_changed"] = True
-        diff["coop_lobby_delta"] = {
+        prev_last_err = (prev_lobby or {}).get("last_error") if isinstance(prev_lobby, dict) else None
+        curr_last_err = (curr_lobby or {}).get("last_error") if isinstance(curr_lobby, dict) else None
+        lobby_delta: dict[str, Any] = {
             "prev_player_count": len(prev_l_players),
             "player_count": len(curr_l_players),
             "ready_changes": ready_changes,
             "coop_lobby": curr_lobby,
         }
+        if prev_last_err != curr_last_err or curr_last_err is not None:
+            lobby_delta["prev_last_error"] = prev_last_err
+            lobby_delta["last_error"] = curr_last_err
+        diff["coop_lobby_changed"] = True
+        diff["coop_lobby_delta"] = lobby_delta
 
-    # In-run multiplayer vote / ready / waiting deltas (v1.3)
+    # In-run multiplayer vote / ready / waiting / teammate deltas (v1.3)
     prev_mp = prev_run.get("multiplayer")
     curr_mp = curr_run.get("multiplayer")
     prev_players_by_idx = {
@@ -803,7 +834,9 @@ def compute_state_diff(
         for i, p in enumerate(prev_run.get("players") or [])
         if isinstance(p, dict)
     }
+    is_multiplayer = bool(curr_run.get("is_multiplayer")) or len(curr_run.get("players") or []) > 1
     ended_turn_changes: list[dict[str, Any]] = []
+    teammate_deltas: list[dict[str, Any]] = []
     for i, cp in enumerate(curr_run.get("players") or []):
         if not isinstance(cp, dict):
             continue
@@ -819,12 +852,37 @@ def compute_state_diff(
                     "ended_turn": bool(cp.get("ended_turn")),
                 }
             )
+        if is_multiplayer and not bool(cp.get("is_local")):
+            hp_d = _delta(cp.get("hp"), pp.get("hp")) if pp is not None else 0
+            max_hp_d = _delta(cp.get("max_hp"), pp.get("max_hp")) if pp is not None else 0
+            blk_d = _delta(cp.get("block"), pp.get("block")) if pp is not None else 0
+            gold_d = _delta(cp.get("gold"), pp.get("gold")) if pp is not None else 0
+            alive_chg = (pp is None) or (pp.get("is_alive") != cp.get("is_alive"))
+            if pp is None or hp_d != 0 or max_hp_d != 0 or blk_d != 0 or gold_d != 0 or alive_chg:
+                teammate_deltas.append(
+                    {
+                        "index": p_idx,
+                        "net_id": cp.get("net_id"),
+                        "character": cp.get("character_name") or cp.get("character_id"),
+                        "hp": cp.get("hp"),
+                        "max_hp": cp.get("max_hp"),
+                        "hp_delta": hp_d,
+                        "max_hp_delta": max_hp_d,
+                        "block": cp.get("block"),
+                        "block_delta": blk_d,
+                        "gold": cp.get("gold"),
+                        "gold_delta": gold_d,
+                        "is_alive": cp.get("is_alive", True),
+                        "ended_turn": bool(cp.get("ended_turn")),
+                    }
+                )
 
-    if prev_mp != curr_mp or ended_turn_changes:
+    if prev_mp != curr_mp or ended_turn_changes or teammate_deltas:
         p_mp = prev_mp if isinstance(prev_mp, dict) else {}
         c_mp = curr_mp if isinstance(curr_mp, dict) else {}
         mp_delta: dict[str, Any] = {}
         for field_key in (
+            "connected_player_ids",
             "map_votes",
             "event_is_shared",
             "shared_event_votes",
@@ -850,6 +908,9 @@ def compute_state_diff(
                 mp_delta[field_key] = c_mp.get(field_key)
         if ended_turn_changes:
             mp_delta["players_ended_turn_changed"] = ended_turn_changes
+        if teammate_deltas:
+            mp_delta["teammate_deltas"] = teammate_deltas
+            diff["teammate_deltas"] = teammate_deltas
         diff["multiplayer_changed"] = True
         diff["multiplayer_delta"] = mp_delta
 

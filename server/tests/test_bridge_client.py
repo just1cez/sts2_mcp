@@ -310,3 +310,19 @@ async def test_act_http_timeout_accounts_for_inner_action_timeout_ms() -> None:
         assert captured_timeouts[-1] >= 55.0
     finally:
         await client.aclose()
+
+
+async def test_bridge_client_bypasses_system_proxies_via_trust_env_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+
+    client = BridgeClient("http://127.0.0.1:15526")
+    try:
+        http_client = client._get_client()
+        assert http_client._trust_env is False
+        assert http_client._mounts == {}
+    finally:
+        await client.aclose()

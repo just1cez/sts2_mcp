@@ -19,9 +19,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import ServerConfig
+import httpx
+
+from .config import DEFAULT_BRIDGE_PORT, ServerConfig
 
 GAME_PROCESS_NAME = "SlayTheSpire2.exe"
+
+
+def _probe_bridge_health(port: int, *, timeout_s: float = 1.0) -> dict[str, Any] | None:
+    """Fast localhost /health probe bypassing system/VPN proxies (trust_env=False)."""
+    url = f"http://127.0.0.1:{int(port)}/health"
+    try:
+        with httpx.Client(trust_env=False, timeout=httpx.Timeout(timeout_s, connect=timeout_s)) as client:
+            resp = client.get(url, headers={"Accept": "application/json"})
+        payload = resp.json()
+        if isinstance(payload, dict) and payload.get("ok") and isinstance(payload.get("data"), dict):
+            return payload["data"]
+    except Exception:
+        return None
+    return None
 
 _RENDERER_MAP = {
     "vulkan": "vulkan",
@@ -249,6 +265,17 @@ class ProcessManager:
         """Return current local process & path status (offline, does not call bridge)."""
         procs = find_game_processes()
         settings_path = self.config.resolve_settings_path()
+        local_deployed = (self.config.mods_dir / "Sts2McpBridge" / "Sts2McpBridge.dll").is_file()
+        workshop_dirs = self.config.workshop_bridge_dirs()
+        workshop_deployed = any((d / "Sts2McpBridge.dll").is_file() for d in workshop_dirs)
+        if local_deployed and workshop_deployed:
+            install_source: str | None = "both"
+        elif workshop_deployed:
+            install_source = "steam_workshop"
+        elif local_deployed:
+            install_source = "mods_directory"
+        else:
+            install_source = None
         return {
             "running": len(procs) > 0,
             "processes": procs,
@@ -256,7 +283,9 @@ class ProcessManager:
             "game_exe": str(self.config.game_exe),
             "game_exe_exists": self.config.game_exe.is_file(),
             "mods_dir": str(self.config.mods_dir),
-            "bridge_mod_deployed": (self.config.mods_dir / "Sts2McpBridge" / "Sts2McpBridge.dll").is_file(),
+            "bridge_mod_deployed": local_deployed or workshop_deployed,
+            "bridge_install_source": install_source,
+            "workshop_bridge_dirs": [str(p) for p in workshop_dirs],
             "settings_path": str(settings_path),
             "settings_exists": settings_path.is_file(),
             "godot_log_path": str(self.config.godot_log_path),
@@ -324,7 +353,27 @@ class ProcessManager:
                 "message": f"Unsupported renderer '{renderer}'. Choose one of: vulkan, d3d12, opengl3.",
             }
 
-        multi_allowed = allow_multiple or (bridge_port is not None and effective_port != int(self.config.bridge_port or 15526))
+        live_health = _probe_bridge_health(effective_port, timeout_s=1.0)
+        if live_health is not None:
+            raw_pid = live_health.get("pid")
+            live_pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+            return {
+                "ok": True,
+                "already_running": True,
+                "pid": live_pid,
+                "bridge_port": effective_port,
+                "bridge_health": live_health,
+                "message": (
+                    f"STS2 bridge is already live on port {effective_port}"
+                    + (f" (PID {live_pid})." if live_pid is not None else ".")
+                ),
+            }
+
+        multi_allowed = (
+            bool(allow_multiple)
+            or effective_port != DEFAULT_BRIDGE_PORT
+            or bridge_port is not None
+        )
 
         existing = find_game_processes()
         if existing and not multi_allowed:
@@ -424,15 +473,73 @@ class ProcessManager:
         self,
         *,
         pid: int | None = None,
+        bridge_port: int | None = None,
         force: bool = False,
         timeout_s: float = 10.0,
     ) -> dict[str, Any]:
-        """Terminate running SlayTheSpire2.exe process(es)."""
-        targets = [pid] if pid is not None else [p["pid"] for p in find_game_processes()]
+        """Terminate running SlayTheSpire2.exe process(es), targeting bridge_port's PID first when pid is omitted."""
+        target_port: int | None = None
+        if pid is not None:
+            targets = [int(pid)]
+        else:
+            try:
+                target_port = (
+                    int(bridge_port)
+                    if bridge_port is not None
+                    else int(self.config.bridge_port or DEFAULT_BRIDGE_PORT)
+                )
+            except (TypeError, ValueError):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": f"Invalid bridge_port '{bridge_port}'. Must be an integer between 1024 and 65535.",
+                }
+            if bridge_port is not None and not (1024 <= target_port <= 65535):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": f"Invalid bridge_port {target_port}. Must be between 1024 and 65535.",
+                }
+
+            configured_port = int(self.config.bridge_port or DEFAULT_BRIDGE_PORT)
+            distinct_multi_port = (target_port != DEFAULT_BRIDGE_PORT) or (
+                bridge_port is not None and target_port != configured_port
+            )
+
+            live_health = await asyncio.to_thread(_probe_bridge_health, target_port, timeout_s=1.0)
+            live_pid = (
+                int(live_health["pid"])
+                if isinstance(live_health, dict)
+                and isinstance(live_health.get("pid"), int)
+                and not isinstance(live_health.get("pid"), bool)
+                and int(live_health["pid"]) > 0
+                else None
+            )
+
+            if live_pid is not None:
+                targets = [live_pid]
+            elif distinct_multi_port:
+                return {
+                    "ok": True,
+                    "stopped_pids": [],
+                    "forced_pids": [],
+                    "remaining_pids": [],
+                    "bridge_port": target_port,
+                    "message": (
+                        f"No running STS2 bridge responded on port {target_port}; "
+                        "skipped terminating other SlayTheSpire2.exe instances."
+                    ),
+                }
+            else:
+                targets = [p["pid"] for p in find_game_processes()]
+
         if not targets:
             return {
                 "ok": True,
                 "stopped_pids": [],
+                "forced_pids": [],
+                "remaining_pids": [],
+                "bridge_port": target_port,
                 "message": f"No running {GAME_PROCESS_NAME} processes found.",
             }
 
@@ -465,6 +572,7 @@ class ProcessManager:
             "stopped_pids": stopped,
             "forced_pids": forced,
             "remaining_pids": remaining,
+            "bridge_port": target_port,
         }
 
     def ensure_mod_enabled(
@@ -521,11 +629,14 @@ class ProcessManager:
 
         mod_settings = data.get("mod_settings")
         if not isinstance(mod_settings, dict):
-            mod_settings = {"mod_list": [], "mods_enabled": True}
+            mod_settings = {
+                "mod_list": [],
+                "mods_enabled": bool(enabled and enable_mods_globally),
+            }
             data["mod_settings"] = mod_settings
             changes.append("created mod_settings")
 
-        if enable_mods_globally and mod_settings.get("mods_enabled") is not True:
+        if enabled and enable_mods_globally and mod_settings.get("mods_enabled") is not True:
             mod_settings["mods_enabled"] = True
             changes.append("mod_settings.mods_enabled=true")
 
@@ -535,14 +646,54 @@ class ProcessManager:
             mod_settings["mod_list"] = mod_list
             changes.append("created mod_settings.mod_list")
 
+        explicit_source = source.strip() if isinstance(source, str) and source.strip() else None
+
+        def _entry_source_norm(entry: dict[str, Any]) -> str:
+            raw_src = entry.get("source")
+            return str(raw_src).strip().lower() if isinstance(raw_src, str) and raw_src.strip() else ""
+
         matched_entry: dict[str, Any] | None = None
-        for entry in mod_list:
-            if isinstance(entry, dict) and str(entry.get("id", "")).lower() == mod_id.lower():
-                matched_entry = entry
-                break
+        if explicit_source is not None:
+            target_src_lower = explicit_source.lower()
+            for entry in mod_list:
+                if not isinstance(entry, dict) or str(entry.get("id", "")).lower() != mod_id.lower():
+                    continue
+                e_src = _entry_source_norm(entry)
+                if e_src == target_src_lower or (not e_src and target_src_lower == "mods_directory"):
+                    matched_entry = entry
+                    break
+        else:
+            id_matches_list = [
+                entry
+                for entry in mod_list
+                if isinstance(entry, dict) and str(entry.get("id", "")).lower() == mod_id.lower()
+            ]
+            if len(id_matches_list) == 1:
+                matched_entry = id_matches_list[0]
+            elif len(id_matches_list) > 1:
+                preferred_src = "mods_directory"
+                if (
+                    mod_id.lower() == "sts2mcpbridge"
+                    and not (self.config.mods_dir / "Sts2McpBridge" / "Sts2McpBridge.json").is_file()
+                    and self.config.workshop_bridge_dirs()
+                ):
+                    preferred_src = "steam_workshop"
+                matched_entry = next(
+                    (e for e in id_matches_list if (_entry_source_norm(e) or "mods_directory") == preferred_src),
+                    id_matches_list[0],
+                )
 
         if matched_entry is None:
-            resolved_source = source or "mods_directory"
+            if explicit_source is not None:
+                resolved_source = explicit_source
+            elif (
+                mod_id.lower() == "sts2mcpbridge"
+                and not (self.config.mods_dir / "Sts2McpBridge" / "Sts2McpBridge.json").is_file()
+                and self.config.workshop_bridge_dirs()
+            ):
+                resolved_source = "steam_workshop"
+            else:
+                resolved_source = "mods_directory"
             matched_entry = {
                 "id": mod_id,
                 "is_enabled": bool(enabled),
@@ -554,10 +705,10 @@ class ProcessManager:
             if matched_entry.get("is_enabled") is not bool(enabled):
                 matched_entry["is_enabled"] = bool(enabled)
                 changes.append(f"set mod '{mod_id}' is_enabled={enabled}")
-            if source is not None and source != "":
-                if matched_entry.get("source") != source:
-                    matched_entry["source"] = source
-                    changes.append(f"set mod '{mod_id}' source={source}")
+            if explicit_source is not None:
+                if not matched_entry.get("source"):
+                    matched_entry["source"] = explicit_source
+                    changes.append(f"set mod '{mod_id}' source={explicit_source}")
             elif not matched_entry.get("source"):
                 matched_entry["source"] = "mods_directory"
                 changes.append(f"set mod '{mod_id}' source=mods_directory")
@@ -620,6 +771,132 @@ class ProcessManager:
             "backup_path": backup_path,
             "mod_entry": matched_entry,
             "mods_enabled": mod_settings.get("mods_enabled"),
+        }
+
+    def _collect_built_files(
+        self,
+        resolved_project: Path,
+        configuration: str,
+        *,
+        is_bridge: bool,
+        mod_id: str | None = None,
+    ) -> list[Path]:
+        """Collect freshly built mod artifacts from `bin/<configuration>` and project root."""
+        proj_stem = resolved_project.stem
+        effective_mod_id = mod_id.strip() if isinstance(mod_id, str) and mod_id.strip() else None
+        bin_config_dir = resolved_project.parent / "bin" / configuration
+        out_dirs: list[Path] = []
+        if bin_config_dir.is_dir():
+            out_dirs.extend(p for p in bin_config_dir.glob("net*") if p.is_dir())
+            out_dirs.append(bin_config_dir)
+            out_dirs.sort(
+                key=lambda p: (p / f"{proj_stem}.dll").stat().st_mtime
+                if (p / f"{proj_stem}.dll").is_file()
+                else p.stat().st_mtime,
+                reverse=True,
+            )
+        search_roots = out_dirs + [resolved_project.parent]
+        exts = (".dll", ".json") if is_bridge else (".dll", ".pdb", ".json", ".pck")
+        collected: list[Path] = []
+        seen_names: set[str] = set()
+        for root in search_roots:
+            for ext in exts:
+                cand = root / f"{proj_stem}{ext}"
+                if cand.is_file() and cand.name.lower() not in seen_names:
+                    collected.append(cand)
+                    seen_names.add(cand.name.lower())
+                elif not is_bridge and effective_mod_id and ext in (".json", ".pck"):
+                    alt = root / f"{effective_mod_id}{ext}"
+                    if alt.is_file() and alt.name.lower() not in seen_names:
+                        collected.append(alt)
+                        seen_names.add(alt.name.lower())
+        return collected
+
+    def deploy_built_files(
+        self,
+        *,
+        target: str = "bridge",
+        project_path: str | Path | None = None,
+        configuration: str = "Release",
+        deploy_dir: str | None = None,
+        mod_id: str | None = None,
+        source_files: list[str | Path] | None = None,
+    ) -> dict[str, Any]:
+        """Copy freshly built mod files into `<game_dir>/mods/<mod>/` with clean lock-error handling."""
+        is_bridge = False
+        resolved_project: Path | None = None
+        if project_path:
+            resolved_project = Path(project_path)
+            if resolved_project.stem.lower() == "sts2mcpbridge":
+                is_bridge = True
+        elif target.strip().lower() == "bridge":
+            resolved_project = self.config.bridge_project_path
+            is_bridge = True
+
+        effective_mod_id = mod_id.strip() if isinstance(mod_id, str) and mod_id.strip() else None
+        if deploy_dir:
+            dest_dir = Path(deploy_dir)
+        elif is_bridge:
+            dest_dir = self.config.mods_dir / "Sts2McpBridge"
+        elif effective_mod_id:
+            dest_dir = self.config.mods_dir / effective_mod_id
+        elif resolved_project is not None:
+            dest_dir = self.config.mods_dir / resolved_project.stem
+        else:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENT",
+                "message": "Cannot determine deploy destination directory without project_path, mod_id, or deploy_dir.",
+            }
+
+        files_to_copy: list[Path] = []
+        if source_files is not None:
+            files_to_copy = [Path(p) for p in source_files if Path(p).is_file()]
+        elif resolved_project is not None and resolved_project.is_file():
+            files_to_copy = self._collect_built_files(
+                resolved_project,
+                configuration,
+                is_bridge=is_bridge,
+                mod_id=effective_mod_id,
+            )
+        else:
+            return {
+                "ok": False,
+                "error_code": "PROJECT_NOT_FOUND",
+                "message": f"C# project file not found at: {resolved_project}",
+            }
+
+        if not files_to_copy:
+            return {
+                "ok": False,
+                "error_code": "BUILD_OUTPUT_NOT_FOUND",
+                "message": f"No built mod artifacts found to deploy to {dest_dir}.",
+                "dest_dir": str(dest_dir),
+            }
+
+        deployed_files: list[str] = []
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for src_file in files_to_copy:
+                dest_file = dest_dir / src_file.name
+                shutil.copy2(src_file, dest_file)
+                deployed_files.append(str(dest_file))
+        except (OSError, shutil.SameFileError) as exc:
+            return {
+                "ok": False,
+                "error_code": "DEPLOY_IO_ERROR",
+                "message": (
+                    f"Failed deploying mod files to {dest_dir} "
+                    f"(ensure SlayTheSpire2.exe is stopped so DLLs are unlocked): {exc}"
+                ),
+                "dest_dir": str(dest_dir),
+                "deployed_files": deployed_files,
+            }
+
+        return {
+            "ok": True,
+            "dest_dir": str(dest_dir),
+            "deployed_files": deployed_files,
         }
 
     async def build_and_deploy(
@@ -714,45 +991,53 @@ class ProcessManager:
 
         diagnostics, structured_diagnostics = parse_msbuild_diagnostics(stdout_text + "\n" + stderr_text, limit=50)
 
+        built_files: list[str] = []
         deployed_files: list[str] = []
+        if proc.returncode == 0:
+            built_paths = self._collect_built_files(
+                resolved_project,
+                configuration,
+                is_bridge=is_bridge,
+                mod_id=mod_id,
+            )
+            built_files = [str(p) for p in built_paths]
+
         if deploy and proc.returncode == 0:
             if is_bridge:
                 bridge_mod_dir = self.config.mods_dir / "Sts2McpBridge"
                 if bridge_mod_dir.is_dir():
                     deployed_files = sorted(str(p) for p in bridge_mod_dir.iterdir() if p.is_file())
             else:
-                proj_stem = resolved_project.stem
                 effective_mod_id = mod_id.strip() if isinstance(mod_id, str) and mod_id.strip() else None
-                dest_dir = Path(deploy_dir) if deploy_dir else (self.config.mods_dir / (effective_mod_id or proj_stem))
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                bin_config_dir = resolved_project.parent / "bin" / configuration
-                out_dirs: list[Path] = []
-                if bin_config_dir.is_dir():
-                    out_dirs.extend(p for p in bin_config_dir.glob("net*") if p.is_dir())
-                    out_dirs.append(bin_config_dir)
-                    out_dirs.sort(
-                        key=lambda p: (p / f"{proj_stem}.dll").stat().st_mtime
-                        if (p / f"{proj_stem}.dll").is_file()
-                        else p.stat().st_mtime,
-                        reverse=True,
-                    )
-                search_roots = out_dirs + [resolved_project.parent]
-                copied_names: set[str] = set()
-                for root in search_roots:
-                    for ext in (".dll", ".pdb", ".json", ".pck"):
-                        cand = root / f"{proj_stem}{ext}"
-                        if cand.is_file() and cand.name.lower() not in copied_names:
-                            dest_file = dest_dir / cand.name
-                            shutil.copy2(cand, dest_file)
-                            deployed_files.append(str(dest_file))
-                            copied_names.add(cand.name.lower())
-                        elif effective_mod_id and ext in (".json", ".pck"):
-                            alt = root / f"{effective_mod_id}{ext}"
-                            if alt.is_file() and alt.name.lower() not in copied_names:
-                                dest_file = dest_dir / alt.name
-                                shutil.copy2(alt, dest_file)
-                                deployed_files.append(str(dest_file))
-                                copied_names.add(alt.name.lower())
+                dest_dir = Path(deploy_dir) if deploy_dir else (self.config.mods_dir / (effective_mod_id or resolved_project.stem))
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    for cand in built_paths:
+                        dest_file = dest_dir / cand.name
+                        shutil.copy2(cand, dest_file)
+                        deployed_files.append(str(dest_file))
+                except (OSError, shutil.SameFileError) as exc:
+                    return {
+                        "ok": False,
+                        "error_code": "DEPLOY_IO_ERROR",
+                        "message": (
+                            f"Build succeeded, but copying mod files to {dest_dir} failed "
+                            f"(file may be locked by a running SlayTheSpire2.exe): {exc}"
+                        ),
+                        "exit_code": proc.returncode,
+                        "project": str(resolved_project),
+                        "configuration": configuration,
+                        "command": cmd,
+                        "elapsed_ms": elapsed_ms,
+                        "diagnostics": diagnostics,
+                        "structured_diagnostics": structured_diagnostics,
+                        "error_count": sum(1 for d in structured_diagnostics if d["severity"] == "error"),
+                        "warning_count": sum(1 for d in structured_diagnostics if d["severity"] == "warning"),
+                        "stdout_tail": "\n".join(stdout_text.splitlines()[-40:]),
+                        "stderr_tail": "\n".join(stderr_text.splitlines()[-40:]),
+                        "built_files": built_files,
+                        "deployed_files": deployed_files,
+                    }
 
         return {
             "ok": proc.returncode == 0,
@@ -767,6 +1052,7 @@ class ProcessManager:
             "warning_count": sum(1 for d in structured_diagnostics if d["severity"] == "warning"),
             "stdout_tail": "\n".join(stdout_text.splitlines()[-40:]),
             "stderr_tail": "\n".join(stderr_text.splitlines()[-40:]),
+            "built_files": built_files,
             "deployed_files": deployed_files,
         }
 
@@ -798,9 +1084,40 @@ class ProcessManager:
                 for p in files[:20]
             ]
 
+        logs_root = self.config.logs_dir.resolve()
         if log_file:
+            if "\x00" in log_file:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": "log_file contains invalid NUL byte.",
+                }
             candidate = Path(log_file)
-            target = candidate if candidate.is_absolute() else (self.config.logs_dir / log_file)
+            if ".." in candidate.parts:
+                return {
+                    "ok": False,
+                    "error_code": "FORBIDDEN",
+                    "message": f"Path traversal ('..') is forbidden in log_file: {log_file!r}",
+                    "path": str(log_file),
+                }
+            raw_target = candidate if candidate.is_absolute() else (self.config.logs_dir / candidate)
+            try:
+                resolved_target = raw_target.resolve()
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_ARGUMENT",
+                    "message": f"Invalid log_file path {log_file!r}: {exc}",
+                    "path": str(log_file),
+                }
+            if not resolved_target.is_relative_to(logs_root):
+                return {
+                    "ok": False,
+                    "error_code": "FORBIDDEN",
+                    "message": f"Access denied: log_file must reside inside logs directory ({logs_root}).",
+                    "path": str(resolved_target),
+                }
+            target = resolved_target
         else:
             target = self.config.godot_log_path
 

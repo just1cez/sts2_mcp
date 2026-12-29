@@ -243,8 +243,8 @@ def mock_bridge():
                     {
                         "ok": True,
                         "data": {
-                            "bridge_version": "0.4.0",
-                            "protocol_version": "1.3",
+                            "bridge_version": __version__,
+                            "protocol_version": __protocol_version__,
                             "game_version": "v0.111.1",
                             "pid": 12345,
                             "uptime_ms": 5000,
@@ -821,10 +821,17 @@ async def test_all_thirteen_tools_eight_resources_four_prompts_and_annotations(
         assert r_act.structured_content["data"]["state_diff"]["screen_changed"] is True
 
         # Second sts2_state with diff=True in same screen produces lightweight diff
-        await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 120}})
+        mock_state.gold = 120
+        mock_state.state_version += 1
         r_diff = await mcp.call_tool("sts2_state", {"diff": True})
         assert r_diff.structured_content["data"]["format"] == "diff"
         assert r_diff.structured_content["data"]["state_diff"]["gold_delta"] == 21
+
+        # Calling sts2_debug invalidates the session cache so subsequent diff=True triggers full_refresh
+        await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 150}})
+        r_after_debug = await mcp.call_tool("sts2_state", {"diff": True})
+        assert r_after_debug.structured_content["data"]["state_diff"]["full_refresh"] is True
+        assert r_after_debug.structured_content["data"]["state_diff"]["reason"] == "no_baseline"
 
         # 5. sts2_debug (console + helper incl. pause_tree)
         assert (await mcp.call_tool("sts2_debug", {"command": "card SAMPLE_ICE_BOLT"})).structured_content["data"]["success"] is True
@@ -943,7 +950,7 @@ async def test_real_stdio_mcp_smoke_test(mock_bridge) -> None:
         async with ClientSession(read_stream, write_stream) as session:
             init_result = await session.initialize()
             assert init_result.server_info.name == "sts2-mcp"
-            assert init_result.server_info.version == "0.4.0"
+            assert init_result.server_info.version == __version__
 
             tools_result = await session.list_tools()
             assert {t.name for t in tools_result.tools} == EXPECTED_TOOLS
@@ -1084,10 +1091,10 @@ async def test_audit_regression_guards_matrix_verify_scene_process_and_cache(
         await mcp.call_tool("sts2_snapshot", {"operation": "save", "name": "cp_cache"})
         await mcp.call_tool("sts2_debug", {"helper": "set_gold", "params": {"gold": 500}})
         await mcp.call_tool("sts2_snapshot", {"operation": "load", "name": "cp_cache"})
-        # Cache now reflects loaded snapshot (gold=99); next diff sees delta=0, not 99-500
+        # Snapshot load invalidates session cache; next diff triggers clean full_refresh (not stale delta 99-500)
         r_after_load = await mcp.call_tool("sts2_state", {"diff": True})
-        assert r_after_load.structured_content["data"]["state_diff"]["full_refresh"] is False
-        assert r_after_load.structured_content["data"]["state_diff"]["gold_delta"] == 0
+        assert r_after_load.structured_content["data"]["state_diff"]["full_refresh"] is True
+        assert r_after_load.structured_content["data"]["state_diff"]["reason"] == "no_baseline"
 
         # 7. restart=True aborts cleanly when stop() fails
         async def _fail_stop(*args, **kwargs):
@@ -1147,7 +1154,7 @@ async def test_v040_diff_audit_scenarios_coop_and_surface_count(
     mock_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base_url, mock_state = mock_bridge
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.4.1"
     assert __protocol_version__ == "1.3"
 
     cfg = ServerConfig(
@@ -1306,5 +1313,232 @@ async def test_v040_diff_audit_scenarios_coop_and_surface_count(
         assert r_retest.structured_content["ok"] is True
         assert pck_audit_called == [str(deployed_pck)]
         assert r_retest.structured_content["data"]["pck_audit"]["healthy"] is True
+    finally:
+        await bridge.aclose()
+
+
+async def test_phase2_rebuild_ordering_api_drift_abort_session_cache_matrix_crash_and_wheel_docs(
+    mock_bridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, mock_state = mock_bridge
+    cfg = ServerConfig(
+        bridge_url=base_url,
+        appdata_dir=tmp_path,
+        game_dir=tmp_path / "game",
+        workspace_root=tmp_path / "wheel_only_no_docs",
+        screenshot_dir=tmp_path / "shots",
+    )
+    bridge = BridgeClient(base_url)
+    proc_mgr = ProcessManager(cfg)
+    inspector = CodeInspector(cfg)
+    mcp = create_server(cfg, bridge_client=bridge, process_manager=proc_mgr, code_inspector=inspector)
+
+    try:
+        # 1. Wheel doc fallback works cleanly when workspace_root has no docs/ directory
+        proto_items = await mcp.read_resource("sts2://docs/protocol")
+        assert "Protocol Version:" in proto_items[0].content
+        assert "https://github.com/just1cez/sts2_mcp/blob/main/docs/protocol.md" in proto_items[0].content
+        api_items = await mcp.read_resource("sts2://docs/api-notes")
+        assert "https://github.com/just1cez/sts2_mcp/blob/main/docs/sts2-api-notes.md" in api_items[0].content
+
+        # 2. rebuild_and_retest exact ordering: build(deploy=False) -> api_check -> stop -> deploy -> launch
+        bin_dir = tmp_path / "ModProj" / "bin" / "Release" / "net9.0"
+        bin_dir.mkdir(parents=True)
+        built_dll = bin_dir / "SampleMod.dll"
+        built_dll.write_bytes(b"NEW_DLL")
+        built_pck = bin_dir / "SampleMod.pck"
+        built_pck.write_bytes(b"GDPC")
+        fake_inspector = tmp_path / "Sts2Inspector.exe"
+        fake_inspector.write_bytes(b"MZ")
+        cfg.inspector_exe_override = fake_inspector
+
+        order: list[str] = []
+
+        async def _build_no_deploy(*args, **kwargs):
+            order.append(f"build:deploy={kwargs.get('deploy')}")
+            return {"ok": True, "exit_code": 0, "project": str(tmp_path / "ModProj" / "SampleMod.csproj"), "built_files": [str(built_dll), str(built_pck)], "deployed_files": []}
+
+        async def _api_ok(*, mode: str, target: str = "sts2", **kwargs):
+            order.append(f"api_check:{target}")
+            return {"ok": True, "compatible": True, "report": {"compatible": True}}
+
+        async def _pck_ok(target: str = "sts2", **kwargs):
+            order.append(f"pck_audit:{target}")
+            return {"ok": True, "healthy": True, "report": {"healthy": True}}
+
+        async def _stop_ok(*args, **kwargs):
+            order.append("stop")
+            return {"ok": True, "stopped_pids": [12345]}
+
+        def _deploy_ok(*args, **kwargs):
+            order.append("deploy")
+            return {"ok": True, "deployed_files": [str(tmp_path / "game" / "mods" / "SampleMod" / "SampleMod.dll")]}
+
+        def _launch_ok(*args, **kwargs):
+            order.append("launch")
+            return {"ok": True, "pid": None}
+
+        monkeypatch.setattr(proc_mgr, "build_and_deploy", _build_no_deploy)
+        monkeypatch.setattr(inspector, "inspect", _api_ok)
+        monkeypatch.setattr(inspector, "pck_audit", _pck_ok)
+        monkeypatch.setattr(proc_mgr, "stop", _stop_ok)
+        monkeypatch.setattr(proc_mgr, "deploy_built_files", _deploy_ok)
+        monkeypatch.setattr(proc_mgr, "launch", _launch_ok)
+
+        r_ok = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "rebuild_and_retest", "mod_id": "SampleMod", "project_path": str(tmp_path / "ModProj" / "SampleMod.csproj")},
+        )
+        assert r_ok.structured_content["ok"] is True
+        assert order == [
+            "build:deploy=False",
+            f"api_check:{built_dll}",
+            f"pck_audit:{built_pck}",
+            "stop",
+            "deploy",
+            "launch",
+        ]
+
+        # 3. rebuild_and_retest api_drift_detected aborts BEFORE stop/deploy/launch
+        order.clear()
+
+        async def _api_drift(*, mode: str, target: str = "sts2", **kwargs):
+            order.append("api_check:drift")
+            return {"ok": True, "compatible": False, "report": {"compatible": False, "missing_types": ["OldType"]}}
+
+        monkeypatch.setattr(inspector, "inspect", _api_drift)
+        r_drift = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "rebuild_and_retest", "mod_id": "SampleMod", "project_path": str(tmp_path / "ModProj" / "SampleMod.csproj")},
+        )
+        assert r_drift.structured_content["ok"] is True
+        assert r_drift.structured_content["data"]["passed"] is False
+        assert r_drift.structured_content["data"]["reason"] == "api_drift_detected"
+        assert order == ["build:deploy=False", "api_check:drift"]
+
+        # 4. sts2_process forwards allow_multiple and bridge_port to launch/stop
+        seen_launch_kwargs: dict[str, Any] = {}
+        seen_stop_kwargs: dict[str, Any] = {}
+
+        def _capture_launch(**kwargs):
+            seen_launch_kwargs.update(kwargs)
+            return {"ok": True, "pid": None, "bridge_port": kwargs.get("bridge_port")}
+
+        async def _capture_stop(**kwargs):
+            seen_stop_kwargs.update(kwargs)
+            return {"ok": True, "stopped_pids": []}
+
+        monkeypatch.setattr(proc_mgr, "launch", _capture_launch)
+        monkeypatch.setattr(proc_mgr, "stop", _capture_stop)
+
+        r_multi = await mcp.call_tool(
+            "sts2_process",
+            {"operation": "launch", "bridge_port": 15527, "allow_multiple": True, "wait_ready": False},
+        )
+        assert r_multi.structured_content["ok"] is True
+        assert seen_launch_kwargs["allow_multiple"] is True
+        assert seen_launch_kwargs["bridge_port"] == 15527
+
+        r_stop_p = await mcp.call_tool("sts2_process", {"operation": "stop", "bridge_port": 15527})
+        assert r_stop_p.structured_content["ok"] is True
+        assert seen_stop_kwargs["bridge_port"] == 15527
+
+        # 5. Per-session state_cache isolation: 2 distinct sessions do not corrupt each other's diff=True
+        mock_state.in_run = True
+        mock_state.in_combat = True
+        mock_state.screen = "combat"
+        mock_state.gold = 100
+        mock_state.state_version = 10
+
+        class _FakeCtx:
+            def __init__(self, session_obj: Any) -> None:
+                self.session = session_obj
+
+        ctx_a = _FakeCtx(object())
+        ctx_b = _FakeCtx(object())
+
+        sts2_state_fn = mcp._tool_manager._tools["sts2_state"].fn
+        sts2_act_fn = mcp._tool_manager._tools["sts2_act"].fn
+        sts2_scene_fn = mcp._tool_manager._tools["sts2_scene"].fn
+
+        # Session A observes gold=100; Session B observes gold=125; then gold becomes 140
+        await sts2_state_fn(ctx=ctx_a)
+        mock_state.gold = 125
+        mock_state.state_version = 11
+        await sts2_state_fn(ctx=ctx_b)
+        mock_state.gold = 140
+        mock_state.state_version = 12
+
+        diff_a = await sts2_state_fn(diff=True, ctx=ctx_a)
+        diff_b = await sts2_state_fn(diff=True, ctx=ctx_b)
+        assert diff_a["data"]["state_diff"]["gold_delta"] == 40
+        assert diff_b["data"]["state_diff"]["gold_delta"] == 15
+
+        # Read-only sts2_scene(inspect/perf) does NOT invalidate Session A cache
+        await sts2_scene_fn(mode="inspect", ctx=ctx_a)
+        await sts2_scene_fn(mode="perf", ctx=ctx_a)
+        mock_state.gold = 145
+        diff_a2 = await sts2_state_fn(diff=True, ctx=ctx_a)
+        assert diff_a2["data"]["state_diff"]["full_refresh"] is False
+        assert diff_a2["data"]["state_diff"]["gold_delta"] == 5
+
+        # Mutating sts2_scene(click) invalidates Session A ONLY (Session B stays intact!)
+        await sts2_scene_fn(mode="click", ref="n1", ctx=ctx_a)
+        diff_a3 = await sts2_state_fn(diff=True, ctx=ctx_a)
+        assert diff_a3["data"]["state_diff"]["full_refresh"] is True
+        assert diff_a3["data"]["state_diff"]["reason"] == "no_baseline"
+        diff_b2 = await sts2_state_fn(diff=True, ctx=ctx_b)
+        assert diff_b2["data"]["state_diff"]["full_refresh"] is False
+        assert diff_b2["data"]["state_diff"]["gold_delta"] == 5
+
+        # Failed sts2_act (STATE_VERSION_MISMATCH) invalidates Session B cache
+        r_fail_act = await sts2_act_fn(action="end_turn", expected_state_version=99999, ctx=ctx_b)
+        assert r_fail_act["ok"] is False
+        diff_b3 = await sts2_state_fn(diff=True, ctx=ctx_b)
+        assert diff_b3["data"]["state_diff"]["full_refresh"] is True
+        assert diff_b3["data"]["state_diff"]["reason"] == "no_baseline"
+
+        # 6. card_play_matrix fails card & overall matrix (passed=False) if bridge.state() or bridge.logs() fails mid-matrix
+        orig_logs = bridge.logs
+        logs_call_count = {"n": 0}
+
+        async def _flaky_logs(*args, **kwargs):
+            logs_call_count["n"] += 1
+            # Fail after baseline_logs (1) and pre_log (2) -> simulate crash during card play!
+            if logs_call_count["n"] >= 3:
+                return {"ok": False, "data": None, "state_version": 0, "error": {"code": "BRIDGE_UNREACHABLE", "message": "game crashed"}}
+            return await orig_logs(*args, **kwargs)
+
+        monkeypatch.setattr(bridge, "logs", _flaky_logs)
+        r_matrix_crash = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "card_play_matrix", "spawn_cards": ["CARD.SAMPLE_ICE_BOLT"]},
+        )
+        assert r_matrix_crash.structured_content["ok"] is True
+        assert r_matrix_crash.structured_content["data"]["passed"] is False
+        assert r_matrix_crash.structured_content["data"]["failed_count"] >= 1
+        assert r_matrix_crash.structured_content["data"]["bridge_error"]["code"] == "BRIDGE_UNREACHABLE"
+
+        # Also verify mid-matrix bridge.state() crash fails the card and overall matrix
+        monkeypatch.setattr(bridge, "logs", orig_logs)
+        orig_state = bridge.state
+        state_calls = {"n": 0}
+
+        async def _flaky_state(*args, **kwargs):
+            state_calls["n"] += 1
+            # Call 1 is pre-loop in_combat check; call 2 is inside matrix loop -> simulate crash!
+            if state_calls["n"] >= 2:
+                return {"ok": False, "data": None, "state_version": 0, "error": {"code": "BRIDGE_UNREACHABLE", "message": "state crashed"}}
+            return await orig_state(*args, **kwargs)
+
+        monkeypatch.setattr(bridge, "state", _flaky_state)
+        r_state_crash = await mcp.call_tool(
+            "sts2_test_flow",
+            {"flow": "card_play_matrix", "spawn_cards": ["CARD.SAMPLE_ICE_BOLT"]},
+        )
+        assert r_state_crash.structured_content["ok"] is True
+        assert r_state_crash.structured_content["data"]["passed"] is False
+        assert r_state_crash.structured_content["data"]["results"][0]["status"] == "fail"
+        assert r_state_crash.structured_content["data"]["results"][0]["reason"] == "bridge_state_failed"
     finally:
         await bridge.aclose()

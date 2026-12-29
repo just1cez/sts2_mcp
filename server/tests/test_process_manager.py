@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -486,3 +487,228 @@ def test_ensure_mod_enabled_catches_oserror_cleanly(tmp_path: Path, monkeypatch:
     res = mgr.ensure_mod_enabled(mod_id="Sts2McpBridge", backup=True)
     assert res["ok"] is False
     assert res["error_code"] == "SETTINGS_IO_ERROR"
+
+
+def test_ensure_mod_enabled_strict_id_source_pair_and_enabled_false_no_global_force(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.save"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "mod_settings": {
+                    "mods_enabled": False,
+                    "mod_list": [
+                        {"id": "DualMod", "is_enabled": True, "source": "steam_workshop"},
+                        {"id": "DualMod", "is_enabled": True, "source": "mods_directory"},
+                    ],
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = ServerConfig(appdata_dir=tmp_path, game_dir=tmp_path / "game", settings_path_override=settings_file)
+    mgr = ProcessManager(cfg)
+
+    # Disabling only mods_directory entry preserves steam_workshop entry AND does NOT force mods_enabled=True
+    r_dis = mgr.ensure_mod_enabled(mod_id="DualMod", source="mods_directory", enabled=False)
+    assert r_dis["ok"] is True
+    assert r_dis["changed"] is True
+    assert r_dis["mods_enabled"] is False
+    saved = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert saved["mod_settings"]["mods_enabled"] is False
+    by_src = {m["source"]: m["is_enabled"] for m in saved["mod_settings"]["mod_list"]}
+    assert by_src == {"steam_workshop": True, "mods_directory": False}
+
+    # Disabling steam_workshop entry independently leaves mods_directory untouched
+    r_dis_ws = mgr.ensure_mod_enabled(mod_id="DualMod", source="steam_workshop", enabled=False)
+    assert r_dis_ws["ok"] is True
+    assert r_dis_ws["mods_enabled"] is False
+    saved2 = json.loads(settings_file.read_text(encoding="utf-8"))
+    by_src2 = {m["source"]: m["is_enabled"] for m in saved2["mod_settings"]["mod_list"]}
+    assert by_src2 == {"steam_workshop": False, "mods_directory": False}
+
+    # Enabling a new source for an existing mod id appends a separate entry instead of mutating other sources
+    r_new_src = mgr.ensure_mod_enabled(mod_id="SampleOnly", source="steam_workshop", enabled=False)
+    assert r_new_src["ok"] is True
+    assert r_new_src["mods_enabled"] is False
+    r_other_src = mgr.ensure_mod_enabled(mod_id="SampleOnly", source="mods_directory", enabled=True)
+    assert r_other_src["ok"] is True
+    assert r_other_src["mods_enabled"] is True
+    saved3 = json.loads(settings_file.read_text(encoding="utf-8"))
+    sample_entries = [m for m in saved3["mod_settings"]["mod_list"] if m["id"] == "SampleOnly"]
+    assert len(sample_entries) == 2
+    assert {(m["source"], m["is_enabled"]) for m in sample_entries} == {
+        ("steam_workshop", False),
+        ("mods_directory", True),
+    }
+
+
+def test_read_godot_log_rejects_traversal_and_outside_paths(tmp_path: Path) -> None:
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    good_log = logs_dir / "godot.log"
+    good_log.write_text("[INFO] ok\n", encoding="utf-8")
+    outside_secret = tmp_path / "secret.txt"
+    outside_secret.write_text("TOP SECRET\n", encoding="utf-8")
+
+    cfg = ServerConfig(appdata_dir=tmp_path, game_dir=tmp_path / "game")
+    mgr = ProcessManager(cfg)
+
+    # Valid filename & valid absolute path inside logs_dir succeed
+    assert mgr.read_godot_log(log_file="godot.log")["ok"] is True
+    assert mgr.read_godot_log(log_file=str(good_log))["ok"] is True
+
+    # Parent traversal rejected
+    r_trav = mgr.read_godot_log(log_file="../secret.txt")
+    assert r_trav["ok"] is False
+    assert r_trav["error_code"] == "FORBIDDEN"
+
+    # Absolute path outside logs_dir rejected
+    r_abs = mgr.read_godot_log(log_file=str(outside_secret))
+    assert r_abs["ok"] is False
+    assert r_abs["error_code"] == "FORBIDDEN"
+
+    # NUL byte rejected
+    r_nul = mgr.read_godot_log(log_file="godot.log\x00.txt")
+    assert r_nul["ok"] is False
+    assert r_nul["error_code"] == "INVALID_ARGUMENT"
+
+
+async def test_multi_instance_launch_and_stop_port_targeting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    (game_dir / "SlayTheSpire2.exe").write_bytes(b"MZ")
+
+    launched_ports: list[str] = []
+
+    class _FakeProc:
+        pid = 7777
+
+    def _fake_popen(cmd, **kwargs):
+        launched_ports.append(kwargs["env"]["STS2_MCP_PORT"])
+        return _FakeProc()
+
+    monkeypatch.setattr("sts2_mcp.process_manager.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(
+        "sts2_mcp.process_manager.find_game_processes",
+        lambda: [{"pid": 1111, "name": "SlayTheSpire2.exe"}, {"pid": 2222, "name": "SlayTheSpire2.exe"}],
+    )
+
+    live_bridges: dict[int, dict[str, Any]] = {
+        15526: {"ready": True, "pid": 1111, "screen": "main_menu"},
+    }
+    monkeypatch.setattr(
+        "sts2_mcp.process_manager._probe_bridge_health",
+        lambda port, timeout_s=1.0: live_bridges.get(int(port)),
+    )
+
+    # 1. Player 2 configured with STS2_MCP_PORT=15527 can launch while Player 1 is running on 15526!
+    cfg_p2 = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata", bridge_port=15527)
+    mgr_p2 = ProcessManager(cfg_p2)
+    r_launch_p2 = mgr_p2.launch()
+    assert r_launch_p2["ok"] is True
+    assert r_launch_p2["already_running"] is False
+    assert r_launch_p2["bridge_port"] == 15527
+    assert launched_ports == ["15527"]
+
+    # 2. Launching on a port whose bridge IS already live returns already_running with THAT bridge's pid (even if allow_multiple=True)
+    r_dup_p1 = mgr_p2.launch(bridge_port=15526, allow_multiple=True)
+    assert r_dup_p1["ok"] is True
+    assert r_dup_p1["already_running"] is True
+    assert r_dup_p1["pid"] == 1111
+    assert len(launched_ports) == 1  # did not spawn duplicate!
+
+    # 3. Stop targeting port 15527 when 15527 has NO responding bridge does NOT kill Player 1 (PID 1111)
+    killed_pids: list[int] = []
+    running_pids: set[int] = {1111, 2222}
+
+    async def _fake_terminate(self, target_pid: int, *, force: bool) -> None:
+        killed_pids.append(target_pid)
+        running_pids.discard(target_pid)
+
+    monkeypatch.setattr(ProcessManager, "_terminate_pid", _fake_terminate)
+    monkeypatch.setattr("sts2_mcp.process_manager.is_pid_running", lambda pid: pid in running_pids)
+
+    r_stop_p2_empty = await mgr_p2.stop()
+    assert r_stop_p2_empty["ok"] is True
+    assert r_stop_p2_empty["stopped_pids"] == []
+    assert killed_pids == []
+
+    # 4. Stop targeting port 15527 when P2 IS live kills ONLY P2 (PID 2222), preserving P1 (PID 1111)!
+    live_bridges[15527] = {"ready": True, "pid": 2222, "screen": "coop_lobby"}
+    r_stop_p2_live = await mgr_p2.stop()
+    assert r_stop_p2_live["ok"] is True
+    assert r_stop_p2_live["stopped_pids"] == [2222]
+    assert killed_pids == [2222]
+    assert 1111 in running_pids
+
+    # 5. Stop on default port 15526 when 15526 is live kills ONLY PID 1111
+    cfg_p1 = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata", bridge_port=15526)
+    mgr_p1 = ProcessManager(cfg_p1)
+    r_stop_p1 = await mgr_p1.stop()
+    assert r_stop_p1["ok"] is True
+    assert r_stop_p1["stopped_pids"] == [1111]
+    assert killed_pids == [2222, 1111]
+
+
+async def test_deploy_built_files_and_build_and_deploy_handle_dll_lock_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod_dir = tmp_path / "LockedMod"
+    bin_rel = mod_dir / "bin" / "Release" / "net9.0"
+    bin_rel.mkdir(parents=True)
+    csproj = mod_dir / "LockedMod.csproj"
+    csproj.write_text("<Project />", encoding="utf-8")
+    (bin_rel / "LockedMod.dll").write_bytes(b"MODDLL")
+    (mod_dir / "LockedMod.json").write_text('{"id":"LockedMod"}', encoding="utf-8")
+
+    cfg = ServerConfig(game_dir=tmp_path / "game", appdata_dir=tmp_path / "appdata", workspace_root=tmp_path)
+    mgr = ProcessManager(cfg)
+
+    def _raise_lock(*args, **kwargs):
+        raise PermissionError("WinError 32: file in use by SlayTheSpire2.exe")
+
+    monkeypatch.setattr("sts2_mcp.process_manager.shutil.copy2", _raise_lock)
+    res_lock = mgr.deploy_built_files(target="custom", project_path=csproj)
+    assert res_lock["ok"] is False
+    assert res_lock["error_code"] == "DEPLOY_IO_ERROR"
+
+    def _raise_samefile(*args, **kwargs):
+        raise shutil.SameFileError("same file")
+
+    monkeypatch.setattr("sts2_mcp.process_manager.shutil.copy2", _raise_samefile)
+    res_same = mgr.deploy_built_files(target="custom", project_path=csproj)
+    assert res_same["ok"] is False
+    assert res_same["error_code"] == "DEPLOY_IO_ERROR"
+
+    # build_and_deploy(deploy=False) collects built_files without touching mods/
+    class _FakeAsyncProc:
+        returncode = 0
+
+        async def communicate(self):
+            return (b"Build succeeded.\n", b"")
+
+    async def _fake_exec(*cmd, **kwargs):
+        return _FakeAsyncProc()
+
+    monkeypatch.setattr("sts2_mcp.process_manager.asyncio.create_subprocess_exec", _fake_exec)
+    res_no_deploy = await mgr.build_and_deploy(target="custom", project_path=str(csproj), deploy=False)
+    assert res_no_deploy["ok"] is True
+    assert res_no_deploy["deployed_files"] == []
+    assert any(p.endswith("LockedMod.dll") for p in res_no_deploy["built_files"])
+
+
+def test_inspector_exe_path_resolves_cross_platform_binary_names(tmp_path: Path) -> None:
+    unix_bin = tmp_path / "tools" / "Sts2Inspector" / "bin" / "Release" / "net9.0" / "Sts2Inspector"
+    unix_bin.parent.mkdir(parents=True)
+    unix_bin.write_bytes(b"\x7fELF")
+
+    cfg = ServerConfig(game_dir=tmp_path / "game", workspace_root=tmp_path)
+    assert cfg.inspector_exe_path == unix_bin
+
+    win_exe = unix_bin.with_name("Sts2Inspector.exe")
+    win_exe.write_bytes(b"MZ")
+    assert cfg.inspector_exe_path.name in {"Sts2Inspector.exe", "Sts2Inspector"}

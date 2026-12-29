@@ -98,6 +98,11 @@ def _build_doctor_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--bridge-url", default=None, help="Override STS2 bridge base URL.")
+    parser.add_argument(
+        "--sha256",
+        default=None,
+        help="Optional expected SHA-256 hex digest for the bridge .zip archive.",
+    )
     parser.add_argument("--game-dir", default=None, help="Override Slay the Spire 2 install directory.")
     return parser
 
@@ -122,6 +127,11 @@ def _build_init_config_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1", help="HTTP host when --transport streamable-http.")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port when --transport streamable-http.")
     parser.add_argument("--bridge-url", default=None, help="Override STS2 bridge base URL.")
+    parser.add_argument(
+        "--sha256",
+        default=None,
+        help="Optional expected SHA-256 hex digest for the bridge .zip archive.",
+    )
     parser.add_argument("--game-dir", default=None, help="Override Slay the Spire 2 install directory.")
     return parser
 
@@ -139,7 +149,7 @@ def _build_setup_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-tag",
         default=None,
-        help="Download and install Sts2McpBridge-<tag>.zip from GitHub Releases (e.g. v0.4.0).",
+        help="Download and install Sts2McpBridge-<tag>.zip from GitHub Releases (e.g. v0.4.1).",
     )
     parser.add_argument(
         "--build",
@@ -151,6 +161,11 @@ def _build_setup_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Ensure mods_enabled=true and Sts2McpBridge enabled in settings.save (default: enabled; use --no-enable-mod to skip).",
+    )
+    parser.add_argument(
+        "--sha256",
+        default=None,
+        help="Optional expected SHA-256 hex digest for the bridge .zip archive.",
     )
     parser.add_argument("--game-dir", default=None, help="Override Slay the Spire 2 install directory.")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print planned actions without modifying files.")
@@ -212,6 +227,11 @@ def main(argv: list[str] | None = None) -> None:
             include_bridge_url=bool(getattr(args, "bridge_url_explicit", False)),
         )
         sys.stdout.write(json.dumps(payload["config"], ensure_ascii=False, indent=2) + "\n")
+        if payload.get("start_server_command"):
+            sys.stderr.write(
+                "\n# Start the streamable-http MCP server before connecting your client:\n"
+                f"{payload['start_server_command']}\n"
+            )
         return
 
     if args.command == "setup":
@@ -221,6 +241,7 @@ def main(argv: list[str] | None = None) -> None:
             from_zip=args.from_zip,
             from_url=args.from_url,
             release_tag=args.release_tag,
+            sha256=args.sha256,
             build=bool(args.build),
             enable_mod=bool(args.enable_mod),
             dry_run=bool(args.dry_run),

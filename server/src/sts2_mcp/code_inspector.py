@@ -74,6 +74,10 @@ class CodeInspector:
             return core_candidate
 
         if stem.lower() == "sts2mcpbridge":
+            for ws_dir in self.config.workshop_bridge_dirs():
+                ws_dll = ws_dir / "Sts2McpBridge.dll"
+                if ws_dll.is_file():
+                    return ws_dll
             for candidate in (
                 self.config.workspace_root / "bridge" / "bin" / "Release" / "Sts2McpBridge.dll",
                 self.config.workspace_root / "bridge" / "bin" / "Release" / "net9.0" / "Sts2McpBridge.dll",

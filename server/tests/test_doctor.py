@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
@@ -9,9 +10,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from sts2_mcp import __version__
 from sts2_mcp.cli import main, parse_args
-from sts2_mcp.config import ServerConfig
+from sts2_mcp.config import ServerConfig, discover_workshop_bridge_dirs
 from sts2_mcp.doctor import (
+    MAX_BRIDGE_DOWNLOAD_BYTES,
     format_doctor_report,
     format_setup_report,
     generate_client_config,
@@ -42,7 +45,9 @@ def test_cli_parse_args_supports_serve_doctor_and_init_config() -> None:
     assert ns_init.port == 9001
 
 
-def test_run_doctor_passes_on_valid_temp_fixture(tmp_path: Path) -> None:
+def test_run_doctor_passes_on_valid_temp_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sts2_mcp.config._candidate_steam_roots", lambda: [])
+    monkeypatch.delenv("STS2_WORKSHOP_DIR", raising=False)
     game_dir = tmp_path / "game"
     (game_dir / "data_sts2_windows_x86_64").mkdir(parents=True)
     (game_dir / "SlayTheSpire2.exe").write_bytes(b"MZ")
@@ -52,7 +57,7 @@ def test_run_doctor_passes_on_valid_temp_fixture(tmp_path: Path) -> None:
     mod_dir = game_dir / "mods" / "Sts2McpBridge"
     mod_dir.mkdir(parents=True)
     (mod_dir / "Sts2McpBridge.dll").write_bytes(b"BRIDGE")
-    (mod_dir / "Sts2McpBridge.json").write_text('{"id":"Sts2McpBridge","version":"0.4.0"}', encoding="utf-8")
+    (mod_dir / "Sts2McpBridge.json").write_text(f'{{"id":"Sts2McpBridge","version":"{__version__}"}}', encoding="utf-8")
 
     inspector_exe = tmp_path / "Sts2Inspector.exe"
     inspector_exe.write_bytes(b"MZ")
@@ -86,7 +91,9 @@ def test_run_doctor_passes_on_valid_temp_fixture(tmp_path: Path) -> None:
     assert "[PASS]" in text
 
 
-def test_run_doctor_flags_missing_game_and_bridge(tmp_path: Path) -> None:
+def test_run_doctor_flags_missing_game_and_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sts2_mcp.config._candidate_steam_roots", lambda: [])
+    monkeypatch.delenv("STS2_WORKSHOP_DIR", raising=False)
     cfg = ServerConfig(
         bridge_url="http://127.0.0.1:19996",
         game_dir=tmp_path / "missing_game",
@@ -136,7 +143,11 @@ def test_cli_parse_args_handles_bad_env_vars(monkeypatch: pytest.MonkeyPatch) ->
     assert ns_init_default.bridge_url_explicit is False
 
 
-def test_doctor_flags_corrupt_or_incomplete_bridge_manifest_and_invalid_url(tmp_path: Path) -> None:
+def test_doctor_flags_corrupt_or_incomplete_bridge_manifest_and_invalid_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sts2_mcp.config._candidate_steam_roots", lambda: [])
+    monkeypatch.delenv("STS2_WORKSHOP_DIR", raising=False)
     game_dir = tmp_path / "game"
     (game_dir / "data_sts2_windows_x86_64").mkdir(parents=True)
     (game_dir / "SlayTheSpire2.exe").write_bytes(b"MZ")
@@ -199,9 +210,9 @@ def test_cli_parse_args_setup_and_install_bridge_alias() -> None:
     assert ns_setup.as_json is True
     assert ns_setup.enable_mod is True
 
-    ns_alias = parse_args(["install-bridge", "--release-tag", "v0.4.0", "--no-enable-mod"])
+    ns_alias = parse_args(["install-bridge", "--release-tag", f"v{__version__}", "--no-enable-mod"])
     assert ns_alias.command == "setup"
-    assert ns_alias.release_tag == "v0.4.0"
+    assert ns_alias.release_tag == f"v{__version__}"
     assert ns_alias.enable_mod is False
 
     ns_build = parse_args(["setup", "--build"])
@@ -219,10 +230,10 @@ def test_setup_from_zip_dry_run_install_and_json_cli(tmp_path: Path, capsys: pyt
         encoding="utf-8",
     )
 
-    bridge_zip = tmp_path / "Sts2McpBridge-v0.4.0.zip"
+    bridge_zip = tmp_path / f"Sts2McpBridge-v{__version__}.zip"
     with zipfile.ZipFile(bridge_zip, "w") as zf:
         zf.writestr("Sts2McpBridge/Sts2McpBridge.dll", b"FAKE_DLL_BYTES")
-        zf.writestr("Sts2McpBridge/Sts2McpBridge.json", '{"id": "Sts2McpBridge", "version": "0.4.0"}')
+        zf.writestr("Sts2McpBridge/Sts2McpBridge.json", f'{{"id": "Sts2McpBridge", "version": "{__version__}"}}')
 
     cfg = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata")
 
@@ -240,7 +251,7 @@ def test_setup_from_zip_dry_run_install_and_json_cli(tmp_path: Path, capsys: pyt
     assert real_report["mode"] == "zip"
     assert (game_dir / "mods" / "Sts2McpBridge" / "Sts2McpBridge.dll").read_bytes() == b"FAKE_DLL_BYTES"
     assert (game_dir / "mods" / "Sts2McpBridge" / "Sts2McpBridge.json").is_file()
-    assert real_report["install"]["manifest_version"] == "0.4.0"
+    assert real_report["install"]["manifest_version"] == __version__
     assert real_report["enable_mod"]["ok"] is True
     assert real_report["enable_mod"]["changed"] is True
     assert real_report["enable_mod"]["backup_path"] is not None
@@ -273,7 +284,7 @@ def test_setup_from_zip_rejects_zip_slip(tmp_path: Path, evil_name: str) -> None
     evil_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil_zip, "w") as zf:
         zf.writestr("Sts2McpBridge.dll", b"DLL")
-        zf.writestr("Sts2McpBridge.json", '{"id":"Sts2McpBridge","version":"0.4.0"}')
+        zf.writestr("Sts2McpBridge.json", f'{{"id":"Sts2McpBridge","version":"{__version__}"}}')
         zf.writestr(evil_name, b"PWNED")
 
     cfg = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata")
@@ -304,3 +315,210 @@ def test_setup_release_tag_handles_404_and_offline(tmp_path: Path, monkeypatch: 
     r_off = install_bridge(cfg, from_url="https://example.invalid/bridge.zip", enable_mod=False)
     assert r_off["ok"] is False
     assert r_off["error_code"] == "DOWNLOAD_FAILED"
+
+
+def test_workshop_bridge_discovery_and_duplicate_conflict_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build two Steam libraries linked via libraryfolders.vdf
+    primary_steam = tmp_path / "SteamPrimary"
+    secondary_lib = tmp_path / "SteamSecondary"
+    game_dir = primary_steam / "steamapps" / "common" / "Slay the Spire 2"
+    (game_dir / "data_sts2_windows_x86_64").mkdir(parents=True)
+    (game_dir / "SlayTheSpire2.exe").write_bytes(b"MZ")
+    (game_dir / "SlayTheSpire2.pck").write_bytes(b"GDPC")
+    (game_dir / "data_sts2_windows_x86_64" / "sts2.dll").write_bytes(b"DLL")
+
+    escaped_secondary = str(secondary_lib).replace("\\", "\\\\")
+    (primary_steam / "steamapps" / "libraryfolders.vdf").write_text(
+        f'"libraryfolders"\n{{\n  "0" {{ "path" "{escaped_secondary}" }}\n}}\n',
+        encoding="utf-8",
+    )
+
+    ws_item_dir = secondary_lib / "steamapps" / "workshop" / "content" / "2868840" / "3456789012"
+    ws_item_dir.mkdir(parents=True)
+    (ws_item_dir / "Sts2McpBridge.dll").write_bytes(b"WS_DLL")
+    (ws_item_dir / "Sts2McpBridge.json").write_text(f'{{"id":"Sts2McpBridge","version":"{__version__}"}}', encoding="utf-8")
+
+    monkeypatch.setattr("sts2_mcp.config._candidate_steam_roots", lambda: [primary_steam])
+    monkeypatch.delenv("STS2_WORKSHOP_DIR", raising=False)
+
+    discovered = discover_workshop_bridge_dirs(game_dir, steam_app_id="2868840")
+    assert discovered == [ws_item_dir]
+
+    inspector_exe = tmp_path / "Sts2Inspector.exe"
+    inspector_exe.write_bytes(b"MZ")
+    cfg = ServerConfig(
+        bridge_url="http://127.0.0.1:19991",
+        game_dir=game_dir,
+        appdata_dir=tmp_path / "appdata",
+        inspector_exe_override=inspector_exe,
+    )
+
+    # 1. Workshop-only install -> PASS with install_source == "steam_workshop"
+    report_ws = run_doctor(cfg)
+    by_id = {c["id"]: c for c in report_ws["checks"]}
+    assert by_id["bridge_mod"]["status"] == "pass"
+    assert by_id["bridge_mod"]["details"]["install_source"] == "steam_workshop"
+    assert str(ws_item_dir) in by_id["bridge_mod"]["details"]["mod_dir"]
+
+    # 2. Both local mods/Sts2McpBridge AND Steam Workshop exist -> WARN duplicate conflict
+    local_mod_dir = game_dir / "mods" / "Sts2McpBridge"
+    local_mod_dir.mkdir(parents=True)
+    (local_mod_dir / "Sts2McpBridge.dll").write_bytes(b"LOCAL_DLL")
+    (local_mod_dir / "Sts2McpBridge.json").write_text(f'{{"id":"Sts2McpBridge","version":"{__version__}"}}', encoding="utf-8")
+
+    report_both = run_doctor(cfg)
+    by_id_both = {c["id"]: c for c in report_both["checks"]}
+    assert by_id_both["bridge_mod"]["status"] == "warn"
+    assert by_id_both["bridge_mod"]["details"]["install_source"] == "both"
+    assert by_id_both["bridge_mod"]["details"]["duplicate_conflict"] is True
+    assert "duplicate" in by_id_both["bridge_mod"]["message"].lower()
+    assert "unsubscribe" in (by_id_both["bridge_mod"]["remediation"] or "").lower()
+
+    # 3. Remove Workshop install -> local-only reports PASS with install_source == "mods_directory"
+    (ws_item_dir / "Sts2McpBridge.json").unlink()
+    report_local = run_doctor(cfg)
+    by_id_local = {c["id"]: c for c in report_local["checks"]}
+    assert by_id_local["bridge_mod"]["status"] == "pass"
+    assert by_id_local["bridge_mod"]["details"]["install_source"] == "mods_directory"
+
+
+def test_doctor_bridge_http_probe_sets_trust_env_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_trust_env: list[bool] = []
+    orig_client = httpx.Client
+
+    def _spy_client(*args, **kwargs):
+        seen_trust_env.append(bool(kwargs.get("trust_env", True)))
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr("sts2_mcp.doctor.httpx.Client", _spy_client)
+    cfg = ServerConfig(
+        bridge_url="http://127.0.0.1:19992",
+        game_dir=tmp_path / "missing_game",
+        appdata_dir=tmp_path / "missing_appdata",
+    )
+    run_doctor(cfg)
+    assert seen_trust_env == [False]
+
+
+def test_install_bridge_security_release_tag_https_sha256_sums_download_cap_and_zip_bomb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    cfg = ServerConfig(game_dir=game_dir, appdata_dir=tmp_path / "appdata")
+
+    # 1. Invalid release_tag rejected before any network call
+    for bad_tag in ("../../evil", f"v{__version__}?x=1", "latest", "v1.2"):
+        r_bad = install_bridge(cfg, release_tag=bad_tag, enable_mod=False)
+        assert r_bad["ok"] is False
+        assert r_bad["error_code"] == "INVALID_ARGUMENT"
+
+    # 2. Plain HTTP URL rejected except 127.0.0.1 / localhost
+    r_http = install_bridge(cfg, from_url="http://example.com/bridge.zip", enable_mod=False)
+    assert r_http["ok"] is False
+    assert r_http["error_code"] == "INVALID_ARGUMENT"
+
+    r_local_dry = install_bridge(cfg, from_url="http://127.0.0.1:8080/bridge.zip", enable_mod=False, dry_run=True)
+    assert r_local_dry["ok"] is True
+
+    # Build a valid bridge zip in memory
+    valid_zip_path = tmp_path / "valid.zip"
+    with zipfile.ZipFile(valid_zip_path, "w") as zf:
+        zf.writestr("Sts2McpBridge/Sts2McpBridge.dll", b"VALID_DLL_BYTES")
+        zf.writestr("Sts2McpBridge/Sts2McpBridge.json", f'{{"id":"Sts2McpBridge","version":"{__version__}"}}')
+    valid_bytes = valid_zip_path.read_bytes()
+    good_sha = hashlib.sha256(valid_bytes).hexdigest()
+    wrong_sha = "0" * 64
+
+    # 3. --sha256 mismatch on local zip fails with CHECKSUM_MISMATCH
+    r_zip_bad_sha = install_bridge(cfg, from_zip=valid_zip_path, sha256=wrong_sha, enable_mod=False)
+    assert r_zip_bad_sha["ok"] is False
+    assert r_zip_bad_sha["error_code"] == "CHECKSUM_MISMATCH"
+    assert not (game_dir / "mods" / "Sts2McpBridge").exists()
+
+    # 4. Automatic SHA256SUMS.txt verification on GitHub Releases: mismatch fails with CHECKSUM_MISMATCH
+    tag = f"v{__version__}"
+
+    def _mock_release_bad_sums(url: str, **kw) -> httpx.Response:
+        if url.endswith("SHA256SUMS.txt"):
+            return httpx.Response(200, text=f"{wrong_sha}  Sts2McpBridge-{tag}.zip\n", request=httpx.Request("GET", url))
+        return httpx.Response(200, content=valid_bytes, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("sts2_mcp.doctor.httpx.get", _mock_release_bad_sums)
+    r_sums_mismatch = install_bridge(cfg, release_tag=tag, enable_mod=False)
+    assert r_sums_mismatch["ok"] is False
+    assert r_sums_mismatch["error_code"] == "CHECKSUM_MISMATCH"
+    assert r_sums_mismatch["details"]["source"] == "SHA256SUMS.txt"
+
+    # 5. Matching SHA256SUMS.txt succeeds and records sha256_verified=True
+    def _mock_release_good_sums(url: str, **kw) -> httpx.Response:
+        if url.endswith("SHA256SUMS.txt"):
+            return httpx.Response(200, text=f"{good_sha}  Sts2McpBridge-{tag}.zip\n", request=httpx.Request("GET", url))
+        return httpx.Response(200, content=valid_bytes, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("sts2_mcp.doctor.httpx.get", _mock_release_good_sums)
+    r_sums_ok = install_bridge(cfg, release_tag=tag, enable_mod=False)
+    assert r_sums_ok["ok"] is True
+    assert r_sums_ok["install"]["sha256_verified"] is True
+    assert r_sums_ok["install"]["sha256_source"] == "SHA256SUMS.txt"
+
+    # 6. Oversized download (> 25 MiB) rejected with DOWNLOAD_TOO_LARGE
+    def _mock_oversized(url: str, **kw) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"X",
+            headers={"Content-Length": str(MAX_BRIDGE_DOWNLOAD_BYTES + 1024)},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("sts2_mcp.doctor.httpx.get", _mock_oversized)
+    r_big = install_bridge(cfg, from_url="https://example.invalid/huge.zip", enable_mod=False)
+    assert r_big["ok"] is False
+    assert r_big["error_code"] == "DOWNLOAD_TOO_LARGE"
+
+    # 7. Zip-bomb guard rejects > 25 MiB uncompressed entry (compressed to ~26 KB)
+    bomb_zip = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Sts2McpBridge.dll", b"\x00" * (26 * 1024 * 1024))
+        zf.writestr("Sts2McpBridge.json", f'{{"id":"Sts2McpBridge","version":"{__version__}"}}')
+    r_bomb = install_bridge(cfg, from_zip=bomb_zip, enable_mod=False)
+    assert r_bomb["ok"] is False
+    assert r_bomb["error_code"] == "ARCHIVE_TOO_LARGE"
+
+
+def test_init_config_streamable_http_cli_prints_quoted_start_server_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spaced_game = tmp_path / "Program Files (x86)" / "Slay the Spire 2"
+    main(
+        [
+            "init-config",
+            "--client",
+            "cursor",
+            "--transport",
+            "streamable-http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8765",
+            "--game-dir",
+            str(spaced_game),
+        ]
+    )
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["mcpServers"]["sts2-mcp"]["url"] == "http://127.0.0.1:8765/mcp"
+    assert "--transport streamable-http" in captured.err
+    assert "--port 8765" in captured.err
+    # Path with spaces must be quoted cleanly
+    assert f'"{spaced_game}"' in captured.err or f"'{spaced_game}'" in captured.err
+
+
+def test_cli_parse_args_setup_accepts_sha256() -> None:
+    ns = parse_args(["setup", "--release-tag", f"v{__version__}", "--sha256", "a" * 64])
+    assert ns.command == "setup"
+    assert ns.sha256 == "a" * 64

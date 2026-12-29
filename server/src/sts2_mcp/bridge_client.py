@@ -34,6 +34,7 @@ class BridgeClient:
                 timeout=httpx.Timeout(self.timeout_s, connect=3.0),
                 transport=self._transport,
                 headers={"Accept": "application/json"},
+                trust_env=False,
             )
         return self._client
 

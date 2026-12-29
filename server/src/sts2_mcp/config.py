@@ -70,6 +70,100 @@ def _parse_steam_library_folders(steam_root: Path) -> list[Path]:
     return libs
 
 
+def _steam_root_from_game_dir(game_dir: Path | None) -> Path | None:
+    """Infer `<SteamLibrary>` root when `game_dir` is under `.../steamapps/common/<Game>`."""
+    if game_dir is None:
+        return None
+    try:
+        parent = game_dir.parent
+        grandparent = parent.parent
+        if parent.name.lower() == "common" and grandparent.name.lower() == "steamapps":
+            return grandparent.parent
+    except Exception:
+        return None
+    return None
+
+
+def discover_steam_library_roots(
+    game_dir: Path | None = None,
+    *,
+    steam_roots: list[Path] | None = None,
+) -> list[Path]:
+    """Return deduplicated Steam library root directories from primary game root + libraryfolders.vdf."""
+    raw_roots: list[Path] = []
+    game_steam_root = _steam_root_from_game_dir(game_dir)
+    if game_steam_root is not None:
+        raw_roots.append(game_steam_root)
+        raw_roots.extend(_parse_steam_library_folders(game_steam_root))
+
+    roots_to_scan = list(steam_roots) if steam_roots is not None else _candidate_steam_roots()
+    for steam_root in roots_to_scan:
+        raw_roots.append(steam_root)
+        raw_roots.extend(_parse_steam_library_folders(steam_root))
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for root in raw_roots:
+        try:
+            norm = os.path.normcase(os.path.normpath(str(root)))
+        except OSError:
+            norm = str(root).lower()
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        deduped.append(root)
+    return deduped
+
+
+def discover_workshop_bridge_dirs(
+    game_dir: Path | None = None,
+    *,
+    steam_app_id: str = DEFAULT_STEAM_APP_ID,
+    steam_roots: list[Path] | None = None,
+) -> list[Path]:
+    """Scan `<SteamLibrary>/steamapps/workshop/content/<steam_app_id>/*/Sts2McpBridge.json` across Steam libraries."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_if_bridge(item_dir: Path) -> None:
+        manifest = item_dir / "Sts2McpBridge.json"
+        if not manifest.is_file():
+            return
+        try:
+            key = os.path.normcase(str(item_dir.resolve()))
+        except OSError:
+            key = os.path.normcase(str(item_dir))
+        if key not in seen:
+            seen.add(key)
+            found.append(item_dir)
+
+    env_ws = os.environ.get("STS2_WORKSHOP_DIR", "").strip()
+    if env_ws:
+        ws_path = Path(env_ws)
+        if ws_path.is_dir():
+            _add_if_bridge(ws_path)
+            try:
+                for child in sorted(ws_path.iterdir()):
+                    if child.is_dir():
+                        _add_if_bridge(child)
+            except OSError:
+                pass
+
+    app_id = (steam_app_id or DEFAULT_STEAM_APP_ID).strip() or DEFAULT_STEAM_APP_ID
+    for lib_root in discover_steam_library_roots(game_dir, steam_roots=steam_roots):
+        content_dir = lib_root / "steamapps" / "workshop" / "content" / app_id
+        if not content_dir.is_dir():
+            continue
+        try:
+            for item_dir in sorted(content_dir.iterdir()):
+                if item_dir.is_dir():
+                    _add_if_bridge(item_dir)
+        except OSError:
+            continue
+
+    return found
+
+
 def discover_sts2_game_dir() -> Path:
     """Auto-discover the Slay the Spire 2 installation directory across Steam libraries."""
     env_dir = os.environ.get("STS2_GAME_DIR", "").strip()
@@ -260,6 +354,15 @@ class ServerConfig:
     def mods_dir(self) -> Path:
         return self.game_dir / "mods"
 
+    def workshop_bridge_dirs(self) -> list[Path]:
+        """Discover Steam Workshop installations of Sts2McpBridge across Steam libraries."""
+        return discover_workshop_bridge_dirs(self.game_dir, steam_app_id=self.steam_app_id)
+
+    @property
+    def workshop_bridge_dir(self) -> Path | None:
+        dirs = self.workshop_bridge_dirs()
+        return dirs[0] if dirs else None
+
     @property
     def logs_dir(self) -> Path:
         return self.appdata_dir / "logs"
@@ -278,13 +381,14 @@ class ServerConfig:
     def inspector_exe_path(self) -> Path:
         if self.inspector_exe_override is not None:
             return self.inspector_exe_override
-        release = self.workspace_root / "tools" / "Sts2Inspector" / "bin" / "Release" / "net9.0" / "Sts2Inspector.exe"
-        if release.is_file():
-            return release
-        debug = self.workspace_root / "tools" / "Sts2Inspector" / "bin" / "Debug" / "net9.0" / "Sts2Inspector.exe"
-        if debug.is_file():
-            return debug
-        return release
+        names = ("Sts2Inspector.exe", "Sts2Inspector") if sys.platform == "win32" else ("Sts2Inspector", "Sts2Inspector.exe")
+        base = self.workspace_root / "tools" / "Sts2Inspector" / "bin"
+        for cfg_name in ("Release", "Debug"):
+            for exe_name in names:
+                cand = base / cfg_name / "net9.0" / exe_name
+                if cand.is_file():
+                    return cand
+        return base / "Release" / "net9.0" / names[0]
 
     @property
     def sts2_dll_path(self) -> Path:
@@ -314,13 +418,25 @@ class ServerConfig:
             return Path(explicit)
         return Path(tempfile.gettempdir()) / "sts2_mcp_snapshots"
 
+    def _resolve_doc_path(self, filename: str) -> Path:
+        workspace_doc = self.workspace_root / "docs" / filename
+        if workspace_doc.is_file():
+            return workspace_doc
+        bundled_doc = Path(__file__).resolve().parent / "docs" / filename
+        if bundled_doc.is_file():
+            return bundled_doc
+        prefix_doc = Path(sys.prefix) / "share" / "sts2_mcp" / "docs" / filename
+        if prefix_doc.is_file():
+            return prefix_doc
+        return workspace_doc
+
     @property
     def protocol_doc_path(self) -> Path:
-        return self.workspace_root / "docs" / "protocol.md"
+        return self._resolve_doc_path("protocol.md")
 
     @property
     def api_notes_doc_path(self) -> Path:
-        return self.workspace_root / "docs" / "sts2-api-notes.md"
+        return self._resolve_doc_path("sts2-api-notes.md")
 
     def resolve_settings_path(self, explicit_path: str | Path | None = None) -> Path:
         """Resolve the active STS2 settings.save path."""

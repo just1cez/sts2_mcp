@@ -328,3 +328,73 @@ def test_render_compact_state_and_diff_for_coop_lobby_and_multiplayer_votes() ->
     assert mp_diff["multiplayer_delta"]["waiting_for_teammates_end_turn"] is True
     assert mp_diff["multiplayer_delta"]["players_ended_turn_changed"][0]["index"] == 0
     assert mp_diff["multiplayer_delta"]["players_ended_turn_changed"][0]["ended_turn"] is True
+
+
+def test_state_formatter_cancel_vote_last_error_connected_ids_non_lossy_diff_and_teammate_deltas() -> None:
+    # 1. map_move(cancel_vote=True) renders explicitly instead of map_move(None)
+    lobby_state: dict[str, Any] = {
+        "screen": "coop_lobby",
+        "is_idle": True,
+        "in_run": False,
+        "in_combat": False,
+        "coop_lobby": {
+            "active": True,
+            "role": "client",
+            "port": 33771,
+            "last_error": "Connection timed out",
+            "players": [{"slot_id": 0, "net_id": 1, "character_name": "Ironclad", "is_ready": False, "is_local": False}],
+        },
+        "legal_actions": [{"action": "map_move", "params": {"cancel_vote": True}}],
+    }
+    compact_lobby = render_compact_state(lobby_state, state_version=3)
+    assert "last_error=Connection timed out" in compact_lobby
+    assert "map_move(cancel_vote=True)" in compact_lobby
+    assert "map_move(None)" not in compact_lobby
+
+    lobby_s2 = json.loads(json.dumps(lobby_state))
+    lobby_s2["coop_lobby"]["last_error"] = "Peer disconnected"
+    lobby_diff = compute_state_diff(lobby_state, lobby_s2, from_version=3, to_version=4)
+    assert lobby_diff["coop_lobby_changed"] is True
+    assert lobby_diff["coop_lobby_delta"]["prev_last_error"] == "Connection timed out"
+    assert lobby_diff["coop_lobby_delta"]["last_error"] == "Peer disconnected"
+
+    # 2. connected_player_ids + non-lossy potions/orbs/allies + Co-op teammate HP/block/gold deltas
+    s1 = _combat_state()
+    s1["run"]["multiplayer"] = {
+        "net_type": "Host",
+        "connected_player_ids": [1, 1001],
+    }
+    s1["run"]["players"][1]["block"] = 0
+    compact_mp = render_compact_state(s1, state_version=10)
+    assert "connected=[1,1001]" in compact_mp
+
+    s2 = json.loads(json.dumps(s1))
+    s2["run"]["multiplayer"]["connected_player_ids"] = [1]
+    s2["run"]["potions"] = [
+        {"slot": 0, "id": "POTION.BLOCK_POTION", "name": "Block Potion", "target_type": "self"}
+    ]
+    s2["combat"]["player"]["orbs"]["items"].append(
+        {"index": 1, "id": "ORB.FROST", "name": "Frost", "passive_value": 2, "evoke_value": 5}
+    )
+    s2["combat"]["allies"][0]["hp"] = 6
+    s2["run"]["players"][1]["hp"] = 68
+    s2["run"]["players"][1]["block"] = 9
+    s2["run"]["players"][1]["gold"] = 95
+
+    d = compute_state_diff(s1, s2, from_version=10, to_version=11)
+    assert d["full_refresh"] is False
+    assert d["potions_changed"] is True
+    assert d["potions"][0]["id"] == "POTION.BLOCK_POTION"
+    assert d["orbs_changed"] is True
+    assert len(d["orbs"]["items"]) == 2
+    assert d["allies_changed"] is True
+    assert d["allies"][0]["hp"] == 6
+    assert d["multiplayer_changed"] is True
+    assert d["multiplayer_delta"]["connected_player_ids"] == [1]
+    assert len(d["teammate_deltas"]) == 1
+    tm = d["teammate_deltas"][0]
+    assert tm["index"] == 1
+    assert tm["hp_delta"] == -12
+    assert tm["block_delta"] == 9
+    assert tm["gold_delta"] == -15
+    assert d["multiplayer_delta"]["teammate_deltas"] == d["teammate_deltas"]

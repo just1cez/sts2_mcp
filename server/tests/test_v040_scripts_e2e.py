@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from sts2_mcp import __protocol_version__, __version__
 from sts2_mcp.code_inspector import CodeInspector
 from sts2_mcp.config import ServerConfig
 
@@ -298,8 +299,8 @@ class _SingleplayerMockBridge:
                     "state_version": self.state_version,
                     "error": None,
                     "data": {
-                        "bridge_version": "0.4.0",
-                        "protocol_version": "1.3",
+                        "bridge_version": __version__,
+                        "protocol_version": __protocol_version__,
                         "game_version": "v0.111.1",
                         "pid": 99999,
                         "uptime_ms": 1234,
@@ -652,8 +653,8 @@ class _CoopClusterState:
                 "state_version": self.version,
                 "error": None,
                 "data": {
-                    "bridge_version": "0.4.0",
-                    "protocol_version": "1.3",
+                    "bridge_version": __version__,
+                    "protocol_version": __protocol_version__,
                     "game_version": "v0.111.1",
                     "pid": 10001 if role == "host" else 10002,
                     "ready": True,

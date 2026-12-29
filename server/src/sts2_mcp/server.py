@@ -1,11 +1,13 @@
-"""MCPServer implementation exposing 13 STS2 tools, 8 resources, and 4 prompts (v0.4.0 / protocol v1.3)."""
+"""MCPServer implementation exposing 13 STS2 tools, 8 resources, and 4 prompts (v0.4.1 / protocol v1.3)."""
 
 from __future__ import annotations
 
 import base64
+import importlib.resources
 import logging
 import sys
 import tempfile
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -101,20 +103,41 @@ def create_server(
     proc_mgr = process_manager or ProcessManager(cfg)
     inspector = code_inspector or CodeInspector(cfg)
 
-    # Per-server session state cache for incremental state diffing
-    state_cache: dict[str, Any] = {"state": None, "version": 0}
+    # Per-MCP-session bounded LRU state cache for incremental state diffing
+    max_state_cache_sessions = 64
+    state_caches: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-    def _record_state(state_data: dict[str, Any] | None, version: int) -> tuple[dict[str, Any] | None, int]:
-        prev_state = state_cache["state"]
-        prev_ver = int(state_cache["version"])
+    def _session_cache_key(ctx: Context | None) -> str:
+        if ctx is not None:
+            try:
+                sess = getattr(ctx, "session", None)
+                if sess is not None:
+                    return f"session:{id(sess)}"
+            except Exception:
+                pass
+        return "default"
+
+    def _record_state(
+        state_data: dict[str, Any] | None,
+        version: int,
+        ctx: Context | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
+        key = _session_cache_key(ctx)
+        entry = state_caches.get(key)
+        prev_state = entry["state"] if entry else None
+        prev_ver = int(entry["version"]) if entry else 0
         if isinstance(state_data, dict):
-            state_cache["state"] = state_data
-            state_cache["version"] = int(version)
+            state_caches[key] = {"state": state_data, "version": int(version)}
+            state_caches.move_to_end(key)
+            while len(state_caches) > max_state_cache_sessions:
+                state_caches.popitem(last=False)
         return prev_state, prev_ver
 
-    def _invalidate_state_cache() -> None:
-        state_cache["state"] = None
-        state_cache["version"] = 0
+    def _invalidate_state_cache(ctx: Context | None = None, *, all_sessions: bool = False) -> None:
+        if all_sessions:
+            state_caches.clear()
+            return
+        state_caches.pop(_session_cache_key(ctx), None)
 
     def _resolve_default_screenshot_path(prefix: str) -> str | None:
         if cfg.screenshot_dir is None:
@@ -194,6 +217,7 @@ def create_server(
         width: int = 1280,
         height: int = 720,
         bridge_port: int | None = None,
+        allow_multiple: bool = False,
         extra_args: list[str] | None = None,
         wait_ready: bool = True,
         timeout_s: float = 45.0,
@@ -243,10 +267,15 @@ def create_server(
             )
 
         if operation == "stop":
-            res = await proc_mgr.stop(pid=pid, force=force, timeout_s=min(timeout_s, 30.0))
+            res = await proc_mgr.stop(pid=pid, bridge_port=bridge_port, force=force, timeout_s=min(timeout_s, 30.0))
+            _invalidate_state_cache(ctx, all_sessions=True)
             if res.get("ok"):
                 return make_ok_envelope(res)
-            return make_error_envelope("STOP_FAILED", "Failed to stop SlayTheSpire2.exe", details=res)
+            return make_error_envelope(
+                res.get("error_code", "STOP_FAILED"),
+                res.get("message", "Failed to stop SlayTheSpire2.exe"),
+                details=res,
+            )
 
         async def _wait_bridge_on_port(launched_pid: int | None) -> dict[str, Any]:
             alive_check = (lambda: is_pid_running(int(launched_pid))) if launched_pid else None
@@ -272,6 +301,7 @@ def create_server(
                 height=height,
                 bridge_port=bridge_port,
                 extra_args=extra_args,
+                allow_multiple=allow_multiple,
             )
             if not launch_res.get("ok"):
                 return make_error_envelope(
@@ -307,9 +337,14 @@ def create_server(
 
         if operation == "restart":
             await _ctx_progress(ctx, 1, 4, "Stopping existing SlayTheSpire2.exe process...")
-            stop_res = await proc_mgr.stop(pid=pid, force=force, timeout_s=10.0)
+            stop_res = await proc_mgr.stop(pid=pid, bridge_port=bridge_port, force=force, timeout_s=10.0)
+            _invalidate_state_cache(ctx, all_sessions=True)
             if not stop_res.get("ok"):
-                return make_error_envelope("STOP_FAILED", "Could not stop existing game before restart.", details=stop_res)
+                return make_error_envelope(
+                    stop_res.get("error_code", "STOP_FAILED"),
+                    stop_res.get("message", "Could not stop existing game before restart."),
+                    details=stop_res,
+                )
             await _ctx_progress(ctx, 2, 4, f"Relaunching SlayTheSpire2.exe ({renderer})...")
             launch_res = proc_mgr.launch(
                 renderer=renderer,
@@ -319,6 +354,7 @@ def create_server(
                 height=height,
                 bridge_port=bridge_port,
                 extra_args=extra_args,
+                allow_multiple=allow_multiple,
             )
             if not launch_res.get("ok"):
                 return make_error_envelope(
@@ -490,6 +526,7 @@ def create_server(
         detail: Literal["summary", "standard", "full"] = "standard",
         format: Literal["json", "compact"] = "json",
         diff: bool = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         res = await bridge.state(detail=detail)
         if not res.get("ok"):
@@ -497,7 +534,7 @@ def create_server(
 
         curr_state = res.get("data")
         curr_ver = int(res.get("state_version", 0))
-        prev_state, prev_ver = _record_state(curr_state, curr_ver)
+        prev_state, prev_ver = _record_state(curr_state, curr_ver, ctx=ctx)
 
         state_diff = (
             compute_state_diff(prev_state, curr_state, from_version=prev_ver, to_version=curr_ver)
@@ -566,6 +603,7 @@ def create_server(
         return_format: Literal["json", "compact"] = "json",
         return_diff: bool = False,
         stop_on_error: bool = True,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         want_compact = return_state == "compact" or return_format == "compact"
         bridge_return_state = "standard" if return_state == "compact" else return_state
@@ -583,13 +621,14 @@ def create_server(
             stop_on_error=stop_on_error,
         )
         if not res.get("ok"):
+            _invalidate_state_cache(ctx)
             return res
 
         data = res.get("data")
         curr_ver = int(res.get("state_version", 0))
         if isinstance(data, dict) and isinstance(data.get("state"), dict):
             curr_state = data["state"]
-            prev_state, prev_ver = _record_state(curr_state, curr_ver)
+            prev_state, prev_ver = _record_state(curr_state, curr_ver, ctx=ctx)
             if return_diff:
                 data["state_diff"] = compute_state_diff(
                     prev_state, curr_state, from_version=prev_ver, to_version=curr_ver
@@ -601,7 +640,7 @@ def create_server(
                 data["legal_actions"] = curr_state.get("legal_actions", [])
                 data["state"] = None
         else:
-            _invalidate_state_cache()
+            _invalidate_state_cache(ctx)
 
         return res
 
@@ -628,6 +667,7 @@ def create_server(
         params: dict[str, Any] | None = None,
         wait_for_idle: bool = True,
         timeout_ms: int = 5000,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         resolved_mode = mode
         if command and not helper:
@@ -638,20 +678,24 @@ def create_server(
         if resolved_mode == "console":
             if not command or not command.strip():
                 return make_error_envelope("INVALID_ARGUMENT", "mode='console' requires a non-empty 'command'.")
-            return await bridge.debug_console(
+            res = await bridge.debug_console(
                 command.strip(),
                 wait_for_idle=wait_for_idle,
                 timeout_ms=timeout_ms,
             )
+            _invalidate_state_cache(ctx)
+            return res
 
         if not helper or not helper.strip():
             return make_error_envelope("INVALID_ARGUMENT", "mode='helper' requires a non-empty 'helper' name.")
-        return await bridge.debug_helper(
+        res = await bridge.debug_helper(
             helper.strip(),
             params=params,
             wait_for_idle=wait_for_idle,
             timeout_ms=timeout_ms,
         )
+        _invalidate_state_cache(ctx)
+        return res
 
     # ------------------------------------------------------------------
     # Tool 6: sts2_catalog
@@ -727,6 +771,7 @@ def create_server(
         args: list[Any] | None = None,
         reset_baseline: bool = False,
         diff_baseline: bool = True,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         if mode == "perf":
             return await bridge.perf(reset_baseline=reset_baseline, diff_baseline=diff_baseline)
@@ -736,12 +781,14 @@ def create_server(
                 return make_error_envelope("INVALID_ARGUMENT", "mode='set' requires 'path' or 'ref'.")
             if not property or not property.strip():
                 return make_error_envelope("INVALID_ARGUMENT", "mode='set' requires 'property'.")
-            return await bridge.scene_set(
+            res = await bridge.scene_set(
                 path=path,
                 ref=ref,
                 property_name=property.strip(),
                 value=value,
             )
+            _invalidate_state_cache(ctx)
+            return res
 
         if mode in {"click", "focus", "hover", "set_text", "invoke"}:
             if not path and not ref:
@@ -750,7 +797,7 @@ def create_server(
                 return make_error_envelope("INVALID_ARGUMENT", "mode='invoke' requires 'method'.")
             if mode == "set_text" and text is None:
                 return make_error_envelope("INVALID_ARGUMENT", "mode='set_text' requires 'text'.")
-            return await bridge.scene_action(
+            res = await bridge.scene_action(
                 action=mode,
                 path=path,
                 ref=ref,
@@ -758,6 +805,8 @@ def create_server(
                 method=method.strip() if method else None,
                 args=args,
             )
+            _invalidate_state_cache(ctx)
+            return res
 
         return await bridge.scene(
             path=path or ref or "/root",
@@ -903,6 +952,7 @@ def create_server(
     ) -> dict[str, Any]:
         steps: list[dict[str, Any]] = []
         catalog_query = mod_id or (character_id.split(".")[-1] if character_id else None)
+        _invalidate_state_cache(ctx, all_sessions=(flow == "rebuild_and_retest" or restart))
 
         preloaded_scenario: dict[str, Any] | None = None
         if flow == "run_scenarios":
@@ -923,16 +973,51 @@ def create_server(
 
         async def _run_card_matrix(cards_to_test: list[str], *, baseline_seq: int) -> dict[str, Any]:
             matrix_results: list[dict[str, Any]] = []
+            bridge_failed = False
+            bridge_error: dict[str, Any] | None = None
             total = len(cards_to_test)
             for idx, card_id in enumerate(cards_to_test, start=1):
                 st_res = await bridge.state(detail="standard")
-                st = st_res.get("data") if st_res.get("ok") else {}
-                if not (st or {}).get("in_combat"):
+                if not st_res.get("ok"):
+                    bridge_failed = True
+                    bridge_error = st_res.get("error")
+                    matrix_results.append(
+                        {
+                            "card_id": card_id,
+                            "status": "fail",
+                            "reason": "bridge_state_failed",
+                            "error": st_res.get("error"),
+                            "spawned": False,
+                            "played": False,
+                            "new_errors": [],
+                        }
+                    )
+                    await _ctx_progress(ctx, idx, max(total, 1), f"[{idx}/{total}] {card_id}: fail (bridge state unreachable)")
+                    continue
+
+                st = st_res.get("data") or {}
+                if not st.get("in_combat"):
                     if encounter_id:
                         await bridge.debug_helper("start_encounter", params={"encounter_id": encounter_id}, wait_for_idle=True, timeout_ms=15000)
                         st_res = await bridge.state(detail="standard")
-                        st = st_res.get("data") if st_res.get("ok") else {}
-                    if not (st or {}).get("in_combat"):
+                        if not st_res.get("ok"):
+                            bridge_failed = True
+                            bridge_error = st_res.get("error")
+                            matrix_results.append(
+                                {
+                                    "card_id": card_id,
+                                    "status": "fail",
+                                    "reason": "bridge_state_failed",
+                                    "error": st_res.get("error"),
+                                    "spawned": False,
+                                    "played": False,
+                                    "new_errors": [],
+                                }
+                            )
+                            await _ctx_progress(ctx, idx, max(total, 1), f"[{idx}/{total}] {card_id}: fail (bridge state unreachable)")
+                            continue
+                        st = st_res.get("data") or {}
+                    if not st.get("in_combat"):
                         matrix_results.append(
                             {"card_id": card_id, "status": "skipped", "reason": "not_in_combat", "spawned": False, "played": False, "new_errors": []}
                         )
@@ -940,6 +1025,22 @@ def create_server(
                         continue
 
                 pre_log = await bridge.logs(since_seq=0, limit=1)
+                if not pre_log.get("ok"):
+                    bridge_failed = True
+                    bridge_error = pre_log.get("error")
+                    matrix_results.append(
+                        {
+                            "card_id": card_id,
+                            "status": "fail",
+                            "reason": "bridge_logs_failed",
+                            "error": pre_log.get("error"),
+                            "spawned": False,
+                            "played": False,
+                            "new_errors": [],
+                        }
+                    )
+                    await _ctx_progress(ctx, idx, max(total, 1), f"[{idx}/{total}] {card_id}: fail (bridge logs unreachable)")
+                    continue
                 card_seq = int(((pre_log.get("data") or {}).get("latest_seq")) or 0)
 
                 await bridge.debug_helper("heal_full", wait_for_idle=False)
@@ -953,8 +1054,24 @@ def create_server(
                     continue
 
                 st_after_spawn_res = await bridge.state(detail="standard")
-                st_after_spawn = st_after_spawn_res.get("data") if st_after_spawn_res.get("ok") else {}
-                combat = (st_after_spawn or {}).get("combat") or {}
+                if not st_after_spawn_res.get("ok"):
+                    bridge_failed = True
+                    bridge_error = st_after_spawn_res.get("error")
+                    matrix_results.append(
+                        {
+                            "card_id": card_id,
+                            "status": "fail",
+                            "reason": "bridge_state_failed",
+                            "error": st_after_spawn_res.get("error"),
+                            "spawned": True,
+                            "played": False,
+                            "new_errors": [],
+                        }
+                    )
+                    await _ctx_progress(ctx, idx, max(total, 1), f"[{idx}/{total}] {card_id}: fail (bridge state unreachable)")
+                    continue
+                st_after_spawn = st_after_spawn_res.get("data") or {}
+                combat = st_after_spawn.get("combat") or {}
                 hand = combat.get("hand") or []
                 enemies = combat.get("enemies") or []
 
@@ -1030,9 +1147,22 @@ def create_server(
                         play_error = play_res.get("error")
 
                 card_errs_res = await bridge.logs(since_seq=card_seq, limit=50, level="error,exception")
-                card_errs = (card_errs_res.get("data") or {}).get("entries", []) if card_errs_res.get("ok") else []
+                card_logs_ok = bool(card_errs_res.get("ok"))
+                if card_logs_ok:
+                    card_errs = list((card_errs_res.get("data") or {}).get("entries", []))
+                else:
+                    bridge_failed = True
+                    bridge_error = card_errs_res.get("error")
+                    card_errs = [
+                        {
+                            "level": "error",
+                            "category": "BridgeClient",
+                            "message": f"Failed to query /logs after card {card_id}: {card_errs_res.get('error')}",
+                            "error": card_errs_res.get("error"),
+                        }
+                    ]
 
-                if card_errs or play_error is not None:
+                if not card_logs_ok or card_errs or play_error is not None:
                     status = "fail"
                 elif not playable:
                     status = "unplayable"
@@ -1056,11 +1186,42 @@ def create_server(
                 await _ctx_progress(ctx, idx, max(total, 1), f"[{idx}/{total}] {card_id}: {status}")
 
             final_state_res = await bridge.state(detail="standard")
+            final_state_ok = bool(final_state_res.get("ok"))
             all_err_res = await bridge.logs(since_seq=baseline_seq, limit=200, level="error,exception")
-            all_new_errors = (all_err_res.get("data") or {}).get("entries", []) if all_err_res.get("ok") else []
+            all_err_ok = bool(all_err_res.get("ok"))
+            all_new_errors = list((all_err_res.get("data") or {}).get("entries", [])) if all_err_ok else []
+            if not all_err_ok:
+                bridge_failed = True
+                bridge_error = all_err_res.get("error")
+                all_new_errors.append(
+                    {
+                        "level": "error",
+                        "category": "BridgeClient",
+                        "message": f"Failed to query final /logs: {all_err_res.get('error')}",
+                        "error": all_err_res.get("error"),
+                    }
+                )
+            if not final_state_ok:
+                bridge_failed = True
+                bridge_error = bridge_error or final_state_res.get("error")
+                all_new_errors.append(
+                    {
+                        "level": "error",
+                        "category": "BridgeClient",
+                        "message": f"Failed to query final /state: {final_state_res.get('error')}",
+                        "error": final_state_res.get("error"),
+                    }
+                )
             played_count = sum(1 for r in matrix_results if r.get("played"))
             failed_count = sum(1 for r in matrix_results if r["status"] == "fail")
-            passed = failed_count == 0 and len(all_new_errors) == 0 and played_count > 0
+            passed = (
+                not bridge_failed
+                and final_state_ok
+                and all_err_ok
+                and failed_count == 0
+                and len(all_new_errors) == 0
+                and played_count > 0
+            )
             return {
                 "passed": passed,
                 "total_tested": len(matrix_results),
@@ -1070,20 +1231,21 @@ def create_server(
                 "failed_count": failed_count,
                 "new_error_count": len(all_new_errors),
                 "new_errors": all_new_errors,
+                "bridge_error": bridge_error,
                 "results": matrix_results,
-                "state": final_state_res.get("data") if final_state_res.get("ok") else None,
+                "state": final_state_res.get("data") if final_state_ok else None,
                 "state_version": final_state_res.get("state_version", 0),
             }
 
-        # Special Flow: rebuild_and_retest (v0.3.0) — build & offline api_check BEFORE stopping/restarting game!
+        # Special Flow: rebuild_and_retest — build (deploy=False) -> offline api_check + pck_audit -> stop -> deploy -> launch
         if flow == "rebuild_and_retest":
-            await _ctx_progress(ctx, 1, 6, "Step 1/6: Building & deploying project...")
+            await _ctx_progress(ctx, 1, 6, "Step 1/6: Building project offline (without touching locked mods/ DLLs)...")
             build_target = "bridge" if not project_path else "custom"
             build_res = await proc_mgr.build_and_deploy(
                 target=build_target,
                 project_path=project_path,
                 configuration="Release",
-                deploy=True,
+                deploy=False,
                 deploy_dir=deploy_dir,
                 mod_id=mod_id if project_path else None,
                 timeout_s=max(timeout_s, 120.0),
@@ -1096,25 +1258,26 @@ def create_server(
                     details={"flow": flow, "steps": steps, "diagnostics": build_res.get("structured_diagnostics", [])},
                 )
 
-            # Step 2: Offline API-drift & PCK audit (prefer freshly deployed DLL/PCK paths when available)
+            # Step 2: Offline API-drift & PCK audit against freshly built bin/Release/ DLL/PCK
             await _ctx_progress(ctx, 2, 6, "Step 2/6: Running offline API-drift and PCK audit checks...")
-            deployed_files = [str(p) for p in (build_res.get("deployed_files") or [])]
-            deployed_dll = next(
-                (p for p in deployed_files if p.lower().endswith(".dll") and Path(p).is_file()),
+            built_files = [str(p) for p in (build_res.get("built_files") or [])]
+            artifact_files = built_files if built_files else [str(p) for p in (build_res.get("deployed_files") or [])]
+            built_dll = next(
+                (p for p in artifact_files if p.lower().endswith(".dll") and Path(p).is_file()),
                 None,
             )
-            api_target = deployed_dll or mod_id or (Path(project_path).stem if project_path else "Sts2McpBridge")
+            api_target = built_dll or mod_id or (Path(project_path).stem if project_path else "Sts2McpBridge")
             api_check_res: dict[str, Any] | None = None
             if inspector.resolve_target_dll(api_target) is not None and cfg.inspector_exe_path.is_file():
                 api_check_res = await inspector.inspect(mode="api_check", target=api_target)
                 api_ok = bool(api_check_res.get("ok")) and (api_check_res.get("compatible") is not False)
                 steps.append({"step": "api_check", "ok": api_ok, "result": api_check_res.get("report") or api_check_res})
-                if api_check_res.get("compatible") is False:
+                if api_check_res.get("compatible") is False or not api_check_res.get("ok"):
                     return make_ok_envelope(
                         {
                             "flow": flow,
                             "passed": False,
-                            "reason": "api_drift_detected",
+                            "reason": "api_drift_detected" if api_check_res.get("compatible") is False else "api_check_failed",
                             "api_check": api_check_res.get("report") or api_check_res,
                             "steps": steps,
                         }
@@ -1122,17 +1285,17 @@ def create_server(
             else:
                 steps.append({"step": "api_check", "ok": True, "result": {"skipped": True, "reason": "inspector_or_dll_not_found"}})
 
-            # Offline PCK audit if a .pck exists alongside the built mod DLL or via mod_id
+            # Offline PCK audit if a .pck exists alongside the freshly built mod DLL or via mod_id
             pck_audit_res: dict[str, Any] | None = None
             candidate_pck: Path | None = None
-            deployed_pck = next(
-                (Path(p) for p in deployed_files if p.lower().endswith(".pck") and Path(p).is_file()),
+            built_pck = next(
+                (Path(p) for p in artifact_files if p.lower().endswith(".pck") and Path(p).is_file()),
                 None,
             )
-            if deployed_pck is not None:
-                candidate_pck = deployed_pck
-            elif deployed_dll is not None:
-                sibling_pck = Path(deployed_dll).with_suffix(".pck")
+            if built_pck is not None:
+                candidate_pck = built_pck
+            elif built_dll is not None:
+                sibling_pck = Path(built_dll).with_suffix(".pck")
                 if sibling_pck.is_file():
                     candidate_pck = sibling_pck
             if candidate_pck is None and mod_id and mod_id.strip().lower() not in {"sts2", "base", "game", "sts2mcpbridge"}:
@@ -1152,15 +1315,8 @@ def create_server(
                 pck_ok = bool(pck_audit_res.get("ok")) and (pck_audit_res.get("healthy") is not False)
                 steps.append({"step": "pck_audit", "ok": pck_ok, "result": pck_audit_res.get("report") or pck_audit_res})
 
-            # Step 3: Restart game cleanly and wait for bridge readiness
-            await _ctx_progress(ctx, 3, 6, "Step 3/6: Restarting game and waiting for bridge...")
-            if ensure_enabled:
-                settings_file = cfg.resolve_settings_path()
-                if settings_file.is_file():
-                    proc_mgr.ensure_mod_enabled(mod_id="Sts2McpBridge", enabled=True)
-                    if mod_id and mod_id.lower() != "sts2mcpbridge":
-                        proc_mgr.ensure_mod_enabled(mod_id=mod_id, enabled=True)
-
+            # Step 3: Stop running game, THEN deploy freshly built files (DLLs are now unlocked!), THEN launch
+            await _ctx_progress(ctx, 3, 6, "Step 3/6: Stopping game, deploying built files, and relaunching...")
             stop_res = await proc_mgr.stop(timeout_s=10.0)
             steps.append({"step": "stop_game", "ok": bool(stop_res.get("ok")), "result": stop_res})
             if not stop_res.get("ok"):
@@ -1169,6 +1325,35 @@ def create_server(
                     "Failed to stop running SlayTheSpire2.exe during rebuild_and_retest.",
                     details={"flow": flow, "steps": steps},
                 )
+
+            resolved_proj_path = build_res.get("project") or project_path
+            should_deploy_after_stop = bool(built_files) or (
+                resolved_proj_path is not None and Path(resolved_proj_path).is_file()
+            ) or (not project_path and cfg.bridge_project_path.is_file())
+            if should_deploy_after_stop:
+                deploy_res = proc_mgr.deploy_built_files(
+                    target=build_target,
+                    project_path=resolved_proj_path,
+                    configuration="Release",
+                    deploy_dir=deploy_dir,
+                    mod_id=mod_id if project_path else None,
+                    source_files=built_files or None,
+                )
+                steps.append({"step": "deploy_built_files", "ok": bool(deploy_res.get("ok")), "result": deploy_res})
+                if not deploy_res.get("ok"):
+                    return make_error_envelope(
+                        deploy_res.get("error_code", "DEPLOY_IO_ERROR"),
+                        deploy_res.get("message", "Failed to deploy built mod files after stopping game."),
+                        details={"flow": flow, "steps": steps},
+                    )
+
+            if ensure_enabled:
+                settings_file = cfg.resolve_settings_path()
+                if settings_file.is_file():
+                    proc_mgr.ensure_mod_enabled(mod_id="Sts2McpBridge", enabled=True)
+                    if mod_id and mod_id.lower() != "sts2mcpbridge":
+                        proc_mgr.ensure_mod_enabled(mod_id=mod_id, enabled=True)
+
             launch_res = proc_mgr.launch(renderer=renderer, windowed=windowed, skip_intro=True)
             steps.append({"step": "launch_game", "ok": bool(launch_res.get("ok")), "result": launch_res})
             if not launch_res.get("ok"):
@@ -1240,9 +1425,17 @@ def create_server(
             perf_after = await bridge.perf(reset_baseline=False, diff_baseline=True)
             ev_after = await bridge.events(since_seq=ev_baseline_seq, limit=200)
             err_after = await bridge.logs(since_seq=log_baseline_seq, limit=200, level="error,exception")
-            new_errors = (err_after.get("data") or {}).get("entries", []) if err_after.get("ok") else []
+            err_after_ok = bool(err_after.get("ok"))
+            new_errors = list((err_after.get("data") or {}).get("entries", [])) if err_after_ok else [
+                {
+                    "level": "error",
+                    "category": "BridgeClient",
+                    "message": f"Failed to query /logs after rebuild_and_retest: {err_after.get('error')}",
+                    "error": err_after.get("error"),
+                }
+            ]
 
-            all_ok = all(bool(s.get("ok")) for s in steps) and len(new_errors) == 0
+            all_ok = err_after_ok and all(bool(s.get("ok")) for s in steps) and len(new_errors) == 0
             return make_ok_envelope(
                 {
                     "flow": flow,
@@ -1326,9 +1519,17 @@ def create_server(
                 }
             )
             err_res = await bridge.logs(since_seq=0, limit=200, level="error,exception", contains=mod_id or "")
-            mod_errors = (err_res.get("data") or {}).get("entries", []) if err_res.get("ok") else []
+            err_ok = bool(err_res.get("ok"))
+            mod_errors = list((err_res.get("data") or {}).get("entries", [])) if err_ok else [
+                {
+                    "level": "error",
+                    "category": "BridgeClient",
+                    "message": f"Failed to query /logs during audit_mod_localization: {err_res.get('error')}",
+                    "error": err_res.get("error"),
+                }
+            ]
             diag_data = diag_res.get("data") or {}
-            passed = bool(diag_res.get("ok")) and bool(diag_data.get("healthy", False)) and len(mod_errors) == 0
+            passed = bool(diag_res.get("ok")) and err_ok and bool(diag_data.get("healthy", False)) and len(mod_errors) == 0
             await _ctx_progress(ctx, 2, 2, f"Mod audit finished (passed={passed}).")
             return make_ok_envelope(
                 {
@@ -1529,10 +1730,18 @@ def create_server(
             steps.append({"step": "screenshot", "ok": bool(shot_res.get("ok")), "result": shot_data})
 
         err_logs = await bridge.logs(since_seq=baseline_seq, limit=200, level="error,exception")
-        new_errors = (err_logs.get("data") or {}).get("entries", []) if err_logs.get("ok") else []
+        err_logs_ok = bool(err_logs.get("ok"))
+        new_errors = list((err_logs.get("data") or {}).get("entries", [])) if err_logs_ok else [
+            {
+                "level": "error",
+                "category": "BridgeClient",
+                "message": f"Failed to query /logs during {flow}: {err_logs.get('error')}",
+                "error": err_logs.get("error"),
+            }
+        ]
 
         all_steps_ok = all(bool(s.get("ok")) for s in steps)
-        passed = all_steps_ok and len(new_errors) == 0
+        passed = err_logs_ok and all_steps_ok and len(new_errors) == 0
 
         return make_ok_envelope(
             {
@@ -1568,6 +1777,7 @@ def create_server(
         wait_for_idle: bool = True,
         timeout_ms: int = 15000,
         return_state: Literal["none", "summary", "standard", "full"] = "standard",
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         if operation == "list":
             return await bridge.snapshot_list()
@@ -1585,12 +1795,7 @@ def create_server(
                 timeout_ms=timeout_ms,
                 return_state=return_state,
             )
-            if res.get("ok"):
-                snap_state = (res.get("data") or {}).get("state")
-                if isinstance(snap_state, dict):
-                    _record_state(snap_state, int(res.get("state_version", 0)))
-                else:
-                    _invalidate_state_cache()
+            _invalidate_state_cache(ctx)
             return res
         if operation == "delete":
             return await bridge.snapshot_delete(clean_name)
@@ -1809,6 +2014,28 @@ def create_server(
     async def resource_catalog(kind: str) -> str:
         return to_json(await bridge.catalog(kind, limit=200))
 
+    def _read_doc_resource(path: Path, filename: str, title: str, github_rel_path: str) -> str:
+        if path.is_file():
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        try:
+            bundled = importlib.resources.files("sts2_mcp").joinpath("docs", filename)
+            if bundled.is_file():
+                return bundled.read_text(encoding="utf-8")
+        except Exception:
+            pass
+        return (
+            f"# {title}\n\n"
+            f"- **Server Version:** `{__version__}`\n"
+            f"- **Protocol Version:** `{__protocol_version__}`\n\n"
+            f"The local markdown document (`docs/{filename}`) is not present in this standalone package "
+            f"environment (looked at `{path}`).\n\n"
+            f"Read the canonical document online at:\n"
+            f"https://github.com/just1cez/sts2_mcp/blob/main/{github_rel_path}\n"
+        )
+
     @mcp.resource(
         "sts2://docs/protocol",
         name="sts2_protocol_doc",
@@ -1816,10 +2043,12 @@ def create_server(
         mime_type="text/markdown",
     )
     def resource_protocol_doc() -> str:
-        path = cfg.protocol_doc_path
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
-        return f"# Protocol doc not found\nExpected at `{path}`."
+        return _read_doc_resource(
+            cfg.protocol_doc_path,
+            "protocol.md",
+            "STS2 MCP Bridge HTTP Protocol Specification",
+            "docs/protocol.md",
+        )
 
     @mcp.resource(
         "sts2://docs/api-notes",
@@ -1828,10 +2057,12 @@ def create_server(
         mime_type="text/markdown",
     )
     def resource_api_notes_doc() -> str:
-        path = cfg.api_notes_doc_path
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
-        return f"# STS2 API notes not found\nExpected at `{path}`."
+        return _read_doc_resource(
+            cfg.api_notes_doc_path,
+            "sts2-api-notes.md",
+            "Slay the Spire 2 API Notes",
+            "docs/sts2-api-notes.md",
+        )
 
     # ------------------------------------------------------------------
     # MCP Prompts (4)

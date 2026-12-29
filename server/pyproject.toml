@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sts2-mcp"
-version = "0.4.0"
+version = "0.4.1"
 description = "Model Context Protocol (MCP) server for Slay the Spire 2 mod testing, declarative scenarios, offline assembly/PCK inspection, and gameplay automation"
 readme = "README.md"
 license = {text = "MIT"}
@@ -61,6 +61,12 @@ sts2-mcp = "sts2_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Repository-root docs/protocol.md and docs/sts2-api-notes.md are resolved automatically
+# from a git checkout; wheels may also bundle them under src/sts2_mcp/docs/*.md, with a
+# graceful Markdown fallback in server.py when installed standalone from a wheel.
+[tool.setuptools.package-data]
+sts2_mcp = ["docs/*.md"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

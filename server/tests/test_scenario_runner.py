@@ -458,3 +458,163 @@ async def test_run_scenario_suite_mock_end_to_end_and_markdown_rendering() -> No
     fail_md = render_scenario_markdown(failed_res)
     assert "## Failures" in fail_md
     assert "player.energy" in fail_md
+
+
+def test_unknown_assertion_keys_rejected_with_clear_validation_error() -> None:
+    st = _make_state()
+
+    with pytest.raises(ValueError, match="Unknown assertion key.*zero_error"):
+        evaluate_assertions({"zero_error": True}, before_state=st, after_state=st)
+
+    with pytest.raises(ValueError, match="Unknown assertion key.*hp_min"):
+        evaluate_assertions({"player": {"hp_min": 10}}, before_state=st, after_state=st)
+
+    with pytest.raises(ValueError, match="Unknown assertion key.*hp_lt"):
+        evaluate_assertions({"enemies": [{"index": 0, "hp_lt": 10}]}, before_state=st, after_state=st)
+
+    with pytest.raises(ValueError, match="Unknown assertion key.*bogus_field"):
+        load_scenario_suite(
+            {
+                "suite_name": "bad_assert",
+                "character": "IRONCLAD",
+                "cases": [
+                    {
+                        "name": "c1",
+                        "assert": {"combat": {"bogus_field": 1}},
+                    }
+                ],
+            }
+        )
+
+
+async def test_scenario_runner_isolation_console_failure_unreachable_logs_and_timescale_restore() -> None:
+    calls: dict[str, Any] = {
+        "start_run": [],
+        "timescales": [],
+        "fail_logs_on_case": False,
+        "case_counter": 0,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        path = request.url.path
+
+        if path == "/state":
+            st = _make_state(screen="combat", in_combat=True)
+            st["timescale"] = 1.0
+            return httpx.Response(200, json={"ok": True, "data": st, "state_version": 1, "error": None})
+
+        if path == "/events":
+            return httpx.Response(200, json={"ok": True, "data": {"entries": [], "latest_seq": 0}, "state_version": 1, "error": None})
+
+        if path == "/logs":
+            if calls["fail_logs_on_case"]:
+                return httpx.Response(503, json={"ok": False, "data": None, "state_version": 1, "error": {"code": "BRIDGE_UNREACHABLE", "message": "bridge crashed"}})
+            return httpx.Response(200, json={"ok": True, "data": {"entries": [], "latest_seq": 0}, "state_version": 1, "error": None})
+
+        if path == "/perf":
+            return httpx.Response(200, json={"ok": True, "data": {"orphan_node_count": 0}, "state_version": 1, "error": None})
+
+        if path == "/debug/helper":
+            h = body["helper"]
+            p = body.get("params") or {}
+            if h == "set_timescale":
+                calls["timescales"].append(float(p["scale"]))
+            return httpx.Response(200, json={"ok": True, "data": {"helper": h}, "state_version": 2, "error": None})
+
+        if path == "/debug/console":
+            cmd = body["command"]
+            ok_cmd = "bad_cmd" not in cmd
+            return httpx.Response(
+                200,
+                json={"ok": True, "data": {"command": cmd, "success": ok_cmd, "output": "ok" if ok_cmd else "unknown command"}, "state_version": 2, "error": None},
+            )
+
+        if path == "/act":
+            if body.get("action") == "start_run":
+                calls["start_run"].append(body.get("params"))
+            return httpx.Response(200, json={"ok": True, "data": {"results": [{"ok": True}], "settled": True}, "state_version": 3, "error": None})
+
+        return httpx.Response(404, json={"ok": False, "error": {"code": "NOT_FOUND", "message": path}})
+
+    suite = {
+        "suite_name": "isolation_and_guards",
+        "character": "IRONCLAD",
+        "seed": "ISO01",
+        "timescale": 4.0,
+        "cases": [
+            {
+                "name": "dirty_relic_case",
+                "setup": {"encounter": "ENCOUNTER.BOWLBUGS_WEAK", "spawn_relics": ["RELIC.VAJRA"]},
+                "steps": [],
+                "assert": {"zero_errors": True},
+            },
+            {
+                "name": "after_dirty_must_reset_run",
+                "setup": {"encounter": "ENCOUNTER.BOWLBUGS_WEAK"},
+                "steps": [],
+                "assert": {"zero_errors": True},
+            },
+            {
+                "name": "different_character_must_reset_run",
+                "setup": {"character": "DEFECT", "encounter": "ENCOUNTER.BOWLBUGS_WEAK"},
+                "steps": [],
+                "assert": {"zero_errors": True},
+            },
+            {
+                "name": "setup_console_failure_fails_case",
+                "setup": {"encounter": "ENCOUNTER.BOWLBUGS_WEAK", "console_commands": ["bad_cmd"]},
+                "steps": [],
+                "assert": {"zero_errors": True},
+            },
+            {
+                "name": "step_console_failure_fails_case",
+                "setup": {"encounter": "ENCOUNTER.BOWLBUGS_WEAK"},
+                "steps": [{"action": "console", "command": "bad_cmd"}],
+                "assert": {"zero_errors": True},
+            },
+        ],
+    }
+
+    client = BridgeClient("http://127.0.0.1:15526", transport=httpx.MockTransport(handler))
+    try:
+        res = await run_scenario_suite(client, suite)
+        assert res["passed"] is False
+        by_name = {c["name"]: c for c in res["cases"]}
+        assert by_name["dirty_relic_case"]["passed"] is True
+        assert by_name["after_dirty_must_reset_run"]["passed"] is True
+        assert by_name["different_character_must_reset_run"]["passed"] is True
+        assert by_name["setup_console_failure_fails_case"]["passed"] is False
+        assert by_name["setup_console_failure_fails_case"]["setup_ok"] is False
+        assert by_name["step_console_failure_fails_case"]["passed"] is False
+        assert by_name["step_console_failure_fails_case"]["steps_ok"] is False
+
+        # Case 1 (start), Case 2 (reset after dirty relic), Case 3 (reset for DEFECT), Case 4 (reset for IRONCLAD), Case 5 (reset after failed Case 4)
+        assert len(calls["start_run"]) == 5
+        assert calls["start_run"][2]["character_id"] == "DEFECT"
+        # Timescale set to 4.0 at start and restored to 1.0 in finally!
+        assert calls["timescales"][0] == 4.0
+        assert calls["timescales"][-1] == 1.0
+
+        # Unreachable /logs MUST fail zero_errors instead of silently passing with []
+        calls["fail_logs_on_case"] = True
+        res_unreach = await run_scenario_suite(
+            client,
+            {
+                "suite_name": "logs_unreachable",
+                "character": "IRONCLAD",
+                "cases": [
+                    {
+                        "name": "logs_fail_case",
+                        "setup": {"encounter": "ENCOUNTER.BOWLBUGS_WEAK"},
+                        "steps": [],
+                        "assert": {"zero_errors": True},
+                    }
+                ],
+            },
+        )
+        assert res_unreach["passed"] is False
+        assert res_unreach["cases"][0]["passed"] is False
+        assert any(a["path"] == "zero_errors" and not a["passed"] for a in res_unreach["cases"][0]["assertions"])
+    finally:
+        await client.aclose()
